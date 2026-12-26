@@ -1,0 +1,32 @@
+[package]
+name = "phaseloom"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.77"
+description = "Clean-room continuous-phase S1/S3 vertex Gauss-Seidel, Butterfly2 RGCX, 64-way MSC Metropolis, and fusion-blossom 2D torus certifier for MaxCut"
+
+[lib]
+name = "phaseloom"
+path = "src/lib.rs"
+
+[[bin]]
+name = "phaseloom"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4.5", features = ["derive"] }
+fusion-blossom = { version = "0.2.12", default-features = false, features = ["remove_blossom_v", "ordered_conflicts", "u32_index", "i32_weight"] }
+num_cpus = "1.16"
+rand = "0.9.2"
+rand_chacha = "0.9"
+rand_distr = "0.5"
+rayon = "1.11.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+
+[profile.release]
+lto = "thin"
+opt-level = 3
+codegen-units = 1
+debug = 1

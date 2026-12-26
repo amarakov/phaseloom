@@ -1,0 +1,1089 @@
+use crate::graph::{Adjacency, Graph, VertexColoring, INDEX_MASK_U32, SIGN_BIT_U32};
+use crate::rgcx::{RgcxReplica, S3ReplicaF64};
+use crate::s1::U16_HALF_TURN;
+use rand::SeedableRng;
+use rand_chacha::ChaCha8Rng;
+use rand_distr::{Distribution, StandardNormal};
+
+pub trait VecF64: Copy + Send + Sync {
+    const LANES: usize;
+    type LaneArray: AsRef<[f64]> + AsMut<[f64]> + Default + Copy;
+    fn splat(x: f64) -> Self;
+    fn load_array(a: &Self::LaneArray) -> Self;
+    fn store_array(self, out: &mut Self::LaneArray);
+    fn mul(self, rhs: Self) -> Self;
+    fn div(self, rhs: Self) -> Self;
+    fn fma(self, a: Self, b: Self) -> Self;
+    fn fms(self, a: Self, b: Self) -> Self;
+    fn sqrt(self) -> Self;
+    fn select_gt(lhs: Self, rhs: Self, a: Self, b: Self) -> Self;
+    fn sin_cos(self) -> (Self, Self);
+}
+
+#[cfg(target_arch = "aarch64")]
+mod arch {
+    use super::VecF64;
+    use core::arch::aarch64::*;
+
+    #[derive(Clone, Copy)]
+    #[repr(transparent)]
+    pub struct F64x2(pub float64x2_t);
+
+    unsafe impl Send for F64x2 {}
+    unsafe impl Sync for F64x2 {}
+
+    impl VecF64 for F64x2 {
+        const LANES: usize = 2;
+        type LaneArray = [f64; 2];
+
+        #[inline(always)]
+        fn splat(x: f64) -> Self {
+            unsafe { Self(vdupq_n_f64(x)) }
+        }
+
+        #[inline(always)]
+        fn load_array(a: &[f64; 2]) -> Self {
+            assert_eq!(a.len(), 2);
+            unsafe { Self(vld1q_f64(a.as_ptr())) }
+        }
+
+        #[inline(always)]
+        fn store_array(self, out: &mut [f64; 2]) {
+            assert_eq!(out.len(), 2);
+            unsafe { vst1q_f64(out.as_mut_ptr(), self.0) }
+        }
+
+        #[inline(always)]
+        fn mul(self, rhs: Self) -> Self {
+            unsafe { Self(vmulq_f64(self.0, rhs.0)) }
+        }
+
+        #[inline(always)]
+        fn div(self, rhs: Self) -> Self {
+            unsafe { Self(vdivq_f64(self.0, rhs.0)) }
+        }
+
+        #[inline(always)]
+        fn fma(self, a: Self, b: Self) -> Self {
+            unsafe { Self(vfmaq_f64(self.0, a.0, b.0)) }
+        }
+
+        #[inline(always)]
+        fn fms(self, a: Self, b: Self) -> Self {
+            unsafe { Self(vfmsq_f64(self.0, a.0, b.0)) }
+        }
+
+        #[inline(always)]
+        fn sqrt(self) -> Self {
+            unsafe { Self(vsqrtq_f64(self.0)) }
+        }
+
+        #[inline(always)]
+        fn select_gt(lhs: Self, rhs: Self, a: Self, b: Self) -> Self {
+            unsafe {
+                let m = vcgtq_f64(lhs.0, rhs.0);
+                Self(vbslq_f64(m, a.0, b.0))
+            }
+        }
+
+        #[inline(always)]
+        fn sin_cos(self) -> (Self, Self) {
+            let mut buf = [0.0_f64; 2];
+            self.store_array(&mut buf);
+            let (s0, c0) = buf[0].sin_cos();
+            let (s1, c1) = buf[1].sin_cos();
+            (Self::load_array(&[s0, s1]), Self::load_array(&[c0, c1]))
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    #[repr(C, align(32))]
+    pub struct F64x4(pub F64x2, pub F64x2);
+
+    impl VecF64 for F64x4 {
+        const LANES: usize = 4;
+        type LaneArray = [f64; 4];
+
+        #[inline(always)]
+        fn splat(x: f64) -> Self {
+            let v = F64x2::splat(x);
+            Self(v, v)
+        }
+
+        #[inline(always)]
+        fn load_array(a: &[f64; 4]) -> Self {
+            assert_eq!(a.len(), 4);
+            unsafe {
+                Self(
+                    F64x2(vld1q_f64(a.as_ptr())),
+                    F64x2(vld1q_f64(a.as_ptr().add(2))),
+                )
+            }
+        }
+
+        #[inline(always)]
+        fn store_array(self, out: &mut [f64; 4]) {
+            assert_eq!(out.len(), 4);
+            unsafe {
+                vst1q_f64(out.as_mut_ptr(), self.0 .0);
+                vst1q_f64(out.as_mut_ptr().add(2), self.1 .0);
+            }
+        }
+
+        #[inline(always)]
+        fn mul(self, rhs: Self) -> Self {
+            Self(self.0.mul(rhs.0), self.1.mul(rhs.1))
+        }
+
+        #[inline(always)]
+        fn div(self, rhs: Self) -> Self {
+            Self(self.0.div(rhs.0), self.1.div(rhs.1))
+        }
+
+        #[inline(always)]
+        fn fma(self, a: Self, b: Self) -> Self {
+            Self(self.0.fma(a.0, b.0), self.1.fma(a.1, b.1))
+        }
+
+        #[inline(always)]
+        fn fms(self, a: Self, b: Self) -> Self {
+            Self(self.0.fms(a.0, b.0), self.1.fms(a.1, b.1))
+        }
+
+        #[inline(always)]
+        fn sqrt(self) -> Self {
+            Self(self.0.sqrt(), self.1.sqrt())
+        }
+
+        #[inline(always)]
+        fn select_gt(lhs: Self, rhs: Self, a: Self, b: Self) -> Self {
+            Self(
+                F64x2::select_gt(lhs.0, rhs.0, a.0, b.0),
+                F64x2::select_gt(lhs.1, rhs.1, a.1, b.1),
+            )
+        }
+
+        #[inline(always)]
+        fn sin_cos(self) -> (Self, Self) {
+            let (s0, c0) = self.0.sin_cos();
+            let (s1, c1) = self.1.sin_cos();
+            (Self(s0, s1), Self(c0, c1))
+        }
+    }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+mod arch {
+    use super::VecF64;
+
+    #[derive(Clone, Copy)]
+    #[repr(C, align(16))]
+    pub struct F64x2(pub [f64; 2]);
+
+    impl VecF64 for F64x2 {
+        const LANES: usize = 2;
+        type LaneArray = [f64; 2];
+
+        #[inline(always)]
+        fn splat(x: f64) -> Self {
+            Self([x, x])
+        }
+
+        #[inline(always)]
+        fn load_array(a: &[f64; 2]) -> Self {
+            Self(*a)
+        }
+
+        #[inline(always)]
+        fn store_array(self, out: &mut [f64; 2]) {
+            *out = self.0;
+        }
+
+        #[inline(always)]
+        fn mul(self, rhs: Self) -> Self {
+            Self([self.0[0] * rhs.0[0], self.0[1] * rhs.0[1]])
+        }
+
+        #[inline(always)]
+        fn div(self, rhs: Self) -> Self {
+            Self([self.0[0] / rhs.0[0], self.0[1] / rhs.0[1]])
+        }
+
+        #[inline(always)]
+        fn fma(self, a: Self, b: Self) -> Self {
+            Self([
+                a.0[0].mul_add(b.0[0], self.0[0]),
+                a.0[1].mul_add(b.0[1], self.0[1]),
+            ])
+        }
+
+        #[inline(always)]
+        fn fms(self, a: Self, b: Self) -> Self {
+            Self([
+                (-a.0[0]).mul_add(b.0[0], self.0[0]),
+                (-a.0[1]).mul_add(b.0[1], self.0[1]),
+            ])
+        }
+
+        #[inline(always)]
+        fn sqrt(self) -> Self {
+            Self([self.0[0].sqrt(), self.0[1].sqrt()])
+        }
+
+        #[inline(always)]
+        fn select_gt(lhs: Self, rhs: Self, a: Self, b: Self) -> Self {
+            Self([
+                if lhs.0[0] > rhs.0[0] { a.0[0] } else { b.0[0] },
+                if lhs.0[1] > rhs.0[1] { a.0[1] } else { b.0[1] },
+            ])
+        }
+
+        #[inline(always)]
+        fn sin_cos(self) -> (Self, Self) {
+            let (s0, c0) = self.0[0].sin_cos();
+            let (s1, c1) = self.0[1].sin_cos();
+            (Self([s0, s1]), Self([c0, c1]))
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    #[repr(C, align(32))]
+    pub struct F64x4(pub [f64; 4]);
+
+    impl VecF64 for F64x4 {
+        const LANES: usize = 4;
+        type LaneArray = [f64; 4];
+
+        #[inline(always)]
+        fn splat(x: f64) -> Self {
+            Self([x, x, x, x])
+        }
+
+        #[inline(always)]
+        fn load_array(a: &[f64; 4]) -> Self {
+            Self(*a)
+        }
+
+        #[inline(always)]
+        fn store_array(self, out: &mut [f64; 4]) {
+            *out = self.0;
+        }
+
+        #[inline(always)]
+        fn mul(self, rhs: Self) -> Self {
+            Self([
+                self.0[0] * rhs.0[0],
+                self.0[1] * rhs.0[1],
+                self.0[2] * rhs.0[2],
+                self.0[3] * rhs.0[3],
+            ])
+        }
+
+        #[inline(always)]
+        fn div(self, rhs: Self) -> Self {
+            Self([
+                self.0[0] / rhs.0[0],
+                self.0[1] / rhs.0[1],
+                self.0[2] / rhs.0[2],
+                self.0[3] / rhs.0[3],
+            ])
+        }
+
+        #[inline(always)]
+        fn fma(self, a: Self, b: Self) -> Self {
+            Self([
+                a.0[0].mul_add(b.0[0], self.0[0]),
+                a.0[1].mul_add(b.0[1], self.0[1]),
+                a.0[2].mul_add(b.0[2], self.0[2]),
+                a.0[3].mul_add(b.0[3], self.0[3]),
+            ])
+        }
+
+        #[inline(always)]
+        fn fms(self, a: Self, b: Self) -> Self {
+            Self([
+                (-a.0[0]).mul_add(b.0[0], self.0[0]),
+                (-a.0[1]).mul_add(b.0[1], self.0[1]),
+                (-a.0[2]).mul_add(b.0[2], self.0[2]),
+                (-a.0[3]).mul_add(b.0[3], self.0[3]),
+            ])
+        }
+
+        #[inline(always)]
+        fn sqrt(self) -> Self {
+            Self([
+                self.0[0].sqrt(),
+                self.0[1].sqrt(),
+                self.0[2].sqrt(),
+                self.0[3].sqrt(),
+            ])
+        }
+
+        #[inline(always)]
+        fn select_gt(lhs: Self, rhs: Self, a: Self, b: Self) -> Self {
+            Self([
+                if lhs.0[0] > rhs.0[0] { a.0[0] } else { b.0[0] },
+                if lhs.0[1] > rhs.0[1] { a.0[1] } else { b.0[1] },
+                if lhs.0[2] > rhs.0[2] { a.0[2] } else { b.0[2] },
+                if lhs.0[3] > rhs.0[3] { a.0[3] } else { b.0[3] },
+            ])
+        }
+
+        #[inline(always)]
+        fn sin_cos(self) -> (Self, Self) {
+            let (s0, c0) = self.0[0].sin_cos();
+            let (s1, c1) = self.0[1].sin_cos();
+            let (s2, c2) = self.0[2].sin_cos();
+            let (s3, c3) = self.0[3].sin_cos();
+            (Self([s0, s1, s2, s3]), Self([c0, c1, c2, c3]))
+        }
+    }
+}
+
+pub use arch::{F64x2, F64x4};
+
+#[derive(Debug, Clone)]
+enum S3ColorStorage {
+    UnitDeg4 {
+        colors: Vec<(Vec<u32>, Vec<[u32; 4]>)>,
+    },
+    Csr {
+        colors: Vec<Vec<u32>>,
+        offsets: Vec<u32>,
+        nbr_idx: Vec<u32>,
+        nbr_w: Vec<i8>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct S3ColorGraph {
+    num_nodes: usize,
+    is_bipartite: bool,
+    storage: S3ColorStorage,
+}
+
+impl S3ColorGraph {
+    pub fn from_graph(graph: &Graph, coloring: &VertexColoring) -> Self {
+        let n = graph.num_nodes();
+        let storage = match graph.adj() {
+            Adjacency::UnitDeg4(adj4) => {
+                let mut colors = Vec::with_capacity(coloring.num_colors());
+                for verts in coloring.colors() {
+                    let mut idxs = Vec::with_capacity(verts.len());
+                    let mut nbrs = Vec::with_capacity(verts.len());
+                    for &u in verts {
+                        let ui = u as usize;
+                        assert!(ui < n);
+                        let row = adj4[ui];
+                        for entry in row {
+                            assert!(((entry & INDEX_MASK_U32) as usize) < n);
+                        }
+                        idxs.push(u);
+                        nbrs.push(row);
+                    }
+                    colors.push((idxs, nbrs));
+                }
+                S3ColorStorage::UnitDeg4 { colors }
+            }
+            Adjacency::Csr {
+                offsets,
+                nbr_idx,
+                nbr_w,
+            } => {
+                assert_eq!(offsets.len(), n + 1);
+                assert_eq!(nbr_idx.len(), nbr_w.len());
+                for &v in nbr_idx {
+                    assert!((v as usize) < n);
+                }
+                S3ColorStorage::Csr {
+                    colors: coloring.colors().to_vec(),
+                    offsets: offsets.clone(),
+                    nbr_idx: nbr_idx.clone(),
+                    nbr_w: nbr_w.clone(),
+                }
+            }
+        };
+        Self {
+            num_nodes: n,
+            is_bipartite: coloring.is_bipartite(),
+            storage,
+        }
+    }
+
+    #[inline]
+    pub fn num_nodes(&self) -> usize {
+        self.num_nodes
+    }
+
+    #[inline]
+    pub fn is_bipartite(&self) -> bool {
+        self.is_bipartite
+    }
+
+    #[inline]
+    pub fn num_colors(&self) -> usize {
+        match &self.storage {
+            S3ColorStorage::UnitDeg4 { colors } => colors.len(),
+            S3ColorStorage::Csr { colors, .. } => colors.len(),
+        }
+    }
+}
+
+fn random_unit_4d(rng: &mut ChaCha8Rng) -> [f64; 4] {
+    loop {
+        let x0: f64 = StandardNormal.sample(rng);
+        let x1: f64 = StandardNormal.sample(rng);
+        let x2: f64 = StandardNormal.sample(rng);
+        let x3: f64 = StandardNormal.sample(rng);
+        let n2 = x0 * x0 + x1 * x1 + x2 * x2 + x3 * x3;
+        if n2 > 1e-24 && n2.is_finite() {
+            let inv = 1.0 / n2.sqrt();
+            return [x0 * inv, x1 * inv, x2 * inv, x3 * inv];
+        }
+    }
+}
+
+#[inline(always)]
+fn dot4<V: VecF64>(a: &[V; 4], b: &[V; 4]) -> V {
+    let mut acc = a[0].mul(b[0]);
+    acc = acc.fma(a[1], b[1]);
+    acc = acc.fma(a[2], b[2]);
+    acc.fma(a[3], b[3])
+}
+
+#[inline(always)]
+fn accumulate_unit_tangent<V: VecF64>(
+    acc: &mut [V; 4],
+    pi: &[V; 4],
+    pj: &[V; 4],
+    coeff: V,
+    one: V,
+    zero: V,
+    eps_sq: V,
+) {
+    let d = dot4(pi, pj);
+    let norm_sq = one.fms(d, d);
+    let safe_nsq = V::select_gt(norm_sq, eps_sq, norm_sq, one);
+    let scale = V::select_gt(norm_sq, eps_sq, coeff.div(safe_nsq.sqrt()), zero);
+    let t0 = pj[0].fms(d, pi[0]);
+    let t1 = pj[1].fms(d, pi[1]);
+    let t2 = pj[2].fms(d, pi[2]);
+    let t3 = pj[3].fms(d, pi[3]);
+    acc[0] = acc[0].fma(t0, scale);
+    acc[1] = acc[1].fma(t1, scale);
+    acc[2] = acc[2].fma(t2, scale);
+    acc[3] = acc[3].fma(t3, scale);
+}
+
+#[inline(always)]
+fn exp_map_s3<V: VecF64>(pi: [V; 4], vel: [V; 4], alpha_v: V, one: V, eps_sq: V) -> [V; 4] {
+    let vp = dot4(&vel, &pi);
+    let t0 = vel[0].fms(vp, pi[0]);
+    let t1 = vel[1].fms(vp, pi[1]);
+    let t2 = vel[2].fms(vp, pi[2]);
+    let t3 = vel[3].fms(vp, pi[3]);
+    let t = [t0, t1, t2, t3];
+    let norm_sq = dot4(&t, &t);
+    let safe_nsq = V::select_gt(norm_sq, eps_sq, norm_sq, one);
+    let norm = safe_nsq.sqrt();
+    let theta = alpha_v.mul(norm);
+    let (sin_t, cos_t) = theta.sin_cos();
+    let scale = sin_t.div(norm);
+    let c0 = pi[0].mul(cos_t).fma(t0, scale);
+    let c1 = pi[1].mul(cos_t).fma(t1, scale);
+    let c2 = pi[2].mul(cos_t).fma(t2, scale);
+    let c3 = pi[3].mul(cos_t).fma(t3, scale);
+    [
+        V::select_gt(norm_sq, eps_sq, c0, pi[0]),
+        V::select_gt(norm_sq, eps_sq, c1, pi[1]),
+        V::select_gt(norm_sq, eps_sq, c2, pi[2]),
+        V::select_gt(norm_sq, eps_sq, c3, pi[3]),
+    ]
+}
+
+fn normalize_all<V: VecF64>(phases: &mut [[V; 4]]) {
+    let one = V::splat(1.0);
+    let eps = V::splat(1e-24);
+    for p in phases.iter_mut() {
+        let nsq = dot4(p, p);
+        let safe = V::select_gt(nsq, eps, nsq, one);
+        let inv = one.div(safe.sqrt());
+        p[0] = p[0].mul(inv);
+        p[1] = p[1].mul(inv);
+        p[2] = p[2].mul(inv);
+        p[3] = p[3].mul(inv);
+    }
+}
+
+pub struct S3State<V: VecF64> {
+    phases: Vec<[V; 4]>,
+    sweep_idx: usize,
+}
+
+pub type S3StateF64 = S3State<F64x2>;
+pub type S3StateF64W4 = S3State<F64x4>;
+
+impl<V: VecF64> S3State<V> {
+    pub fn new(num_nodes: usize, seeds: &[u64]) -> Self {
+        assert_eq!(seeds.len(), V::LANES);
+        let mut init_lanes: Vec<Vec<[f64; 4]>> = Vec::with_capacity(V::LANES);
+        for &seed in seeds {
+            let mut rng = ChaCha8Rng::seed_from_u64(seed);
+            let mut lane = Vec::with_capacity(num_nodes);
+            for _ in 0..num_nodes {
+                lane.push(random_unit_4d(&mut rng));
+            }
+            init_lanes.push(lane);
+        }
+
+        let mut phases = Vec::with_capacity(num_nodes);
+        for i in 0..num_nodes {
+            let mut node = [V::splat(0.0); 4];
+            for (coord, slot) in node.iter_mut().enumerate() {
+                let mut arr = V::LaneArray::default();
+                let slice = arr.as_mut();
+                for l in 0..V::LANES {
+                    slice[l] = init_lanes[l][i][coord];
+                }
+                *slot = V::load_array(&arr);
+            }
+            phases.push(node);
+        }
+        Self {
+            phases,
+            sweep_idx: 0,
+        }
+    }
+
+    #[inline]
+    pub fn num_nodes(&self) -> usize {
+        self.phases.len()
+    }
+
+    pub fn step_sweeps(&mut self, graph: &S3ColorGraph, num_sweeps: usize, alpha_rad: f64) {
+        assert_eq!(self.phases.len(), graph.num_nodes);
+        if num_sweeps == 0 || alpha_rad == 0.0 {
+            return;
+        }
+        const NORMALIZE_PERIOD: usize = 10;
+        let one = V::splat(1.0);
+        let neg_one = V::splat(-1.0);
+        let zero = V::splat(0.0);
+        let eps_sq = V::splat(1e-24);
+        let alpha_v = V::splat(alpha_rad);
+
+        for step_pos in 0..num_sweeps {
+            match &graph.storage {
+                S3ColorStorage::UnitDeg4 { colors } => {
+                    for (idxs, nbrs) in colors {
+                        assert_eq!(idxs.len(), nbrs.len());
+                        for (&u, &row) in idxs.iter().zip(nbrs.iter()) {
+                            let ui = u as usize;
+                            let pi = self.phases[ui];
+                            let mut vel = [zero; 4];
+                            for entry in row {
+                                let j = (entry & INDEX_MASK_U32) as usize;
+                                let pj = self.phases[j];
+                                let coeff = if (entry & SIGN_BIT_U32) != 0 {
+                                    one
+                                } else {
+                                    neg_one
+                                };
+                                accumulate_unit_tangent(
+                                    &mut vel, &pi, &pj, coeff, one, zero, eps_sq,
+                                );
+                            }
+                            self.phases[ui] = exp_map_s3(pi, vel, alpha_v, one, eps_sq);
+                        }
+                    }
+                }
+                S3ColorStorage::Csr {
+                    colors,
+                    offsets,
+                    nbr_idx,
+                    nbr_w,
+                } => {
+                    for idxs in colors {
+                        for &u in idxs {
+                            let ui = u as usize;
+                            let pi = self.phases[ui];
+                            let mut vel = [zero; 4];
+                            let lo = offsets[ui] as usize;
+                            let hi = offsets[ui + 1] as usize;
+                            for e in lo..hi {
+                                let j = nbr_idx[e] as usize;
+                                let w = nbr_w[e];
+                                let pj = self.phases[j];
+                                let coeff = if w == 1 {
+                                    neg_one
+                                } else if w == -1 {
+                                    one
+                                } else {
+                                    V::splat(-(w as f64))
+                                };
+                                accumulate_unit_tangent(
+                                    &mut vel, &pi, &pj, coeff, one, zero, eps_sq,
+                                );
+                            }
+                            self.phases[ui] = exp_map_s3(pi, vel, alpha_v, one, eps_sq);
+                        }
+                    }
+                }
+            }
+
+            let is_last = step_pos + 1 == num_sweeps;
+            if self.sweep_idx % NORMALIZE_PERIOD == 0 || is_last {
+                normalize_all(&mut self.phases);
+            }
+            self.sweep_idx += 1;
+        }
+    }
+
+    pub fn unpack_into(&self, dst: &mut [&mut [[f64; 4]]]) {
+        let count = dst.len().min(V::LANES);
+        for slice in dst.iter().take(count) {
+            assert_eq!(slice.len(), self.phases.len());
+        }
+        for (i, node) in self.phases.iter().enumerate() {
+            for (coord, &val) in node.iter().enumerate() {
+                let mut arr = V::LaneArray::default();
+                val.store_array(&mut arr);
+                let slice = arr.as_ref();
+                for l in 0..count {
+                    dst[l][i][coord] = slice[l];
+                }
+            }
+        }
+    }
+
+    pub fn pack_from(&mut self, src: &[&[[f64; 4]]]) {
+        let count = src.len().min(V::LANES);
+        assert!(count > 0);
+        for slice in src.iter().take(count) {
+            assert_eq!(slice.len(), self.phases.len());
+        }
+        for (i, node) in self.phases.iter_mut().enumerate() {
+            for (coord, slot) in node.iter_mut().enumerate() {
+                let mut arr = V::LaneArray::default();
+                let out = arr.as_mut();
+                for l in 0..count {
+                    out[l] = src[l][i][coord];
+                }
+                for slot_out in out.iter_mut().take(V::LANES).skip(count) {
+                    *slot_out = src[0][i][coord];
+                }
+                *slot = V::load_array(&arr);
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct S3AlignScratch {
+    k_flip: Vec<u8>,
+    tmp_bits: Vec<u64>,
+}
+
+fn jacobi_eigen_4x4(mut a: [[f64; 4]; 4]) -> ([f64; 4], [[f64; 4]; 4]) {
+    let mut v = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+
+    for _ in 0..16 {
+        let mut max_off = 0.0_f64;
+        for p in 0..4 {
+            for q in (p + 1)..4 {
+                let apq = a[p][q];
+                let abs_apq = apq.abs();
+                if abs_apq > max_off {
+                    max_off = abs_apq;
+                }
+                if abs_apq < 1e-15 {
+                    continue;
+                }
+                let tau = (a[q][q] - a[p][p]) / (2.0 * apq);
+                let t = if tau >= 0.0 {
+                    1.0 / (tau + (1.0 + tau * tau).sqrt())
+                } else {
+                    -1.0 / (-tau + (1.0 + tau * tau).sqrt())
+                };
+                let c = 1.0 / (1.0 + t * t).sqrt();
+                let s = t * c;
+
+                let app = a[p][p] - t * apq;
+                let aqq = a[q][q] + t * apq;
+                a[p][p] = app;
+                a[q][q] = aqq;
+                a[p][q] = 0.0;
+                a[q][p] = 0.0;
+
+                for r in 0..4 {
+                    if r != p && r != q {
+                        let arp = a[r][p];
+                        let arq = a[r][q];
+                        let nrp = c * arp - s * arq;
+                        let nrq = s * arp + c * arq;
+                        a[r][p] = nrp;
+                        a[p][r] = nrp;
+                        a[r][q] = nrq;
+                        a[q][r] = nrq;
+                    }
+                }
+                for row in &mut v {
+                    let vp = row[p];
+                    let vq = row[q];
+                    row[p] = c * vp - s * vq;
+                    row[q] = s * vp + c * vq;
+                }
+            }
+        }
+        if max_off < 1e-14 {
+            break;
+        }
+    }
+
+    let mut pairs: [(f64, usize); 4] = [(a[0][0], 0), (a[1][1], 1), (a[2][2], 2), (a[3][3], 3)];
+    pairs.sort_by(|x, y| y.0.total_cmp(&x.0));
+
+    let mut evals = [0.0; 4];
+    let mut evecs = [[0.0; 4]; 4];
+    for (rank, &(ev, col)) in pairs.iter().enumerate() {
+        evals[rank] = ev;
+        for (row, v_row) in v.iter().enumerate() {
+            evecs[rank][row] = v_row[col];
+        }
+    }
+    (evals, evecs)
+}
+
+pub fn householder_align_to_e0_f64(vecs: &mut [[f64; 4]], n: [f64; 4]) {
+    let norm = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2] + n[3] * n[3]).sqrt();
+    if !(norm >= 1e-15 && norm.is_finite()) {
+        return;
+    }
+    let mut m = [n[0] / norm, n[1] / norm, n[2] / norm, n[3] / norm];
+    if m[0].abs() > 1.0 - 1e-13 {
+        if m[0] < 0.0 {
+            for v in vecs.iter_mut() {
+                v[0] = -v[0];
+                v[1] = -v[1];
+                v[2] = -v[2];
+                v[3] = -v[3];
+            }
+        }
+        return;
+    }
+    if m[0] > 0.0 {
+        m = [-m[0], -m[1], -m[2], -m[3]];
+    }
+    let w = [m[0] - 1.0, m[1], m[2], m[3]];
+    let inv_half_w2 = 2.0 / (w[0] * w[0] + w[1] * w[1] + w[2] * w[2] + w[3] * w[3]);
+    for v in vecs.iter_mut() {
+        let dot = w[0] * v[0] + w[1] * v[1] + w[2] * v[2] + w[3] * v[3];
+        let scale = dot * inv_half_w2;
+        v[0] -= scale * w[0];
+        v[1] -= scale * w[1];
+        v[2] -= scale * w[2];
+        v[3] -= scale * w[3];
+    }
+}
+
+fn best_cut_in_plane_f64(
+    graph: &Graph,
+    vecs: &[[f64; 4]],
+    v1: [f64; 4],
+    v2: [f64; 4],
+    scratch: &mut S3AlignScratch,
+) -> (i64, [f64; 4]) {
+    const K: usize = 64;
+    const RAD_TO_U16_F64: f64 = 65536.0 / (2.0 * std::f64::consts::PI);
+    let n = graph.num_nodes();
+    if scratch.k_flip.len() < n {
+        scratch.k_flip.resize(n, 0);
+    }
+    if scratch.tmp_bits.len() < graph.num_words() {
+        scratch.tmp_bits.resize(graph.num_words(), 0);
+    }
+    scratch.tmp_bits.fill(0);
+
+    for (i, p) in vecs.iter().enumerate() {
+        let x = p[0] * v1[0] + p[1] * v1[1] + p[2] * v1[2] + p[3] * v1[3];
+        let y = p[0] * v2[0] + p[1] * v2[1] + p[2] * v2[2] + p[3] * v2[3];
+        if x == 0.0 && y == 0.0 {
+            scratch.tmp_bits[i >> 6] |= 1u64 << (i & 63);
+            scratch.k_flip[i] = K as u8;
+            continue;
+        }
+        let ang = y.atan2(x);
+        let ang_pos = if ang < 0.0 {
+            ang + 2.0 * std::f64::consts::PI
+        } else {
+            ang
+        };
+        let p_u16 = (ang_pos * RAD_TO_U16_F64) as u32 as u16;
+        if p_u16 < U16_HALF_TURN {
+            scratch.tmp_bits[i >> 6] |= 1u64 << (i & 63);
+        }
+        let q = p_u16 & 0x7FFF;
+        scratch.k_flip[i] = ((q >> 9) + 1) as u8;
+    }
+
+    let mut diff = [0i64; K + 1];
+    for &(u, v, w) in graph.edges() {
+        let ui = u as usize;
+        let vi = v as usize;
+        let w64 = i64::from(w);
+        let su = (scratch.tmp_bits[ui >> 6] >> (ui & 63)) & 1;
+        let sv = (scratch.tmp_bits[vi >> 6] >> (vi & 63)) & 1;
+        let ku = scratch.k_flip[ui] as usize;
+        let kv = scratch.k_flip[vi] as usize;
+        let (ka, kb) = if ku <= kv { (ku, kv) } else { (kv, ku) };
+        if su != sv {
+            diff[0] += w64;
+            if ka < kb {
+                diff[ka] -= w64;
+                diff[kb] += w64;
+            }
+        } else if ka < kb {
+            diff[ka] += w64;
+            diff[kb] -= w64;
+        }
+    }
+
+    let mut cur = 0i64;
+    let mut best = i64::MIN;
+    let mut best_k = 0usize;
+    for (k, &d) in diff.iter().take(K).enumerate() {
+        cur += d;
+        if cur > best {
+            best = cur;
+            best_k = k;
+        }
+    }
+
+    let theta = (best_k as f64) * (std::f64::consts::PI / (K as f64));
+    let (st, ct) = theta.sin_cos();
+    let normal = [
+        -st * v1[0] + ct * v2[0],
+        -st * v1[1] + ct * v2[1],
+        -st * v1[2] + ct * v2[2],
+        -st * v1[3] + ct * v2[3],
+    ];
+    (best, normal)
+}
+
+pub fn align_and_binarize_s3_emergent_plane(
+    graph: &Graph,
+    rep: &mut RgcxReplica<S3ReplicaF64>,
+    num_random_cuts: usize,
+    rng: &mut ChaCha8Rng,
+    scratch: &mut S3AlignScratch,
+) {
+    let vecs = &mut rep.cont.0;
+    assert_eq!(vecs.len(), graph.num_nodes());
+    if scratch.tmp_bits.len() < graph.num_words() {
+        scratch.tmp_bits.resize(graph.num_words(), 0);
+    }
+
+    rep.bits.fill(0);
+    for (i, v) in vecs.iter().enumerate() {
+        if v[0] >= 0.0 {
+            rep.bits[i >> 6] |= 1u64 << (i & 63);
+        }
+    }
+    let mut best_cut = graph.calculate_cut_bits(&rep.bits);
+    let mut best_normal = [1.0_f64, 0.0, 0.0, 0.0];
+    let mut need_householder = false;
+
+    let mut cov = [[0.0_f64; 4]; 4];
+    for v in vecs.iter() {
+        for r in 0..4 {
+            for c in r..4 {
+                cov[r][c] += v[r] * v[c];
+            }
+        }
+    }
+    for r in 0..4 {
+        for c in 0..r {
+            cov[r][c] = cov[c][r];
+        }
+    }
+    let (_evals, evecs) = jacobi_eigen_4x4(cov);
+    let (_est, plane_normal) = best_cut_in_plane_f64(graph, vecs, evecs[0], evecs[1], scratch);
+    let pnorm = (plane_normal[0] * plane_normal[0]
+        + plane_normal[1] * plane_normal[1]
+        + plane_normal[2] * plane_normal[2]
+        + plane_normal[3] * plane_normal[3])
+    .sqrt();
+    if pnorm >= 1e-15 && pnorm.is_finite() {
+        let m = [
+            plane_normal[0] / pnorm,
+            plane_normal[1] / pnorm,
+            plane_normal[2] / pnorm,
+            plane_normal[3] / pnorm,
+        ];
+        let eval_n = if m[0] > 0.0 && m[0] <= 1.0 - 1e-13 {
+            [-m[0], -m[1], -m[2], -m[3]]
+        } else {
+            m
+        };
+        scratch.tmp_bits.fill(0);
+        for (i, v) in vecs.iter().enumerate() {
+            let dot =
+                v[0] * eval_n[0] + v[1] * eval_n[1] + v[2] * eval_n[2] + v[3] * eval_n[3];
+            if dot >= 0.0 {
+                scratch.tmp_bits[i >> 6] |= 1u64 << (i & 63);
+            }
+        }
+        let exact_plane_cut = graph.calculate_cut_bits(&scratch.tmp_bits);
+        if exact_plane_cut > best_cut {
+            best_cut = exact_plane_cut;
+            best_normal = eval_n;
+            need_householder = true;
+        }
+    }
+
+    for _ in 0..num_random_cuts {
+        let n_rand = random_unit_4d(rng);
+        scratch.tmp_bits.fill(0);
+        for (i, v) in vecs.iter().enumerate() {
+            let dot =
+                v[0] * n_rand[0] + v[1] * n_rand[1] + v[2] * n_rand[2] + v[3] * n_rand[3];
+            if dot >= 0.0 {
+                scratch.tmp_bits[i >> 6] |= 1u64 << (i & 63);
+            }
+        }
+        let c = graph.calculate_cut_bits(&scratch.tmp_bits);
+        if c > best_cut {
+            best_cut = c;
+            best_normal = n_rand;
+            need_householder = true;
+        }
+    }
+
+    if need_householder {
+        householder_align_to_e0_f64(vecs, best_normal);
+        rep.bits.fill(0);
+        for (i, v) in vecs.iter().enumerate() {
+            if v[0] >= 0.0 {
+                rep.bits[i >> 6] |= 1u64 << (i & 63);
+            }
+        }
+        rep.cut = graph.calculate_cut_bits(&rep.bits);
+    } else {
+        rep.cut = best_cut;
+    }
+    rep.cont_flipped = false;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::graph::{generate_torus_edges, TorusDim};
+
+    fn dot_arr(a: &[f64; 4], b: &[f64; 4]) -> f64 {
+        a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3]
+    }
+
+    #[test]
+    fn two_node_edge_repels_positive_and_attracts_negative() {
+        let g_pos = Graph::from_edges(2, vec![(0, 1, 1)]).unwrap();
+        let g_neg = Graph::from_edges(2, vec![(0, 1, -1)]).unwrap();
+        let vc_pos = VertexColoring::compute(&g_pos);
+        let vc_neg = VertexColoring::compute(&g_neg);
+        let s3_pos = S3ColorGraph::from_graph(&g_pos, &vc_pos);
+        let s3_neg = S3ColorGraph::from_graph(&g_neg, &vc_neg);
+
+        let p0 = [1.0, 0.0, 0.0, 0.0];
+        let p1 = [0.6, 0.8, 0.0, 0.0];
+        let init_dot = dot_arr(&p0, &p1);
+
+        let mut st_pos = S3StateF64::new(2, &[1, 2]);
+        let mut st_neg = S3StateF64::new(2, &[1, 2]);
+        let init_slice = [p0, p1];
+        st_pos.pack_from(&[&init_slice, &init_slice]);
+        st_neg.pack_from(&[&init_slice, &init_slice]);
+
+        st_pos.step_sweeps(&s3_pos, 1, 10.0_f64.to_radians());
+        st_neg.step_sweeps(&s3_neg, 1, 10.0_f64.to_radians());
+
+        let mut out_pos0 = vec![[0.0; 4]; 2];
+        let mut out_pos1 = vec![[0.0; 4]; 2];
+        st_pos.unpack_into(&mut [&mut out_pos0, &mut out_pos1]);
+        let mut out_neg0 = vec![[0.0; 4]; 2];
+        let mut out_neg1 = vec![[0.0; 4]; 2];
+        st_neg.unpack_into(&mut [&mut out_neg0, &mut out_neg1]);
+
+        assert!(dot_arr(&out_pos0[0], &out_pos0[1]) < init_dot);
+        assert!(dot_arr(&out_neg0[0], &out_neg0[1]) > init_dot);
+        assert_eq!(out_pos0, out_pos1);
+        assert_eq!(out_neg0, out_neg1);
+    }
+
+    #[test]
+    fn s3_w2_and_w4_are_deterministic_and_match() {
+        let (n, edges) = generate_torus_edges(TorusDim::D2, 6, 31).unwrap();
+        let g = Graph::from_edges(n, edges).unwrap();
+        let vc = VertexColoring::compute(&g);
+        let s3g = S3ColorGraph::from_graph(&g, &vc);
+
+        let mut w2_a = S3StateF64::new(n, &[11, 22]);
+        let mut w2_b = S3StateF64::new(n, &[33, 44]);
+        let mut w4 = S3StateF64W4::new(n, &[11, 22, 33, 44]);
+
+        let alpha = 14.0_f64.to_radians();
+        w2_a.step_sweeps(&s3g, 25, alpha);
+        w2_b.step_sweeps(&s3g, 25, alpha);
+        w4.step_sweeps(&s3g, 25, alpha);
+
+        let mut b2 = vec![vec![[0.0; 4]; n]; 4];
+        let mut b4 = vec![vec![[0.0; 4]; n]; 4];
+        {
+            let (s0, s1) = b2.split_at_mut(2);
+            let (a0, a1) = s0.split_at_mut(1);
+            let (a2, a3) = s1.split_at_mut(1);
+            w2_a.unpack_into(&mut [&mut a0[0], &mut a1[0]]);
+            w2_b.unpack_into(&mut [&mut a2[0], &mut a3[0]]);
+        }
+        {
+            let mut refs: Vec<&mut [[f64; 4]]> = b4.iter_mut().map(|v| v.as_mut_slice()).collect();
+            w4.unpack_into(&mut refs);
+        }
+
+        for l in 0..4 {
+            for i in 0..n {
+                for c in 0..4 {
+                    assert!((b2[l][i][c] - b4[l][i][c]).abs() < 1e-12);
+                }
+                let n2 = dot_arr(&b4[l][i], &b4[l][i]);
+                assert!((n2 - 1.0).abs() < 1e-12);
+            }
+        }
+    }
+
+    #[test]
+    fn emergent_plane_alignment_preserves_inner_products_and_cut() {
+        let (n, edges) = generate_torus_edges(TorusDim::D2, 6, 44).unwrap();
+        let g = Graph::from_edges(n, edges).unwrap();
+        let vc = VertexColoring::compute(&g);
+        let s3g = S3ColorGraph::from_graph(&g, &vc);
+        let mut st = S3StateF64::new(n, &[7, 8]);
+        st.step_sweeps(&s3g, 40, 14.0_f64.to_radians());
+
+        let mut vecs = vec![[0.0; 4]; n];
+        st.unpack_into(&mut [&mut vecs]);
+        let before_dot = dot_arr(&vecs[0], &vecs[5]);
+
+        let mut rep = RgcxReplica::new(vec![0u64; g.num_words()], 0, S3ReplicaF64(vecs));
+        let mut rng = ChaCha8Rng::seed_from_u64(99);
+        let mut scratch = S3AlignScratch::default();
+        align_and_binarize_s3_emergent_plane(&g, &mut rep, 4, &mut rng, &mut scratch);
+
+        let after_dot = dot_arr(&rep.cont.0[0], &rep.cont.0[5]);
+        assert!((before_dot - after_dot).abs() < 1e-12);
+        assert_eq!(rep.cut, g.calculate_cut_bits(&rep.bits));
+    }
+}

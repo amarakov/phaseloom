@@ -1,0 +1,211 @@
+{
+  "schema": "phaseloom-spec-v1",
+  "name": "phaseloom",
+  "version": "0.1.0",
+  "edition": "2021",
+  "repo_contract": {
+    "zero_comments": true,
+    "enforced_by": "tests/repo_contract.rs",
+    "local_paths_forbidden": true,
+    "excluded_mechanisms": [
+      "scs_edge_coloring",
+      "dpws",
+      "alpha_annealing",
+      "synchronous_jacobi",
+      "tabu",
+      "partition_crossover",
+      "visualization",
+      "kperf"
+    ]
+  },
+  "crate_layout": {
+    "src/lib.rs": "public_module_exports",
+    "src/main.rs": "cli_entrypoint_solve_profile_certify_generate_torus",
+    "src/graph.rs": "streaming_gset_loader_unit_deg4_csr_vertex_coloring_torus_generator",
+    "src/s1.rs": "s1_u16_w8_neon_and_portable_vertex_gs_fused_bisector64_neon_8x8_transpose",
+    "src/s3.rs": "s3_f64_w2_w4_neon_and_portable_vertex_gs_emergent_plane_householder",
+    "src/msc.rs": "metropolis_msc_64way_checkerboard_binomial64_transpose64x64",
+    "src/rgcx.rs": "lemma1_exact_pair_exchange_butterfly2_all_scratch_pool",
+    "src/torus_cert.rs": "fusion_blossom_0_2_12_dual_mwpm_64mib_stack_manhattan_seam_projection",
+    "src/profile.rs": "topology_classifier_and_auto_router_decision_table",
+    "src/solver.rs": "trial_batch_orchestrator_4gib_ram_guard_unbiased_checkpoint_curve",
+    "tests/repo_contract.rs": "mechanical_zero_comment_zero_local_path_clean_room_validator"
+  },
+  "cli_subcommands": [
+    {
+      "name": "solve",
+      "usage": "phaseloom solve <path> [--kernel auto|s1|s3|metropolis-msc] [--no-certify] [--no-warm-start] [--replicas N] [--interval N] [--sweeps N] [--warmup N] [--alpha F] [--temperature F] [--pair-schedule butterfly2|all] [--trials N] [--seed N] [--cores N] [--parallel-mode inside|trials] [--target N] [--stop-on-target] [--certify-attempts N] [--json-out PATH]"
+    },
+    {
+      "name": "profile",
+      "usage": "phaseloom profile <path> [--no-certify] [--json]"
+    },
+    {
+      "name": "certify",
+      "usage": "phaseloom certify <path> [--attempts N] [--seed N] [--json]"
+    },
+    {
+      "name": "generate-torus",
+      "usage": "phaseloom generate-torus --dim <2|3> --length L --seed S --out PATH"
+    }
+  ],
+  "auto_router_table": [
+    {
+      "topology": "signed_torus_2d",
+      "condition": "N <= 1500, certify=true",
+      "kernel": "s1",
+      "replicas": 32,
+      "interval": 64,
+      "warmup_sweeps": 64,
+      "sweeps": 4096,
+      "alpha_deg": 3.5,
+      "pair_schedule": "butterfly2",
+      "certify_attempts": 1,
+      "warm_start_mwpm": true,
+      "warm_start_jitter_deg": 15.0,
+      "warm_start_random_frac": 0.5
+    },
+    {
+      "topology": "signed_torus_2d",
+      "condition": "N <= 1500, certify=false",
+      "kernel": "s1",
+      "replicas": 32,
+      "interval": 64,
+      "warmup_sweeps": 64,
+      "sweeps": 4096,
+      "alpha_deg": 1.5,
+      "pair_schedule": "butterfly2",
+      "warm_start_mwpm": false
+    },
+    {
+      "topology": "signed_torus_2d",
+      "condition": "1500 < N < 150000, certify=true",
+      "kernel": "s1",
+      "replicas": 64,
+      "interval": 64,
+      "warmup_sweeps": 64,
+      "sweeps": 4096,
+      "alpha_deg": 3.5,
+      "pair_schedule": "butterfly2",
+      "certify_attempts": 1,
+      "warm_start_mwpm": true,
+      "warm_start_jitter_deg": 15.0,
+      "warm_start_random_frac": 0.5
+    },
+    {
+      "topology": "signed_torus_2d",
+      "condition": "N >= 150000, certify=true",
+      "kernel": "s1",
+      "replicas": 128,
+      "interval": 64,
+      "warmup_sweeps": 64,
+      "sweeps": 8192,
+      "alpha_deg": 3.5,
+      "pair_schedule": "butterfly2",
+      "certify_attempts": 1,
+      "warm_start_mwpm": true,
+      "warm_start_jitter_deg": 15.0,
+      "warm_start_random_frac": 0.5
+    },
+    {
+      "topology": "signed_torus_2d",
+      "condition": "N > 1500, certify=false",
+      "kernel": "s1",
+      "replicas": "64 (N < 150000) or 128 (N >= 150000)",
+      "interval": 64,
+      "warmup_sweeps": 256,
+      "sweeps": "4096 or 8192",
+      "alpha_deg": 1.5,
+      "pair_schedule": "butterfly2",
+      "warm_start_mwpm": false
+    },
+    {
+      "topology": "weighted_bimodal_2d",
+      "condition": "|w| > 1 and max_degree <= 8",
+      "kernel": "s3",
+      "replicas": 48,
+      "interval": 128,
+      "warmup_sweeps": 256,
+      "sweeps": 4096,
+      "alpha_deg": 0.5,
+      "pair_schedule": "butterfly2"
+    },
+    {
+      "topology": "bipartite_3d",
+      "condition": "bipartite, unit +-1 weights, deg == 6",
+      "kernel": "s1",
+      "replicas": 64,
+      "interval": 128,
+      "warmup_sweeps": 256,
+      "sweeps": 4096,
+      "alpha_deg": 7.0,
+      "pair_schedule": "butterfly2"
+    },
+    {
+      "topology": "general_sparse",
+      "condition": "fallback",
+      "kernel": "s1",
+      "replicas": 64,
+      "interval": 64,
+      "warmup_sweeps": 256,
+      "sweeps": 2048,
+      "alpha_deg": 1.5,
+      "pair_schedule": "butterfly2"
+    }
+  ],
+  "verified_smoke_benchmarks": {
+    "G81_auto_s1": {
+      "N": 20000,
+      "M": 40000,
+      "vertex_colors": 2,
+      "kernel": "s1",
+      "hits": "8/8",
+      "certified_cut": 14060,
+      "cert_s": 0.1457,
+      "mean_trial_s": 0.3335,
+      "total_cert_plus_trial_s": 0.4792
+    },
+    "G72_auto_s1": {
+      "N": 10000,
+      "M": 20000,
+      "vertex_colors": 2,
+      "kernel": "s1",
+      "hits": "8/8",
+      "certified_cut": 7008,
+      "cert_s": 0.0935,
+      "mean_trial_s": 0.0751,
+      "total_cert_plus_trial_s": 0.1686
+    },
+    "G50_nonbipartite_kcolor_s1": {
+      "N": 3000,
+      "M": 6000,
+      "vertex_colors": 4,
+      "kernel": "s1",
+      "hits": "4/4",
+      "best_cut": 5880,
+      "mean_trial_s": 0.0263
+    },
+    "chook_tp2d_l40_s1_auto_s3": {
+      "N": 1600,
+      "M": 3200,
+      "vertex_colors": 2,
+      "kernel": "s3",
+      "alpha_deg": 0.5,
+      "hits": "4/4",
+      "planted_exact_cut": 1441,
+      "mean_trial_s": 0.2006
+    },
+    "G81_metropolis_msc": {
+      "N": 20000,
+      "M": 40000,
+      "vertex_colors": 2,
+      "kernel": "metropolis-msc",
+      "temperature": 0.23,
+      "hits": "4/4",
+      "certified_cut": 14060,
+      "cert_s": 0.1275,
+      "mean_trial_s": 0.6419,
+      "total_cert_plus_trial_s": 0.7694
+    }
+  }
+}

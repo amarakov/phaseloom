@@ -1,0 +1,423 @@
+use clap::{Parser, Subcommand};
+use phaseloom::graph::{load_gset_file, write_torus_gset, TorusDim, VertexColoring};
+use phaseloom::profile::{GraphProfile, KernelKind, ParallelMode, SolveConfig};
+use phaseloom::rgcx::PairSchedule;
+use phaseloom::solver::{run_solve_batch, BatchRunOptions};
+use phaseloom::torus_cert::certify_torus_graph;
+use serde::Serialize;
+use std::fs;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::Instant;
+
+#[derive(Parser)]
+#[command(name = "phaseloom", version, about = "SCS-free continuous-phase S1/S3 + Butterfly2 RGCX + 64-way MSC Metropolis + MWPM 2D torus MaxCut solver")]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(clap::Args)]
+struct SolveArgs {
+    #[arg(help = "Path to GSET graph file")]
+    path: PathBuf,
+    #[arg(long, default_value = "auto", help = "Kernel: auto, s1, s3, or metropolis-msc")]
+    kernel: String,
+    #[arg(long, default_value_t = false, help = "Disable 2D torus fusion-blossom certification")]
+    no_certify: bool,
+    #[arg(long, default_value_t = false, help = "Disable 50/50 shifted-seam MWPM warm-start")]
+    no_warm_start: bool,
+    #[arg(short = 'R', long, help = "Replica count R")]
+    replicas: Option<usize>,
+    #[arg(short = 'k', long, help = "Sweeps between RGCX passes")]
+    interval: Option<usize>,
+    #[arg(short = 's', long, help = "Total sweeps per replica")]
+    sweeps: Option<usize>,
+    #[arg(long, help = "Warmup sweeps s0 before first RGCX pass")]
+    warmup: Option<usize>,
+    #[arg(long, help = "Fixed step angle alpha in degrees")]
+    alpha: Option<f64>,
+    #[arg(short = 'T', long, help = "Fixed temperature T for metropolis-msc")]
+    temperature: Option<f64>,
+    #[arg(long, default_value = "butterfly2", help = "RGCX pair schedule: butterfly2 or all")]
+    pair_schedule: String,
+    #[arg(long, default_value_t = 1, help = "Number of independent trials")]
+    trials: usize,
+    #[arg(long, default_value_t = 1, help = "Base random seed")]
+    seed: u64,
+    #[arg(long, help = "CPU worker threads (default: logical cores)")]
+    cores: Option<usize>,
+    #[arg(long, default_value = "inside", help = "Parallel mode: inside or trials")]
+    parallel_mode: String,
+    #[arg(long, help = "Known target cut for hit tracking and optional early stop")]
+    target: Option<i64>,
+    #[arg(long, default_value_t = false, help = "Stop a trial immediately upon reaching target")]
+    stop_on_target: bool,
+    #[arg(long, help = "Certifier tie-break attempts on 2D signed torus")]
+    certify_attempts: Option<usize>,
+    #[arg(long, help = "Write full JSON solve report to PATH")]
+    json_out: Option<PathBuf>,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    #[command(about = "Solve a GSET MaxCut instance using auto-routed or explicit kernel settings")]
+    Solve(Box<SolveArgs>),
+    #[command(about = "Inspect graph topology and print auto-selected SolveConfig")]
+    Profile {
+        #[arg(help = "Path to GSET graph file")]
+        path: PathBuf,
+        #[arg(long, default_value_t = false, help = "Profile with certification disabled")]
+        no_certify: bool,
+        #[arg(long, default_value_t = false, help = "Emit machine-readable JSON")]
+        json: bool,
+    },
+    #[command(about = "Run standalone fusion-blossom dual MWPM certification on a 2D signed torus")]
+    Certify {
+        #[arg(help = "Path to GSET graph file")]
+        path: PathBuf,
+        #[arg(long, default_value_t = 1, help = "Number of matching attempts")]
+        attempts: usize,
+        #[arg(long, default_value_t = 0, help = "Random seed for attempts > 0")]
+        seed: u64,
+        #[arg(long, default_value_t = false, help = "Emit machine-readable JSON")]
+        json: bool,
+    },
+    #[command(about = "Generate a deterministic periodic +-1 2D or 3D torus in GSET format")]
+    GenerateTorus {
+        #[arg(long, help = "Torus dimension: 2 or 3")]
+        dim: u8,
+        #[arg(long, help = "Side length L (>= 3)")]
+        length: usize,
+        #[arg(long, default_value_t = 1, help = "Deterministic ChaCha8Rng seed")]
+        seed: u64,
+        #[arg(long, help = "Output GSET file path")]
+        out: PathBuf,
+    },
+}
+
+#[derive(Serialize)]
+struct ProfileOutput {
+    profile: GraphProfile,
+    auto_config: SolveConfig,
+}
+
+#[derive(Serialize)]
+struct CertifyOutput {
+    supported_torus: bool,
+    certify_time_s: f64,
+    width: Option<usize>,
+    height: Option<usize>,
+    odd_faces: Option<usize>,
+    upper_bound: Option<i64>,
+    attempts_run: usize,
+    first_feasible_try: Option<usize>,
+    certified_direct: bool,
+    winding: Option<[bool; 2]>,
+}
+
+fn run() -> Result<(), String> {
+    let cli = Cli::parse();
+    match cli.command {
+        Commands::Solve(args) => {
+            let SolveArgs {
+                path,
+                kernel,
+                no_certify,
+                no_warm_start,
+                replicas,
+                interval,
+                sweeps,
+                warmup,
+                alpha,
+                temperature,
+                pair_schedule,
+                trials,
+                seed,
+                cores,
+                parallel_mode,
+                target,
+                stop_on_target,
+                certify_attempts,
+                json_out,
+            } = *args;
+            let graph = load_gset_file(&path)?;
+            let coloring = VertexColoring::compute(&graph);
+            let profile = GraphProfile::analyze(&graph, &coloring);
+            let mut cfg = SolveConfig::auto_for(&profile, !no_certify);
+
+            if let Some(explicit_k) = KernelKind::parse_explicit(&kernel)? {
+                cfg.kernel = explicit_k;
+                if explicit_k == KernelKind::MetropolisMsc {
+                    if replicas.is_none() {
+                        let w = explicit_k.lane_width();
+                        cfg.replicas = cfg.replicas.div_ceil(w) * w;
+                    }
+                    if sweeps.is_none() {
+                        cfg.sweeps = cfg.sweeps.max(8192);
+                    }
+                }
+            }
+            if no_certify {
+                cfg.certify_torus = false;
+                cfg.warm_start_mwpm = false;
+            }
+            if no_warm_start {
+                cfg.warm_start_mwpm = false;
+            }
+            if let Some(r) = replicas {
+                cfg.replicas = r;
+            }
+            if let Some(k) = interval {
+                cfg.interval = k;
+            }
+            if let Some(s) = sweeps {
+                cfg.sweeps = s;
+            }
+            if let Some(s0) = warmup {
+                cfg.warmup_sweeps = s0;
+            }
+            if let Some(a) = alpha {
+                cfg.alpha_deg = a;
+            }
+            if let Some(t) = temperature {
+                cfg.temperature = t;
+            }
+            if let Some(att) = certify_attempts {
+                cfg.certify_attempts = att;
+            }
+            cfg.pair_schedule = PairSchedule::parse(&pair_schedule)?;
+
+            let pmode = ParallelMode::parse(&parallel_mode)?;
+            let n_cores = cores.unwrap_or_else(num_cpus::get).max(1);
+
+            let report = run_solve_batch(
+                graph,
+                coloring,
+                profile,
+                cfg,
+                BatchRunOptions {
+                    trials,
+                    seed,
+                    cores: n_cores,
+                    parallel_mode: pmode,
+                    target_cut: target,
+                    stop_on_target,
+                },
+            )?;
+
+            let dyn_param = if report.config.kernel == KernelKind::MetropolisMsc {
+                format!("T={:.3}", report.config.temperature)
+            } else {
+                format!("alpha={:.2}deg", report.config.alpha_deg)
+            };
+            if let Some(cert) = &report.certification {
+                println!(
+                    "graph={} N={} M={} colors={} kernel={} R={} k={} s0={} {} sched={}",
+                    path.display(),
+                    report.profile.num_nodes,
+                    report.profile.num_edges,
+                    report.profile.vertex_colors,
+                    report.config.kernel.as_str(),
+                    report.config.replicas,
+                    report.config.interval,
+                    report.config.warmup_sweeps,
+                    dyn_param,
+                    report.config.pair_schedule.as_str(),
+                );
+                println!(
+                    "cert=U:{} direct={} optimal={} gap={:?} cert_s={:.4} ws={} hits={}/{} best={} mean={:.2} mean_trial_s={:.4} batch_s={:.4}",
+                    cert.upper_bound.unwrap_or(0),
+                    cert.certified_direct,
+                    cert.certified_optimal,
+                    cert.optimality_gap,
+                    cert.certify_time_s,
+                    cert.warm_start_used,
+                    report.hits,
+                    report.trials,
+                    report.best_cut,
+                    report.mean_cut,
+                    report.mean_trial_wall_s,
+                    report.batch_wall_s,
+                );
+            } else {
+                println!(
+                    "graph={} N={} M={} colors={} kernel={} R={} k={} s0={} {} sched={}",
+                    path.display(),
+                    report.profile.num_nodes,
+                    report.profile.num_edges,
+                    report.profile.vertex_colors,
+                    report.config.kernel.as_str(),
+                    report.config.replicas,
+                    report.config.interval,
+                    report.config.warmup_sweeps,
+                    dyn_param,
+                    report.config.pair_schedule.as_str(),
+                );
+                println!(
+                    "hits={}/{} best={} mean={:.2} min={} mean_trial_s={:.4} batch_s={:.4} split=dyn:{:.1}%/align:{:.1}%/rgcx:{:.1}%",
+                    report.hits,
+                    report.trials,
+                    report.best_cut,
+                    report.mean_cut,
+                    report.min_cut,
+                    report.mean_trial_wall_s,
+                    report.batch_wall_s,
+                    report.dynamics_pct,
+                    report.align_pct,
+                    report.rgcx_pct,
+                );
+            }
+
+            if let Some(out_path) = json_out {
+                if let Some(parent) = out_path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        fs::create_dir_all(parent).map_err(|e| {
+                            format!("failed to create dir '{}': {}", parent.display(), e)
+                        })?;
+                    }
+                }
+                let body = serde_json::to_string_pretty(&report)
+                    .map_err(|e| format!("failed to serialize report: {}", e))?;
+                fs::write(&out_path, body)
+                    .map_err(|e| format!("failed to write '{}': {}", out_path.display(), e))?;
+            }
+            Ok(())
+        }
+        Commands::Profile {
+            path,
+            no_certify,
+            json,
+        } => {
+            let graph = load_gset_file(&path)?;
+            let coloring = VertexColoring::compute(&graph);
+            let profile = GraphProfile::analyze(&graph, &coloring);
+            let auto_config = SolveConfig::auto_for(&profile, !no_certify);
+            let out = ProfileOutput {
+                profile,
+                auto_config,
+            };
+            if json {
+                let s = serde_json::to_string_pretty(&out)
+                    .map_err(|e| format!("failed to serialize profile: {}", e))?;
+                println!("{}", s);
+            } else {
+                println!(
+                    "N={} M={} deg=[{},{}] bipartite={} colors={} weights=[{},{}] topology={:?}",
+                    out.profile.num_nodes,
+                    out.profile.num_edges,
+                    out.profile.min_degree,
+                    out.profile.max_degree,
+                    out.profile.is_bipartite,
+                    out.profile.vertex_colors,
+                    out.profile.weight_min,
+                    out.profile.weight_max,
+                    out.profile.topology,
+                );
+                println!(
+                    "auto: kernel={} R={} k={} s0={} sweeps={} alpha={}deg sched={} certify={} ws={}",
+                    out.auto_config.kernel.as_str(),
+                    out.auto_config.replicas,
+                    out.auto_config.interval,
+                    out.auto_config.warmup_sweeps,
+                    out.auto_config.sweeps,
+                    out.auto_config.alpha_deg,
+                    out.auto_config.pair_schedule.as_str(),
+                    out.auto_config.certify_torus,
+                    out.auto_config.warm_start_mwpm,
+                );
+            }
+            Ok(())
+        }
+        Commands::Certify {
+            path,
+            attempts,
+            seed,
+            json,
+        } => {
+            let graph = load_gset_file(&path)?;
+            let t0 = Instant::now();
+            let res = certify_torus_graph(&graph, attempts, seed, true)?;
+            let dt = t0.elapsed().as_secs_f64();
+            let out = match res {
+                Some((dec, repair)) => CertifyOutput {
+                    supported_torus: true,
+                    certify_time_s: dt,
+                    width: Some(dec.width),
+                    height: Some(dec.height),
+                    odd_faces: Some(dec.odd_faces),
+                    upper_bound: Some(dec.upper_bound),
+                    attempts_run: dec.attempts.len(),
+                    first_feasible_try: dec.first_feasible_try,
+                    certified_direct: dec.first_witness.is_some(),
+                    winding: Some(repair.winding),
+                },
+                None => CertifyOutput {
+                    supported_torus: false,
+                    certify_time_s: dt,
+                    width: None,
+                    height: None,
+                    odd_faces: None,
+                    upper_bound: None,
+                    attempts_run: 0,
+                    first_feasible_try: None,
+                    certified_direct: false,
+                    winding: None,
+                },
+            };
+            if json {
+                let s = serde_json::to_string_pretty(&out)
+                    .map_err(|e| format!("failed to serialize certify output: {}", e))?;
+                println!("{}", s);
+            } else if out.supported_torus {
+                println!(
+                    "torus={}x{} odd_faces={} upper_bound={} direct={} winding={:?} attempts={} time_s={:.4}",
+                    out.width.unwrap_or(0),
+                    out.height.unwrap_or(0),
+                    out.odd_faces.unwrap_or(0),
+                    out.upper_bound.unwrap_or(0),
+                    out.certified_direct,
+                    out.winding.unwrap_or([false, false]),
+                    out.attempts_run,
+                    out.certify_time_s,
+                );
+            } else {
+                println!("supported_torus=false time_s={:.4}", out.certify_time_s);
+            }
+            Ok(())
+        }
+        Commands::GenerateTorus {
+            dim,
+            length,
+            seed,
+            out,
+        } => {
+            let tdim = match dim {
+                2 => TorusDim::D2,
+                3 => TorusDim::D3,
+                other => return Err(format!("invalid --dim {}: expected 2 or 3", other)),
+            };
+            let (n, m) = write_torus_gset(&out, tdim, length, seed)?;
+            println!(
+                "generated dim={}D L={} N={} M={} seed={} out={}",
+                dim,
+                length,
+                n,
+                m,
+                seed,
+                out.display()
+            );
+            Ok(())
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {}", e);
+            ExitCode::FAILURE
+        }
+    }
+}

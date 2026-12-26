@@ -1,0 +1,896 @@
+use crate::graph::{Adjacency, Graph, INDEX_MASK_U32};
+use crate::s1::U16_HALF_TURN;
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use std::ops::{Deref, DerefMut};
+use std::sync::Mutex;
+
+pub trait ContinuousReplica: Send {
+    fn global_flip(&mut self);
+    fn swap_cluster(&mut self, other: &mut Self, verts: &[u32], flip_on_swap: bool);
+}
+
+impl ContinuousReplica for () {
+    #[inline(always)]
+    fn global_flip(&mut self) {}
+
+    #[inline(always)]
+    fn swap_cluster(&mut self, _other: &mut Self, _verts: &[u32], _flip_on_swap: bool) {}
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct S1Replica(pub Vec<u16>);
+
+impl ContinuousReplica for S1Replica {
+    #[inline]
+    fn global_flip(&mut self) {
+        for p in &mut self.0 {
+            *p ^= U16_HALF_TURN;
+        }
+    }
+
+    #[inline]
+    fn swap_cluster(&mut self, other: &mut Self, verts: &[u32], flip_on_swap: bool) {
+        let len = self.0.len();
+        assert_eq!(len, other.0.len());
+        let a_slice = &mut self.0[..len];
+        let b_slice = &mut other.0[..len];
+        if !flip_on_swap {
+            for &v in verts {
+                let idx = v as usize;
+                std::mem::swap(&mut a_slice[idx], &mut b_slice[idx]);
+            }
+        } else {
+            for &v in verts {
+                let idx = v as usize;
+                let a = a_slice[idx] ^ U16_HALF_TURN;
+                let b = b_slice[idx] ^ U16_HALF_TURN;
+                a_slice[idx] = b;
+                b_slice[idx] = a;
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct S3ReplicaF64(pub Vec<[f64; 4]>);
+
+impl ContinuousReplica for S3ReplicaF64 {
+    #[inline]
+    fn global_flip(&mut self) {
+        for v in &mut self.0 {
+            v[0] = -v[0];
+            v[1] = -v[1];
+            v[2] = -v[2];
+            v[3] = -v[3];
+        }
+    }
+
+    #[inline]
+    fn swap_cluster(&mut self, other: &mut Self, verts: &[u32], flip_on_swap: bool) {
+        let len = self.0.len();
+        assert_eq!(len, other.0.len());
+        let a_slice = &mut self.0[..len];
+        let b_slice = &mut other.0[..len];
+        if !flip_on_swap {
+            for &v in verts {
+                let idx = v as usize;
+                std::mem::swap(&mut a_slice[idx], &mut b_slice[idx]);
+            }
+        } else {
+            for &v in verts {
+                let idx = v as usize;
+                let a = a_slice[idx];
+                let b = b_slice[idx];
+                a_slice[idx] = [-b[0], -b[1], -b[2], -b[3]];
+                b_slice[idx] = [-a[0], -a[1], -a[2], -a[3]];
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RgcxReplica<C: ContinuousReplica> {
+    pub bits: Vec<u64>,
+    pub cut: i64,
+    pub cont_flipped: bool,
+    pub cont: C,
+}
+
+impl<C: ContinuousReplica> RgcxReplica<C> {
+    pub fn new(bits: Vec<u64>, cut: i64, cont: C) -> Self {
+        Self {
+            bits,
+            cut,
+            cont_flipped: false,
+            cont,
+        }
+    }
+
+    pub fn new_for_graph(graph: &Graph, mut bits: Vec<u64>, cut: i64, cont: C) -> Self {
+        assert_eq!(bits.len(), graph.num_words());
+        if let Some(last) = bits.last_mut() {
+            *last &= graph.last_word_mask();
+        }
+        Self {
+            bits,
+            cut,
+            cont_flipped: false,
+            cont,
+        }
+    }
+
+    #[inline]
+    pub fn flush_lazy_flip(&mut self) {
+        if self.cont_flipped {
+            self.cont.global_flip();
+            self.cont_flipped = false;
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RgcxWorkspace {
+    xor_bits: Vec<u64>,
+    stamp: Vec<u16>,
+    cur_stamp: u16,
+    cluster: Vec<u32>,
+}
+
+impl RgcxWorkspace {
+    pub fn new(graph: &Graph) -> Self {
+        Self {
+            xor_bits: vec![0u64; graph.num_words()],
+            stamp: vec![0u16; graph.num_nodes()],
+            cur_stamp: 0,
+            cluster: vec![0u32; (graph.num_nodes() / 2).max(1)],
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct PairExchangeStats {
+    pub skipped_identical: bool,
+    pub global_flipped: bool,
+    pub disagreement_nodes: usize,
+    pub num_clusters: usize,
+    pub exchanged_clusters: usize,
+    pub cut_gain: i64,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RgcxPassStats {
+    pub total_pairs: usize,
+    pub skipped_identical_pairs: usize,
+    pub total_disagreement_nodes: usize,
+    pub total_clusters: usize,
+    pub exchanged_clusters: usize,
+    pub total_cut_gain: i64,
+}
+
+impl RgcxPassStats {
+    #[inline]
+    pub fn merge(&mut self, p: PairExchangeStats) {
+        self.total_pairs += 1;
+        if p.skipped_identical {
+            self.skipped_identical_pairs += 1;
+        }
+        self.total_disagreement_nodes += p.disagreement_nodes;
+        self.total_clusters += p.num_clusters;
+        self.exchanged_clusters += p.exchanged_clusters;
+        self.total_cut_gain += p.cut_gain;
+    }
+
+    #[inline]
+    pub fn accumulate(&mut self, other: RgcxPassStats) {
+        self.total_pairs += other.total_pairs;
+        self.skipped_identical_pairs += other.skipped_identical_pairs;
+        self.total_disagreement_nodes += other.total_disagreement_nodes;
+        self.total_clusters += other.total_clusters;
+        self.exchanged_clusters += other.exchanged_clusters;
+        self.total_cut_gain += other.total_cut_gain;
+    }
+}
+
+pub fn pair_exchange<C: ContinuousReplica>(
+    graph: &Graph,
+    ws: &mut RgcxWorkspace,
+    rep_a: &mut RgcxReplica<C>,
+    rep_b: &mut RgcxReplica<C>,
+) -> PairExchangeStats {
+    let num_words = graph.num_words();
+    let num_nodes = graph.num_nodes();
+    if num_nodes == 0 {
+        return PairExchangeStats {
+            skipped_identical: true,
+            ..Default::default()
+        };
+    }
+
+    assert_eq!(rep_a.bits.len(), num_words);
+    assert_eq!(rep_b.bits.len(), num_words);
+    assert!(ws.xor_bits.len() >= num_words);
+    assert!(ws.stamp.len() >= num_nodes);
+    assert!(ws.cluster.len() >= (num_nodes / 2).max(1));
+
+    let last_w = num_words - 1;
+    let last_mask = graph.last_word_mask();
+    rep_a.bits[last_w] &= last_mask;
+    rep_b.bits[last_w] &= last_mask;
+
+    let mut d = 0usize;
+    for w in 0..last_w {
+        let x = rep_a.bits[w] ^ rep_b.bits[w];
+        ws.xor_bits[w] = x;
+        d += x.count_ones() as usize;
+    }
+    let last_x = (rep_a.bits[last_w] ^ rep_b.bits[last_w]) & last_mask;
+    ws.xor_bits[last_w] = last_x;
+    d += last_x.count_ones() as usize;
+
+    if d == 0 {
+        return PairExchangeStats {
+            skipped_identical: true,
+            ..Default::default()
+        };
+    }
+
+    let mut global_flipped = false;
+    if d > num_nodes / 2 {
+        global_flipped = true;
+        for w in 0..num_words {
+            rep_b.bits[w] = !rep_b.bits[w];
+            ws.xor_bits[w] = !ws.xor_bits[w];
+        }
+        rep_b.bits[last_w] &= last_mask;
+        ws.xor_bits[last_w] &= last_mask;
+        rep_b.cont_flipped = !rep_b.cont_flipped;
+        d = num_nodes - d;
+        if d == 0 {
+            return PairExchangeStats {
+                skipped_identical: true,
+                global_flipped: true,
+                ..Default::default()
+            };
+        }
+    }
+
+    let (t, u) = if rep_a.cut >= rep_b.cut {
+        (rep_a, rep_b)
+    } else {
+        (rep_b, rep_a)
+    };
+
+    ws.cur_stamp = ws.cur_stamp.wrapping_add(1);
+    if ws.cur_stamp == 0 {
+        ws.stamp.fill(0);
+        ws.cur_stamp = 1;
+    }
+    let cur_stamp = ws.cur_stamp;
+
+    let mut num_clusters = 0usize;
+    let mut exchanged_clusters = 0usize;
+    let mut total_gain = 0i64;
+    let flip_on_swap = t.cont_flipped ^ u.cont_flipped;
+
+    match graph.adj() {
+        Adjacency::UnitDeg4(adj4) => {
+            assert_eq!(adj4.len(), num_nodes);
+            for w in 0..num_words {
+                let mut rem = ws.xor_bits[w];
+                while rem != 0 {
+                    let tz = rem.trailing_zeros() as usize;
+                    rem &= rem - 1;
+                    let start = (w << 6) + tz;
+                    debug_assert!(start < num_nodes);
+                    if ws.stamp[start] == cur_stamp {
+                        continue;
+                    }
+
+                    ws.stamp[start] = cur_stamp;
+                    ws.cluster[0] = start as u32;
+                    let mut head = 0usize;
+                    let mut tail = 1usize;
+                    let mut delta = 0i64;
+
+                    while head < tail {
+                        let i = ws.cluster[head] as usize;
+                        head += 1;
+                        debug_assert!(i < num_nodes);
+                        let si = (t.bits[i >> 6] >> (i & 63)) & 1;
+                        let nbrs = adj4[i];
+                        for entry in nbrs {
+                            let j = (entry & INDEX_MASK_U32) as usize;
+                            debug_assert!(j < num_nodes);
+                            let j_in_d = ((ws.xor_bits[j >> 6] >> (j & 63)) & 1) != 0;
+                            if j_in_d {
+                                if ws.stamp[j] != cur_stamp {
+                                    ws.stamp[j] = cur_stamp;
+                                    debug_assert!(tail < ws.cluster.len());
+                                    ws.cluster[tail] = j as u32;
+                                    tail += 1;
+                                }
+                            } else {
+                                let sj = (t.bits[j >> 6] >> (j & 63)) & 1;
+                                let neg = ((si ^ sj) ^ ((entry >> 31) as u64)) as i64;
+                                delta += 1 - (neg << 1);
+                            }
+                        }
+                    }
+
+                    num_clusters += 1;
+                    if delta > 0 {
+                        exchanged_clusters += 1;
+                        total_gain += delta;
+                        let verts = &ws.cluster[..tail];
+                        for &v in verts {
+                            let vi = v as usize;
+                            let mask = 1u64 << (vi & 63);
+                            t.bits[vi >> 6] ^= mask;
+                            u.bits[vi >> 6] ^= mask;
+                        }
+                        t.cont.swap_cluster(&mut u.cont, verts, flip_on_swap);
+                        t.cut += delta;
+                        u.cut -= delta;
+                    }
+                }
+            }
+        }
+        Adjacency::Csr {
+            offsets,
+            nbr_idx,
+            nbr_w,
+        } => {
+            assert_eq!(offsets.len(), num_nodes + 1);
+            assert_eq!(nbr_idx.len(), nbr_w.len());
+            for w in 0..num_words {
+                let mut rem = ws.xor_bits[w];
+                while rem != 0 {
+                    let tz = rem.trailing_zeros() as usize;
+                    rem &= rem - 1;
+                    let start = (w << 6) + tz;
+                    debug_assert!(start < num_nodes);
+                    if ws.stamp[start] == cur_stamp {
+                        continue;
+                    }
+
+                    ws.stamp[start] = cur_stamp;
+                    ws.cluster[0] = start as u32;
+                    let mut head = 0usize;
+                    let mut tail = 1usize;
+                    let mut delta = 0i64;
+
+                    while head < tail {
+                        let i = ws.cluster[head] as usize;
+                        head += 1;
+                        let si = (t.bits[i >> 6] >> (i & 63)) & 1;
+                        let lo = offsets[i] as usize;
+                        let hi = offsets[i + 1] as usize;
+                        for e in lo..hi {
+                            let j = nbr_idx[e] as usize;
+                            let j_in_d = ((ws.xor_bits[j >> 6] >> (j & 63)) & 1) != 0;
+                            if j_in_d {
+                                if ws.stamp[j] != cur_stamp {
+                                    ws.stamp[j] = cur_stamp;
+                                    debug_assert!(tail < ws.cluster.len());
+                                    ws.cluster[tail] = j as u32;
+                                    tail += 1;
+                                }
+                            } else {
+                                let sj = (t.bits[j >> 6] >> (j & 63)) & 1;
+                                let w_ij = i64::from(nbr_w[e]);
+                                delta += if si == sj { w_ij } else { -w_ij };
+                            }
+                        }
+                    }
+
+                    num_clusters += 1;
+                    if delta > 0 {
+                        exchanged_clusters += 1;
+                        total_gain += delta;
+                        let verts = &ws.cluster[..tail];
+                        for &v in verts {
+                            let vi = v as usize;
+                            let mask = 1u64 << (vi & 63);
+                            t.bits[vi >> 6] ^= mask;
+                            u.bits[vi >> 6] ^= mask;
+                        }
+                        t.cont.swap_cluster(&mut u.cont, verts, flip_on_swap);
+                        t.cut += delta;
+                        u.cut -= delta;
+                    }
+                }
+            }
+        }
+    }
+
+    PairExchangeStats {
+        skipped_identical: false,
+        global_flipped,
+        disagreement_nodes: d,
+        num_clusters,
+        exchanged_clusters,
+        cut_gain: total_gain,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PairSchedule {
+    #[default]
+    Butterfly2,
+    All,
+}
+
+impl PairSchedule {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.to_ascii_lowercase().as_str() {
+            "butterfly2" | "bfly2" => Ok(Self::Butterfly2),
+            "all" | "full" => Ok(Self::All),
+            other => Err(format!(
+                "invalid pair schedule '{}': expected butterfly2 or all",
+                other
+            )),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Butterfly2 => "butterfly2",
+            Self::All => "all",
+        }
+    }
+}
+
+pub fn build_butterfly_rounds(r: usize, coarse_to_fine: bool) -> Vec<Vec<(usize, usize)>> {
+    if r < 2 {
+        return Vec::new();
+    }
+    let p2 = r.next_power_of_two();
+    let mut strides = Vec::new();
+    let mut s = p2 / 2;
+    while s >= 1 {
+        strides.push(s);
+        s >>= 1;
+    }
+    if !coarse_to_fine {
+        strides.reverse();
+    }
+    let mut rounds = Vec::with_capacity(strides.len());
+    for stride in strides {
+        let mut round = Vec::with_capacity(r / 2);
+        for i in 0..r {
+            let j = i ^ stride;
+            if i < j && j < r {
+                round.push((i, j));
+            }
+        }
+        if !round.is_empty() {
+            rounds.push(round);
+        }
+    }
+    rounds
+}
+
+pub struct ScratchPool<T> {
+    items: Mutex<Vec<T>>,
+}
+
+pub struct ScratchGuard<'a, T> {
+    pool: &'a ScratchPool<T>,
+    item: Option<T>,
+}
+
+impl<T> ScratchPool<T> {
+    pub fn new(items: Vec<T>) -> Self {
+        Self {
+            items: Mutex::new(items),
+        }
+    }
+
+    pub fn checkout(&self, fallback: impl FnOnce() -> T) -> ScratchGuard<'_, T> {
+        let item = self
+            .items
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop()
+            .unwrap_or_else(fallback);
+        ScratchGuard {
+            pool: self,
+            item: Some(item),
+        }
+    }
+
+    pub fn into_inner(self) -> Vec<T> {
+        self.items
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl<T> Deref for ScratchGuard<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &Self::Target {
+        self.item.as_ref().expect("scratch guard occupied")
+    }
+}
+
+impl<T> DerefMut for ScratchGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.item.as_mut().expect("scratch guard occupied")
+    }
+}
+
+impl<T> Drop for ScratchGuard<'_, T> {
+    fn drop(&mut self) {
+        if let Some(item) = self.item.take() {
+            if let Ok(mut guard) = self.pool.items.lock() {
+                guard.push(item);
+            }
+        }
+    }
+}
+
+type DiagPair<C> = (usize, usize, RgcxReplica<C>, RgcxReplica<C>, PairExchangeStats);
+
+pub struct RgcxEngine<C: ContinuousReplica> {
+    workspaces: Vec<RgcxWorkspace>,
+    order: Vec<usize>,
+    slots: Vec<Option<RgcxReplica<C>>>,
+    diag_pairs: Vec<DiagPair<C>>,
+}
+
+impl<C: ContinuousReplica> RgcxEngine<C> {
+    pub fn new(graph: &Graph, num_replicas: usize, parallel: bool) -> Self {
+        let num_ws = if parallel {
+            let max_width = (num_replicas / 2).max(1);
+            rayon::current_num_threads().min(max_width).max(1)
+        } else {
+            1
+        };
+        let workspaces = (0..num_ws).map(|_| RgcxWorkspace::new(graph)).collect();
+        Self {
+            workspaces,
+            order: (0..num_replicas).collect(),
+            slots: Vec::with_capacity(num_replicas),
+            diag_pairs: Vec::with_capacity(num_replicas / 2),
+        }
+    }
+
+    pub fn run_pass(
+        &mut self,
+        graph: &Graph,
+        replicas: &mut Vec<RgcxReplica<C>>,
+        parallel: bool,
+        schedule: PairSchedule,
+    ) -> RgcxPassStats {
+        let r = replicas.len();
+        if r < 2 {
+            return RgcxPassStats::default();
+        }
+        match schedule {
+            PairSchedule::Butterfly2 => {
+                let rounds_down = build_butterfly_rounds(r, true);
+                self.sort_order_by_cut(replicas);
+                let mut stats = self.run_disjoint_rounds(graph, replicas, parallel, &rounds_down);
+
+                let rounds_up = build_butterfly_rounds(r, false);
+                self.sort_order_by_cut(replicas);
+                let stats2 = self.run_disjoint_rounds(graph, replicas, parallel, &rounds_up);
+                stats.accumulate(stats2);
+
+                self.flush_all_lazy_flips(replicas, parallel);
+                stats
+            }
+            PairSchedule::All => self.run_all_pairs(graph, replicas, parallel),
+        }
+    }
+
+    fn sort_order_by_cut(&mut self, replicas: &[RgcxReplica<C>]) {
+        let r = replicas.len();
+        self.order.clear();
+        self.order.extend(0..r);
+        self.order
+            .sort_unstable_by(|&a, &b| replicas[b].cut.cmp(&replicas[a].cut).then_with(|| a.cmp(&b)));
+    }
+
+    fn flush_all_lazy_flips(&self, replicas: &mut [RgcxReplica<C>], parallel: bool) {
+        if parallel {
+            replicas.par_iter_mut().for_each(|rep| {
+                rep.flush_lazy_flip();
+            });
+        } else {
+            for rep in replicas.iter_mut() {
+                rep.flush_lazy_flip();
+            }
+        }
+    }
+
+    fn run_all_pairs(
+        &mut self,
+        graph: &Graph,
+        replicas: &mut Vec<RgcxReplica<C>>,
+        parallel: bool,
+    ) -> RgcxPassStats {
+        let r = replicas.len();
+        self.sort_order_by_cut(replicas);
+
+        if !parallel {
+            let mut stats = RgcxPassStats::default();
+            let ws = &mut self.workspaces[0];
+            for p in 0..(r - 1) {
+                let idx_a = self.order[p];
+                for q in (p + 1)..r {
+                    let idx_b = self.order[q];
+                    let ps = if idx_a < idx_b {
+                        let (left, right) = replicas.split_at_mut(idx_b);
+                        pair_exchange(graph, ws, &mut left[idx_a], &mut right[0])
+                    } else {
+                        let (left, right) = replicas.split_at_mut(idx_a);
+                        pair_exchange(graph, ws, &mut right[0], &mut left[idx_b])
+                    };
+                    stats.merge(ps);
+                }
+            }
+            self.flush_all_lazy_flips(replicas, false);
+            return stats;
+        }
+
+        let max_width = (r / 2).max(1);
+        let target_ws = rayon::current_num_threads().min(max_width).max(1);
+        while self.workspaces.len() < target_ws {
+            self.workspaces.push(RgcxWorkspace::new(graph));
+        }
+
+        self.slots.clear();
+        self.slots.extend(replicas.drain(..).map(Some));
+
+        let mut stats = RgcxPassStats::default();
+        let max_diag = 2 * r - 3;
+        let ws_pool = ScratchPool::new(std::mem::take(&mut self.workspaces));
+
+        for diag in 1..=max_diag {
+            let p_min = diag.saturating_sub(r - 1);
+            let p_max = ((diag - 1) / 2).min(r - 2);
+            if p_min > p_max {
+                continue;
+            }
+            let count = p_max - p_min + 1;
+            if count == 1 {
+                let p = p_min;
+                let q = diag - p;
+                let idx_a = self.order[p];
+                let idx_b = self.order[q];
+                let mut ra = self.slots[idx_a].take().expect("disjoint slot a");
+                let mut rb = self.slots[idx_b].take().expect("disjoint slot b");
+                let mut ws = ws_pool.checkout(|| RgcxWorkspace::new(graph));
+                let ps = pair_exchange(graph, &mut ws, &mut ra, &mut rb);
+                stats.merge(ps);
+                self.slots[idx_a] = Some(ra);
+                self.slots[idx_b] = Some(rb);
+                continue;
+            }
+
+            self.diag_pairs.clear();
+            for p in p_min..=p_max {
+                let q = diag - p;
+                let idx_a = self.order[p];
+                let idx_b = self.order[q];
+                let ra = self.slots[idx_a].take().expect("disjoint slot a");
+                let rb = self.slots[idx_b].take().expect("disjoint slot b");
+                self.diag_pairs
+                    .push((idx_a, idx_b, ra, rb, PairExchangeStats::default()));
+            }
+
+            self.diag_pairs.par_iter_mut().for_each_init(
+                || ws_pool.checkout(|| RgcxWorkspace::new(graph)),
+                |ws, (_, _, ra, rb, ps)| {
+                    *ps = pair_exchange(graph, ws, ra, rb);
+                },
+            );
+
+            for (idx_a, idx_b, ra, rb, ps) in self.diag_pairs.drain(..) {
+                stats.merge(ps);
+                self.slots[idx_a] = Some(ra);
+                self.slots[idx_b] = Some(rb);
+            }
+        }
+
+        self.workspaces = ws_pool.into_inner();
+        replicas.extend(self.slots.drain(..).map(|s| s.expect("slot restored")));
+        self.flush_all_lazy_flips(replicas, true);
+        stats
+    }
+
+    fn run_disjoint_rounds(
+        &mut self,
+        graph: &Graph,
+        replicas: &mut Vec<RgcxReplica<C>>,
+        parallel: bool,
+        rounds: &[Vec<(usize, usize)>],
+    ) -> RgcxPassStats {
+        let r = replicas.len();
+        if !parallel {
+            let mut stats = RgcxPassStats::default();
+            let ws = &mut self.workspaces[0];
+            for round in rounds {
+                for &(p, q) in round {
+                    let idx_a = self.order[p];
+                    let idx_b = self.order[q];
+                    let ps = if idx_a < idx_b {
+                        let (left, right) = replicas.split_at_mut(idx_b);
+                        pair_exchange(graph, ws, &mut left[idx_a], &mut right[0])
+                    } else {
+                        let (left, right) = replicas.split_at_mut(idx_a);
+                        pair_exchange(graph, ws, &mut right[0], &mut left[idx_b])
+                    };
+                    stats.merge(ps);
+                }
+            }
+            return stats;
+        }
+
+        let max_width = (r / 2).max(1);
+        let target_ws = rayon::current_num_threads().min(max_width).max(1);
+        while self.workspaces.len() < target_ws {
+            self.workspaces.push(RgcxWorkspace::new(graph));
+        }
+
+        self.slots.clear();
+        self.slots.extend(replicas.drain(..).map(Some));
+
+        let mut stats = RgcxPassStats::default();
+        let ws_pool = ScratchPool::new(std::mem::take(&mut self.workspaces));
+
+        for round in rounds {
+            if round.is_empty() {
+                continue;
+            }
+            if round.len() == 1 {
+                let (p, q) = round[0];
+                let idx_a = self.order[p];
+                let idx_b = self.order[q];
+                let mut ra = self.slots[idx_a].take().expect("disjoint slot a");
+                let mut rb = self.slots[idx_b].take().expect("disjoint slot b");
+                let mut ws = ws_pool.checkout(|| RgcxWorkspace::new(graph));
+                let ps = pair_exchange(graph, &mut ws, &mut ra, &mut rb);
+                stats.merge(ps);
+                self.slots[idx_a] = Some(ra);
+                self.slots[idx_b] = Some(rb);
+                continue;
+            }
+
+            self.diag_pairs.clear();
+            for &(p, q) in round {
+                let idx_a = self.order[p];
+                let idx_b = self.order[q];
+                let ra = self.slots[idx_a].take().expect("disjoint slot a");
+                let rb = self.slots[idx_b].take().expect("disjoint slot b");
+                self.diag_pairs
+                    .push((idx_a, idx_b, ra, rb, PairExchangeStats::default()));
+            }
+
+            self.diag_pairs.par_iter_mut().for_each_init(
+                || ws_pool.checkout(|| RgcxWorkspace::new(graph)),
+                |ws, (_, _, ra, rb, ps)| {
+                    *ps = pair_exchange(graph, ws, ra, rb);
+                },
+            );
+
+            for (idx_a, idx_b, ra, rb, ps) in self.diag_pairs.drain(..) {
+                stats.merge(ps);
+                self.slots[idx_a] = Some(ra);
+                self.slots[idx_b] = Some(rb);
+            }
+        }
+
+        self.workspaces = ws_pool.into_inner();
+        replicas.extend(self.slots.drain(..).map(|s| s.expect("slot restored")));
+        stats
+    }
+}
+
+pub fn best_cut_and_idx<C: ContinuousReplica>(replicas: &[RgcxReplica<C>]) -> (i64, usize) {
+    let mut best_cut = i64::MIN;
+    let mut best_idx = 0usize;
+    for (idx, rep) in replicas.iter().enumerate() {
+        if rep.cut > best_cut {
+            best_cut = rep.cut;
+            best_idx = idx;
+        }
+    }
+    (best_cut, best_idx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::graph::{generate_torus_edges, TorusDim};
+    use rand::{Rng, SeedableRng};
+    use rand_chacha::ChaCha8Rng;
+
+    fn random_s1_replicas(graph: &Graph, r: usize, seed: u64) -> Vec<RgcxReplica<S1Replica>> {
+        let mut rng = ChaCha8Rng::seed_from_u64(seed);
+        let n = graph.num_nodes();
+        (0..r)
+            .map(|_| {
+                let mut phases = Vec::with_capacity(n);
+                let mut bits = vec![0u64; graph.num_words()];
+                for i in 0..n {
+                    let p: u16 = rng.random();
+                    phases.push(p);
+                    if p < U16_HALF_TURN {
+                        bits[i >> 6] |= 1u64 << (i & 63);
+                    }
+                }
+                let cut = graph.calculate_cut_bits(&bits);
+                RgcxReplica::new_for_graph(graph, bits, cut, S1Replica(phases))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn lemma1_conservation_and_non_decrease() {
+        let (n, edges) = generate_torus_edges(TorusDim::D2, 10, 55).unwrap();
+        let g = Graph::from_edges(n, edges).unwrap();
+        let mut reps = random_s1_replicas(&g, 16, 777);
+        let mut ws = RgcxWorkspace::new(&g);
+
+        for i in 0..8 {
+            let before_sum = reps[2 * i].cut + reps[2 * i + 1].cut;
+            let before_max = reps[2 * i].cut.max(reps[2 * i + 1].cut);
+            let (left, right) = reps.split_at_mut(2 * i + 1);
+            let ps = pair_exchange(&g, &mut ws, &mut left[2 * i], &mut right[0]);
+            left[2 * i].flush_lazy_flip();
+            right[0].flush_lazy_flip();
+
+            let cut_a = g.calculate_cut_bits(&left[2 * i].bits);
+            let cut_b = g.calculate_cut_bits(&right[0].bits);
+            assert_eq!(left[2 * i].cut, cut_a);
+            assert_eq!(right[0].cut, cut_b);
+            assert_eq!(cut_a + cut_b, before_sum);
+            assert!(cut_a.max(cut_b) >= before_max);
+            assert_eq!(cut_a.max(cut_b) - before_max, ps.cut_gain);
+
+            for rep in [&left[2 * i], &right[0]] {
+                for u in 0..n {
+                    let bit = ((rep.bits[u >> 6] >> (u & 63)) & 1) != 0;
+                    let phase_bit = rep.cont.0[u] < U16_HALF_TURN;
+                    assert_eq!(bit, phase_bit);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn butterfly2_and_all_are_seq_par_and_csr_bit_identical() {
+        let (n, edges) = generate_torus_edges(TorusDim::D2, 10, 123).unwrap();
+        let g_deg4 = Graph::from_edges(n, edges.clone()).unwrap();
+        let g_csr = Graph::from_edges_csr(n, edges).unwrap();
+
+        for schedule in [PairSchedule::Butterfly2, PairSchedule::All] {
+            let mut reps_seq = random_s1_replicas(&g_deg4, 16, 999);
+            let mut reps_par = reps_seq.clone();
+            let mut reps_csr = reps_seq.clone();
+
+            let mut eng_seq = RgcxEngine::new(&g_deg4, 16, false);
+            let mut eng_par = RgcxEngine::new(&g_deg4, 16, true);
+            let mut eng_csr = RgcxEngine::new(&g_csr, 16, false);
+
+            let st_seq = eng_seq.run_pass(&g_deg4, &mut reps_seq, false, schedule);
+            let st_par = eng_par.run_pass(&g_deg4, &mut reps_par, true, schedule);
+            let st_csr = eng_csr.run_pass(&g_csr, &mut reps_csr, false, schedule);
+
+            assert_eq!(st_seq, st_par);
+            assert_eq!(st_seq, st_csr);
+            for i in 0..16 {
+                assert_eq!(reps_seq[i].cut, reps_par[i].cut);
+                assert_eq!(reps_seq[i].bits, reps_par[i].bits);
+                assert_eq!(reps_seq[i].cont, reps_par[i].cont);
+                assert_eq!(reps_seq[i].cut, reps_csr[i].cut);
+                assert_eq!(reps_seq[i].bits, reps_csr[i].bits);
+                assert_eq!(reps_seq[i].cont, reps_csr[i].cont);
+            }
+        }
+    }
+}

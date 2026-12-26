@@ -1,0 +1,140 @@
+{
+  "schema": "phaseloom-applications-v1",
+  "solver_stack": {
+    "relaxation": [
+      "s1_u16_checkerboard_and_kcolor_vertex_gs",
+      "s3_f64_checkerboard_and_kcolor_vertex_gs"
+    ],
+    "alignment": "branchless_fused_8lane_bisector64",
+    "cluster_exchange": "butterfly2_rgcx",
+    "certifier": "fusion_blossom_mwpm_2d_torus",
+    "warm_start": "hybrid_50_50_shifted_seam_mwpm",
+    "baseline": "metropolis_msc_64way_checkerboard",
+    "excluded_mechanisms": [
+      "scs_edge_coloring",
+      "dpws",
+      "alpha_annealing",
+      "synchronous_jacobi"
+    ]
+  },
+  "structural_sweet_spot": {
+    "graph_properties": [
+      "sparse",
+      "spatially_embedded_or_layered",
+      "frustrated_couplings",
+      "localized_disagreement_droplets"
+    ],
+    "droplet_scaling_observed": {
+      "torus_2d_pm1": "cl_per_pair = 0.03015 * N^0.897 (R2 = 0.9978, N = 800..99856)",
+      "torus_3d_pm1": "cl_per_pair = 0.0378 * N^0.742 (R2 = 0.969, N = 512..4096)"
+    }
+  },
+  "target_applications": [
+    {
+      "id": "vlsi-eda-conflict-resolution",
+      "domain": "semiconductor_eda",
+      "problems": [
+        "phase_shift_mask_double_patterning_lithography",
+        "constrained_via_minimization",
+        "layer_assignment_conflict_graphs"
+      ],
+      "graph_topology": "planar_or_layered_near_planar_2d",
+      "recommended_mode": "s1_kcolor_vertex_gs_plus_butterfly2",
+      "certifier_applicable": "single_layer_planar_or_toroidal_subgraphs",
+      "required_extensions": [
+        "general_planar_open_boundary_mwpm_certifier"
+      ],
+      "historical_link": "Barahona_Grotschel_Junger_Reinelt_1988"
+    },
+    {
+      "id": "qec-correlated-and-3d-decoding",
+      "domain": "quantum_error_correction",
+      "problems": [
+        "correlated_xz_depolarizing_surface_code_mld",
+        "3d_gauge_color_code_decoding",
+        "3d_cluster_state_and_sparse_qldpc_decoding"
+      ],
+      "graph_topology": "coupled_2layer_torus_or_3d_sparse_bipartite",
+      "recommended_mode": "s1_checkerboard_plus_butterfly2",
+      "certifier_applicable": "single_layer_toric_codes_exact_bound",
+      "required_extensions": [
+        "linear_local_field_h_i_support",
+        "multi_layer_syndrome_weight_mapping"
+      ]
+    },
+    {
+      "id": "non_submodular_grid_mrf_map",
+      "domain": "computer_vision_and_inverse_problems",
+      "problems": [
+        "3d_medical_ct_mri_voxel_segmentation",
+        "non_submodular_stereo_disparity_and_occlusion_mrf",
+        "2d_phase_unwrapping_and_3d_seismic_inversion"
+      ],
+      "graph_topology": "2d_pixel_grid_deg4_or_3d_voxel_grid_deg6",
+      "scale_regime": "50k_to_250k_variables",
+      "recommended_mode": "s1_checkerboard_plus_butterfly2",
+      "certifier_applicable": "planar_2d_zero_field_subproblems",
+      "required_extensions": [
+        "linear_local_field_h_i_via_auxiliary_spin_or_direct_bias",
+        "non_unit_integer_pairwise_weights"
+      ]
+    },
+    {
+      "id": "ising_machine_and_qa_hardware_benchmarking",
+      "domain": "quantum_annealing_and_ising_hardware",
+      "problems": [
+        "dwave_chimera_pegasus_zephyr_native_ising",
+        "chook_tile_planting_2d_and_3d",
+        "chook_deceptive_cluster_loops"
+      ],
+      "graph_topology": "sparse_bipartite_or_low_chromatic_tiled_lattices_deg_4_to_20",
+      "recommended_mode": {
+        "pm1_3d_and_dcl": "s1_checkerboard_plus_butterfly2",
+        "weighted_bimodal_2d_tiles": "s3_f64_checkerboard_plus_butterfly2"
+      },
+      "certifier_applicable": "planted_ground_state_known_exact",
+      "required_extensions": []
+    },
+    {
+      "id": "computational_spin_glass_physics",
+      "domain": "statistical_physics_and_materials",
+      "problems": [
+        "3d_edwards_anderson_ground_states_L14_to_L20_droplet_vs_rsb",
+        "2d_toroidal_spin_glass_stiffness_and_domain_wall_fractal_dim_L200_to_L500",
+        "frustrated_lattice_magnets_kagome_pyrochlore_honeycomb",
+        "random_field_ising_model_rfim"
+      ],
+      "graph_topology": "2d_3d_periodic_lattices_and_frustrated_crystals",
+      "recommended_mode": "s1_checkerboard_or_kcolor_plus_butterfly2_plus_mwpm_cert_warmstart_2d",
+      "certifier_applicable": "exact_2d_torus_bound_and_0sweep_direct_witness",
+      "required_extensions": [
+        "linear_local_field_h_i_for_rfim"
+      ]
+    }
+  ],
+  "non_fit_boundaries": [
+    {
+      "class": "dense_all_to_all_qubo_and_sk_spin_glasses",
+      "failure_mechanism": "single_percolating_disagreement_cluster_eliminates_rgcx_recombination",
+      "preferred_alternatives": [
+        "tabu_search",
+        "simulated_bifurcation",
+        "commercial_mip"
+      ]
+    },
+    {
+      "class": "skewed_high_degree_hub_graphs",
+      "examples": [
+        "G58",
+        "G59",
+        "G63",
+        "G64"
+      ],
+      "failure_mechanism": "rgcx_collapses_to_5_to_11_clusters_per_pair",
+      "preferred_alternatives": [
+        "annealed_s1_u16_simd_inv_sqrt_deg",
+        "two_stage_basin_polish"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,824 @@
+use rand::{Rng, SeedableRng};
+use rand_chacha::ChaCha8Rng;
+use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
+use std::fs::File;
+use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::path::Path;
+
+pub const SIGN_BIT_U32: u32 = 1u32 << 31;
+pub const INDEX_MASK_U32: u32 = 0x7FFF_FFFF;
+
+#[derive(Debug, Clone)]
+pub enum Adjacency {
+    UnitDeg4(Vec<[u32; 4]>),
+    Csr {
+        offsets: Vec<u32>,
+        nbr_idx: Vec<u32>,
+        nbr_w: Vec<i8>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct Graph {
+    num_nodes: usize,
+    num_words: usize,
+    last_word_mask: u64,
+    edges: Vec<(u32, u32, i8)>,
+    adj: Adjacency,
+    min_degree: usize,
+    max_degree: usize,
+    weight_min: i8,
+    weight_max: i8,
+    unit_weights: bool,
+}
+
+impl Graph {
+    pub fn from_edges(num_nodes: usize, edges: Vec<(u32, u32, i8)>) -> Result<Self, String> {
+        Self::from_edges_inner(num_nodes, edges, true)
+    }
+
+    pub fn from_edges_csr(num_nodes: usize, edges: Vec<(u32, u32, i8)>) -> Result<Self, String> {
+        Self::from_edges_inner(num_nodes, edges, false)
+    }
+
+    fn from_edges_inner(
+        num_nodes: usize,
+        edges: Vec<(u32, u32, i8)>,
+        allow_unit_deg4: bool,
+    ) -> Result<Self, String> {
+        if num_nodes > INDEX_MASK_U32 as usize {
+            return Err(format!(
+                "num_nodes {} exceeds 31-bit vertex index limit {}",
+                num_nodes, INDEX_MASK_U32
+            ));
+        }
+        let mut degrees = vec![0u32; num_nodes];
+        let mut unit_weights = true;
+        let mut weight_min = i8::MAX;
+        let mut weight_max = i8::MIN;
+
+        for &(u, v, w) in &edges {
+            let ui = u as usize;
+            let vi = v as usize;
+            if ui >= num_nodes || vi >= num_nodes {
+                return Err(format!(
+                    "edge endpoint out of range 0..{}: ({}, {})",
+                    num_nodes, u, v
+                ));
+            }
+            if ui == vi {
+                return Err(format!("self-loop detected on vertex {}", u));
+            }
+            degrees[ui] = degrees[ui]
+                .checked_add(1)
+                .ok_or_else(|| format!("degree overflow on vertex {}", u))?;
+            degrees[vi] = degrees[vi]
+                .checked_add(1)
+                .ok_or_else(|| format!("degree overflow on vertex {}", v))?;
+            if w != 1 && w != -1 {
+                unit_weights = false;
+            }
+            if w < weight_min {
+                weight_min = w;
+            }
+            if w > weight_max {
+                weight_max = w;
+            }
+        }
+
+        if edges.is_empty() {
+            weight_min = 0;
+            weight_max = 0;
+        }
+
+        let min_degree = degrees.iter().copied().min().unwrap_or(0) as usize;
+        let max_degree = degrees.iter().copied().max().unwrap_or(0) as usize;
+
+        let total_half_edges = edges
+            .len()
+            .checked_mul(2)
+            .ok_or_else(|| "half-edge count overflow".to_string())?;
+        if total_half_edges > u32::MAX as usize {
+            return Err(format!(
+                "half-edge count {} exceeds u32::MAX",
+                total_half_edges
+            ));
+        }
+
+        let mut offsets = vec![0u32; num_nodes + 1];
+        for i in 0..num_nodes {
+            offsets[i + 1] = offsets[i] + degrees[i];
+        }
+
+        let mut cursor = offsets[..num_nodes].to_vec();
+        let mut pairs = vec![(0u32, 0i8); total_half_edges];
+        for &(u, v, w) in &edges {
+            let ui = u as usize;
+            let vi = v as usize;
+            let pu = cursor[ui] as usize;
+            cursor[ui] += 1;
+            pairs[pu] = (v, w);
+            let pv = cursor[vi] as usize;
+            cursor[vi] += 1;
+            pairs[pv] = (u, w);
+        }
+
+        for i in 0..num_nodes {
+            let lo = offsets[i] as usize;
+            let hi = offsets[i + 1] as usize;
+            let slice = &mut pairs[lo..hi];
+            slice.sort_unstable_by_key(|&(nbr, _)| nbr);
+            for win in slice.windows(2) {
+                if win[0].0 == win[1].0 {
+                    return Err(format!(
+                        "duplicate undirected edge detected: ({}, {})",
+                        i, win[0].0
+                    ));
+                }
+            }
+        }
+
+        let is_unit_deg4 =
+            allow_unit_deg4 && num_nodes > 0 && unit_weights && min_degree == 4 && max_degree == 4;
+
+        let adj = if is_unit_deg4 {
+            let mut adj4 = Vec::with_capacity(num_nodes);
+            for &off in offsets.iter().take(num_nodes) {
+                let lo = off as usize;
+                let mut row = [0u32; 4];
+                for (k, slot) in row.iter_mut().enumerate() {
+                    let (nbr, w) = pairs[lo + k];
+                    let sign = if w < 0 { SIGN_BIT_U32 } else { 0 };
+                    *slot = nbr | sign;
+                }
+                adj4.push(row);
+            }
+            Adjacency::UnitDeg4(adj4)
+        } else {
+            let mut nbr_idx = Vec::with_capacity(total_half_edges);
+            let mut nbr_w = Vec::with_capacity(total_half_edges);
+            for (nbr, w) in pairs {
+                nbr_idx.push(nbr);
+                nbr_w.push(w);
+            }
+            Adjacency::Csr {
+                offsets,
+                nbr_idx,
+                nbr_w,
+            }
+        };
+
+        let num_words = num_nodes.div_ceil(64);
+        let rem = num_nodes & 63;
+        let last_word_mask = if num_nodes == 0 {
+            0
+        } else if rem == 0 {
+            u64::MAX
+        } else {
+            (1u64 << rem) - 1
+        };
+
+        Ok(Self {
+            num_nodes,
+            num_words,
+            last_word_mask,
+            edges,
+            adj,
+            min_degree,
+            max_degree,
+            weight_min,
+            weight_max,
+            unit_weights,
+        })
+    }
+
+    #[inline]
+    pub fn num_nodes(&self) -> usize {
+        self.num_nodes
+    }
+
+    #[inline]
+    pub fn num_edges(&self) -> usize {
+        self.edges.len()
+    }
+
+    #[inline]
+    pub fn num_words(&self) -> usize {
+        self.num_words
+    }
+
+    #[inline]
+    pub fn last_word_mask(&self) -> u64 {
+        self.last_word_mask
+    }
+
+    #[inline]
+    pub fn edges(&self) -> &[(u32, u32, i8)] {
+        &self.edges
+    }
+
+    #[inline]
+    pub fn adj(&self) -> &Adjacency {
+        &self.adj
+    }
+
+    #[inline]
+    pub fn min_degree(&self) -> usize {
+        self.min_degree
+    }
+
+    #[inline]
+    pub fn max_degree(&self) -> usize {
+        self.max_degree
+    }
+
+    #[inline]
+    pub fn weight_min(&self) -> i8 {
+        self.weight_min
+    }
+
+    #[inline]
+    pub fn weight_max(&self) -> i8 {
+        self.weight_max
+    }
+
+    #[inline]
+    pub fn unit_weights(&self) -> bool {
+        self.unit_weights
+    }
+
+    pub fn calculate_cut_bits(&self, bits: &[u64]) -> i64 {
+        assert!(
+            bits.len() >= self.num_words,
+            "bits length {} < num_words {}",
+            bits.len(),
+            self.num_words
+        );
+        let mut cut = 0i64;
+        for &(u, v, w) in &self.edges {
+            let ui = u as usize;
+            let vi = v as usize;
+            let su = (bits[ui >> 6] >> (ui & 63)) & 1;
+            let sv = (bits[vi >> 6] >> (vi & 63)) & 1;
+            if su != sv {
+                cut += i64::from(w);
+            }
+        }
+        cut
+    }
+}
+
+pub fn load_gset_file(path: &Path) -> Result<Graph, String> {
+    let file = File::open(path)
+        .map_err(|e| format!("failed to open GSET file '{}': {}", path.display(), e))?;
+    let reader = BufReader::with_capacity(64 * 1024, file);
+    load_gset_reader(reader, &path.display().to_string())
+}
+
+pub fn load_gset_reader<R: BufRead>(mut reader: R, label: &str) -> Result<Graph, String> {
+    let mut line = String::with_capacity(128);
+    let mut line_no = 0usize;
+    let mut header: Option<(usize, usize)> = None;
+
+    loop {
+        line.clear();
+        let n_read = reader
+            .read_line(&mut line)
+            .map_err(|e| format!("I/O error reading '{}': {}", label, e))?;
+        if n_read == 0 {
+            break;
+        }
+        line_no += 1;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let n_tok = parts
+            .next()
+            .ok_or_else(|| format!("missing N in header of '{}' line {}", label, line_no))?;
+        let m_tok = parts
+            .next()
+            .ok_or_else(|| format!("missing M in header of '{}' line {}", label, line_no))?;
+        if parts.next().is_some() {
+            return Err(format!(
+                "extra tokens in header of '{}' line {}",
+                label, line_no
+            ));
+        }
+        let n_i64: i64 = n_tok.parse().map_err(|e| {
+            format!(
+                "invalid node count '{}' in '{}' line {}: {}",
+                n_tok, label, line_no, e
+            )
+        })?;
+        let m_i64: i64 = m_tok.parse().map_err(|e| {
+            format!(
+                "invalid edge count '{}' in '{}' line {}: {}",
+                m_tok, label, line_no, e
+            )
+        })?;
+        if n_i64 < 0 || m_i64 < 0 {
+            return Err(format!(
+                "negative header (N={}, M={}) in '{}' line {}",
+                n_i64, m_i64, label, line_no
+            ));
+        }
+        header = Some((n_i64 as usize, m_i64 as usize));
+        break;
+    }
+
+    let (num_nodes, declared_edges) =
+        header.ok_or_else(|| format!("empty GSET input '{}'", label))?;
+    if num_nodes > INDEX_MASK_U32 as usize {
+        return Err(format!(
+            "node count {} exceeds 31-bit index limit in '{}'",
+            num_nodes, label
+        ));
+    }
+
+    let mut edges = Vec::with_capacity(declared_edges.min(1 << 24));
+    loop {
+        line.clear();
+        let n_read = reader
+            .read_line(&mut line)
+            .map_err(|e| format!("I/O error reading '{}' line {}: {}", label, line_no + 1, e))?;
+        if n_read == 0 {
+            break;
+        }
+        line_no += 1;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let u_tok = parts
+            .next()
+            .ok_or_else(|| format!("missing u in '{}' line {}", label, line_no))?;
+        let v_tok = parts
+            .next()
+            .ok_or_else(|| format!("missing v in '{}' line {}", label, line_no))?;
+        let w_tok = parts
+            .next()
+            .ok_or_else(|| format!("missing w in '{}' line {}", label, line_no))?;
+        if parts.next().is_some() {
+            return Err(format!(
+                "extra tokens on edge line {} in '{}'",
+                line_no, label
+            ));
+        }
+        let u_raw: i64 = u_tok.parse().map_err(|e| {
+            format!(
+                "invalid u '{}' in '{}' line {}: {}",
+                u_tok, label, line_no, e
+            )
+        })?;
+        let v_raw: i64 = v_tok.parse().map_err(|e| {
+            format!(
+                "invalid v '{}' in '{}' line {}: {}",
+                v_tok, label, line_no, e
+            )
+        })?;
+        let w_raw: i32 = w_tok.parse().map_err(|e| {
+            format!(
+                "invalid weight '{}' in '{}' line {}: {}",
+                w_tok, label, line_no, e
+            )
+        })?;
+        if u_raw < 1 || u_raw > num_nodes as i64 || v_raw < 1 || v_raw > num_nodes as i64 {
+            return Err(format!(
+                "vertex out of range 1..={} on line {} of '{}': ({}, {})",
+                num_nodes, line_no, label, u_raw, v_raw
+            ));
+        }
+        if u_raw == v_raw {
+            return Err(format!(
+                "self-loop ({}, {}) on line {} of '{}'",
+                u_raw, v_raw, line_no, label
+            ));
+        }
+        let w_i8 = i8::try_from(w_raw).map_err(|_| {
+            format!(
+                "weight {} out of i8 range on line {} of '{}'",
+                w_raw, line_no, label
+            )
+        })?;
+        let u = (u_raw - 1) as u32;
+        let v = (v_raw - 1) as u32;
+        if u < v {
+            edges.push((u, v, w_i8));
+        } else {
+            edges.push((v, u, w_i8));
+        }
+    }
+
+    if edges.len() != declared_edges {
+        return Err(format!(
+            "edge count mismatch in '{}': header declared {}, parsed {}",
+            label,
+            declared_edges,
+            edges.len()
+        ));
+    }
+
+    Graph::from_edges(num_nodes, edges)
+}
+
+#[derive(Debug, Clone)]
+pub struct VertexColoring {
+    is_bipartite: bool,
+    colors: Vec<Vec<u32>>,
+}
+
+impl VertexColoring {
+    pub fn compute(graph: &Graph) -> Self {
+        let n = graph.num_nodes();
+        if n == 0 {
+            return Self {
+                is_bipartite: true,
+                colors: Vec::new(),
+            };
+        }
+        if let Some(two_colors) = try_bfs_two_color(graph) {
+            return Self {
+                is_bipartite: true,
+                colors: two_colors,
+            };
+        }
+        let greedy_colors = greedy_vertex_color(graph);
+        Self {
+            is_bipartite: false,
+            colors: greedy_colors,
+        }
+    }
+
+    #[inline]
+    pub fn is_bipartite(&self) -> bool {
+        self.is_bipartite
+    }
+
+    #[inline]
+    pub fn num_colors(&self) -> usize {
+        self.colors.len()
+    }
+
+    #[inline]
+    pub fn colors(&self) -> &[Vec<u32>] {
+        &self.colors
+    }
+}
+
+fn try_bfs_two_color(graph: &Graph) -> Option<Vec<Vec<u32>>> {
+    let n = graph.num_nodes();
+    let mut color = vec![-1i8; n];
+    let mut queue = VecDeque::new();
+
+    for start in 0..n {
+        if color[start] != -1 {
+            continue;
+        }
+        color[start] = 0;
+        queue.push_back(start);
+        while let Some(u) = queue.pop_front() {
+            let next_c = 1 - color[u];
+            match graph.adj() {
+                Adjacency::UnitDeg4(adj4) => {
+                    for &entry in &adj4[u] {
+                        let v = (entry & INDEX_MASK_U32) as usize;
+                        if color[v] == -1 {
+                            color[v] = next_c;
+                            queue.push_back(v);
+                        } else if color[v] != next_c {
+                            return None;
+                        }
+                    }
+                }
+                Adjacency::Csr {
+                    offsets, nbr_idx, ..
+                } => {
+                    let lo = offsets[u] as usize;
+                    let hi = offsets[u + 1] as usize;
+                    for &v_u32 in &nbr_idx[lo..hi] {
+                        let v = v_u32 as usize;
+                        if color[v] == -1 {
+                            color[v] = next_c;
+                            queue.push_back(v);
+                        } else if color[v] != next_c {
+                            return None;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut even = Vec::with_capacity(n.div_ceil(2));
+    let mut odd = Vec::with_capacity(n / 2);
+    for (u, &c) in color.iter().enumerate() {
+        if c == 0 {
+            even.push(u as u32);
+        } else {
+            odd.push(u as u32);
+        }
+    }
+    let mut classes = Vec::with_capacity(2);
+    if !even.is_empty() {
+        classes.push(even);
+    }
+    if !odd.is_empty() {
+        classes.push(odd);
+    }
+    Some(classes)
+}
+
+fn greedy_vertex_color(graph: &Graph) -> Vec<Vec<u32>> {
+    let n = graph.num_nodes();
+    let mut color = vec![u32::MAX; n];
+    let mut num_colors = 0usize;
+    let mut overflow_mark: Vec<u32> = Vec::new();
+    let mut overflow_stamp = 0u32;
+
+    for u in 0..n {
+        let mut mask = 0u64;
+        let mut has_high = false;
+
+        match graph.adj() {
+            Adjacency::UnitDeg4(adj4) => {
+                for &entry in &adj4[u] {
+                    let v = (entry & INDEX_MASK_U32) as usize;
+                    let cv = color[v];
+                    if cv != u32::MAX {
+                        if cv < 64 {
+                            mask |= 1u64 << cv;
+                        } else {
+                            has_high = true;
+                        }
+                    }
+                }
+            }
+            Adjacency::Csr {
+                offsets, nbr_idx, ..
+            } => {
+                let lo = offsets[u] as usize;
+                let hi = offsets[u + 1] as usize;
+                for &v_u32 in &nbr_idx[lo..hi] {
+                    let cv = color[v_u32 as usize];
+                    if cv != u32::MAX {
+                        if cv < 64 {
+                            mask |= 1u64 << cv;
+                        } else {
+                            has_high = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        let chosen = if mask != u64::MAX {
+            (!mask).trailing_zeros()
+        } else {
+            overflow_stamp = overflow_stamp.wrapping_add(1);
+            if overflow_stamp == 0 {
+                overflow_mark.fill(0);
+                overflow_stamp = 1;
+            }
+            if overflow_mark.len() < num_colors + 1 {
+                overflow_mark.resize(num_colors + 1, 0);
+            }
+            if has_high {
+                match graph.adj() {
+                    Adjacency::UnitDeg4(adj4) => {
+                        for &entry in &adj4[u] {
+                            let cv = color[(entry & INDEX_MASK_U32) as usize];
+                            if cv != u32::MAX && cv >= 64 {
+                                overflow_mark[cv as usize] = overflow_stamp;
+                            }
+                        }
+                    }
+                    Adjacency::Csr {
+                        offsets, nbr_idx, ..
+                    } => {
+                        let lo = offsets[u] as usize;
+                        let hi = offsets[u + 1] as usize;
+                        for &v_u32 in &nbr_idx[lo..hi] {
+                            let cv = color[v_u32 as usize];
+                            if cv != u32::MAX && cv >= 64 {
+                                overflow_mark[cv as usize] = overflow_stamp;
+                            }
+                        }
+                    }
+                }
+            }
+            let mut c = 64usize;
+            while c < overflow_mark.len() && overflow_mark[c] == overflow_stamp {
+                c += 1;
+            }
+            c as u32
+        };
+
+        color[u] = chosen;
+        if (chosen as usize) + 1 > num_colors {
+            num_colors = (chosen as usize) + 1;
+        }
+    }
+
+    let mut classes = vec![Vec::new(); num_colors];
+    for (u, &c) in color.iter().enumerate() {
+        classes[c as usize].push(u as u32);
+    }
+    classes
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TorusDim {
+    D2,
+    D3,
+}
+
+pub type EdgeList = Vec<(u32, u32, i8)>;
+
+pub fn generate_torus_edges(
+    dim: TorusDim,
+    length: usize,
+    seed: u64,
+) -> Result<(usize, EdgeList), String> {
+    if length < 3 {
+        return Err(format!("torus side length must be >= 3, got {}", length));
+    }
+    let mut rng = ChaCha8Rng::seed_from_u64(seed);
+    match dim {
+        TorusDim::D2 => {
+            let n = length
+                .checked_mul(length)
+                .ok_or_else(|| "2D torus node count overflow".to_string())?;
+            let m = n
+                .checked_mul(2)
+                .ok_or_else(|| "2D torus edge count overflow".to_string())?;
+            if n > INDEX_MASK_U32 as usize {
+                return Err(format!("2D torus node count {} exceeds index limit", n));
+            }
+            let mut edges = Vec::with_capacity(m);
+            for y in 0..length {
+                let ny = (y + 1) % length;
+                for x in 0..length {
+                    let nx = (x + 1) % length;
+                    let u = (y * length + x) as u32;
+                    let vx = (y * length + nx) as u32;
+                    let vy = (ny * length + x) as u32;
+                    let wx = if rng.random::<bool>() { 1i8 } else { -1i8 };
+                    let wy = if rng.random::<bool>() { 1i8 } else { -1i8 };
+                    edges.push(if u < vx { (u, vx, wx) } else { (vx, u, wx) });
+                    edges.push(if u < vy { (u, vy, wy) } else { (vy, u, wy) });
+                }
+            }
+            Ok((n, edges))
+        }
+        TorusDim::D3 => {
+            let l2 = length
+                .checked_mul(length)
+                .ok_or_else(|| "3D torus slice overflow".to_string())?;
+            let n = l2
+                .checked_mul(length)
+                .ok_or_else(|| "3D torus node count overflow".to_string())?;
+            let m = n
+                .checked_mul(3)
+                .ok_or_else(|| "3D torus edge count overflow".to_string())?;
+            if n > INDEX_MASK_U32 as usize {
+                return Err(format!("3D torus node count {} exceeds index limit", n));
+            }
+            let mut edges = Vec::with_capacity(m);
+            for z in 0..length {
+                let nz = (z + 1) % length;
+                for y in 0..length {
+                    let ny = (y + 1) % length;
+                    for x in 0..length {
+                        let nx = (x + 1) % length;
+                        let u = (z * l2 + y * length + x) as u32;
+                        let vx = (z * l2 + y * length + nx) as u32;
+                        let vy = (z * l2 + ny * length + x) as u32;
+                        let vz = (nz * l2 + y * length + x) as u32;
+                        for v in [vx, vy, vz] {
+                            let w = if rng.random::<bool>() { 1i8 } else { -1i8 };
+                            edges.push(if u < v { (u, v, w) } else { (v, u, w) });
+                        }
+                    }
+                }
+            }
+            Ok((n, edges))
+        }
+    }
+}
+
+pub fn write_torus_gset(
+    path: &Path,
+    dim: TorusDim,
+    length: usize,
+    seed: u64,
+) -> Result<(usize, usize), String> {
+    let (n, edges) = generate_torus_edges(dim, length, seed)?;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                format!(
+                    "failed to create parent directory '{}': {}",
+                    parent.display(),
+                    e
+                )
+            })?;
+        }
+    }
+    let file = File::create(path)
+        .map_err(|e| format!("failed to create '{}': {}", path.display(), e))?;
+    let mut writer = BufWriter::with_capacity(64 * 1024, file);
+    writeln!(writer, "{} {}", n, edges.len())
+        .map_err(|e| format!("failed writing header to '{}': {}", path.display(), e))?;
+    for &(u, v, w) in &edges {
+        writeln!(writer, "{} {} {}", u + 1, v + 1, w)
+            .map_err(|e| format!("failed writing edge to '{}': {}", path.display(), e))?;
+    }
+    writer
+        .flush()
+        .map_err(|e| format!("failed flushing '{}': {}", path.display(), e))?;
+    Ok((n, edges.len()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn verify_valid_vertex_coloring(graph: &Graph, vc: &VertexColoring) {
+        let mut assigned = vec![u32::MAX; graph.num_nodes()];
+        for (c, verts) in vc.colors().iter().enumerate() {
+            for w in verts.windows(2) {
+                assert!(w[0] < w[1]);
+            }
+            for &u in verts {
+                assert_eq!(assigned[u as usize], u32::MAX);
+                assigned[u as usize] = c as u32;
+            }
+        }
+        assert!(assigned.iter().all(|&c| c != u32::MAX));
+        for &(u, v, _) in graph.edges() {
+            assert_ne!(assigned[u as usize], assigned[v as usize]);
+        }
+    }
+
+    #[test]
+    fn streaming_gset_parser_validates_strictly() {
+        let good = "\n 4 4 \n1 2 1\n2 3 -1\n3 4 2\n4 1 -2\n\n";
+        let g = load_gset_reader(Cursor::new(good), "good").unwrap();
+        assert_eq!(g.num_nodes(), 4);
+        assert_eq!(g.num_edges(), 4);
+        assert!(!g.unit_weights());
+        assert_eq!(g.weight_min(), -2);
+        assert_eq!(g.weight_max(), 2);
+
+        let self_loop = "3 2\n1 2 1\n2 2 -1\n";
+        assert!(load_gset_reader(Cursor::new(self_loop), "loop").is_err());
+
+        let dup = "3 2\n1 2 1\n2 1 -1\n";
+        assert!(load_gset_reader(Cursor::new(dup), "dup").is_err());
+
+        let oob = "3 1\n1 4 1\n";
+        assert!(load_gset_reader(Cursor::new(oob), "oob").is_err());
+
+        let bad_w = "3 1\n1 2 200\n";
+        assert!(load_gset_reader(Cursor::new(bad_w), "bad_w").is_err());
+    }
+
+    #[test]
+    fn vertex_coloring_handles_bipartite_and_odd_torus() {
+        let (n_even, e_even) = generate_torus_edges(TorusDim::D2, 6, 42).unwrap();
+        let g_even = Graph::from_edges(n_even, e_even).unwrap();
+        assert!(matches!(g_even.adj(), Adjacency::UnitDeg4(_)));
+        let vc_even = VertexColoring::compute(&g_even);
+        assert!(vc_even.is_bipartite());
+        assert_eq!(vc_even.num_colors(), 2);
+        verify_valid_vertex_coloring(&g_even, &vc_even);
+
+        let (n_odd, e_odd) = generate_torus_edges(TorusDim::D2, 5, 42).unwrap();
+        let g_odd = Graph::from_edges(n_odd, e_odd).unwrap();
+        let vc_odd = VertexColoring::compute(&g_odd);
+        assert!(!vc_odd.is_bipartite());
+        assert!(vc_odd.num_colors() >= 3);
+        verify_valid_vertex_coloring(&g_odd, &vc_odd);
+
+        let (n_3d, e_3d) = generate_torus_edges(TorusDim::D3, 4, 7).unwrap();
+        let g_3d = Graph::from_edges(n_3d, e_3d).unwrap();
+        assert_eq!(g_3d.min_degree(), 6);
+        assert_eq!(g_3d.max_degree(), 6);
+        let vc_3d = VertexColoring::compute(&g_3d);
+        assert!(vc_3d.is_bipartite());
+        assert_eq!(vc_3d.num_colors(), 2);
+        verify_valid_vertex_coloring(&g_3d, &vc_3d);
+    }
+
+    #[test]
+    fn torus_generator_is_deterministic() {
+        let a = generate_torus_edges(TorusDim::D2, 8, 12345).unwrap();
+        let b = generate_torus_edges(TorusDim::D2, 8, 12345).unwrap();
+        assert_eq!(a, b);
+    }
+}

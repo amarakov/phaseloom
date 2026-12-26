@@ -1,0 +1,965 @@
+use crate::graph::{Adjacency, Graph, INDEX_MASK_U32, SIGN_BIT_U32};
+use crate::rgcx::RgcxReplica;
+use rayon::prelude::*;
+use std::collections::VecDeque;
+
+pub const MSC_PAR_CHUNKS: usize = 32;
+const MSC_RARE_P_CUTOFF: f64 = 0.02;
+
+#[derive(Debug, Clone)]
+pub struct FastXoshiro256Pp {
+    s: [u64; 4],
+}
+
+impl FastXoshiro256Pp {
+    pub fn seed_from_u64(mut x: u64) -> Self {
+        let mut next_sm = || {
+            x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = x;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        };
+        Self {
+            s: [next_sm(), next_sm(), next_sm(), next_sm()],
+        }
+    }
+
+    #[inline(always)]
+    pub fn next_u64(&mut self) -> u64 {
+        let res = self.s[0]
+            .wrapping_add(self.s[3])
+            .rotate_left(23)
+            .wrapping_add(self.s[0]);
+        let t = self.s[1] << 17;
+        self.s[2] ^= self.s[0];
+        self.s[3] ^= self.s[1];
+        self.s[1] ^= self.s[2];
+        self.s[0] ^= self.s[3];
+        self.s[2] ^= t;
+        self.s[3] = self.s[3].rotate_left(45);
+        res
+    }
+}
+
+#[repr(C, align(16))]
+#[derive(Debug, Clone, Copy)]
+struct MscNode4U16 {
+    nbr: [u16; 4],
+    sign: [i16; 4],
+}
+
+#[repr(C, align(16))]
+#[derive(Debug, Clone, Copy)]
+struct MscNode4U32 {
+    nbr: [u32; 4],
+    sign: [i16; 4],
+}
+
+#[derive(Debug, Clone)]
+enum MscStorage {
+    Deg4U16 {
+        even_nbrs: Vec<MscNode4U16>,
+        odd_nbrs: Vec<MscNode4U16>,
+    },
+    Deg4U32 {
+        even_nbrs: Vec<MscNode4U32>,
+        odd_nbrs: Vec<MscNode4U32>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct MscBipartiteGraph {
+    num_nodes: usize,
+    even_len: usize,
+    odd_len: usize,
+    orig_to_sub: Vec<u32>,
+    storage: MscStorage,
+}
+
+impl MscBipartiteGraph {
+    pub fn try_from_graph(graph: &Graph) -> Result<Self, String> {
+        let Adjacency::UnitDeg4(adj4) = graph.adj() else {
+            return Err(
+                "metropolis-msc requires a bipartite 4-regular +-1 graph".to_string(),
+            );
+        };
+        let n = graph.num_nodes();
+        if n == 0 {
+            return Err("metropolis-msc requires a non-empty graph".to_string());
+        }
+
+        let mut color = vec![-1i8; n];
+        let mut queue = VecDeque::new();
+        for start in 0..n {
+            if color[start] != -1 {
+                continue;
+            }
+            color[start] = 0;
+            queue.push_back(start);
+            while let Some(u) = queue.pop_front() {
+                let next_c = 1 - color[u];
+                for &entry in &adj4[u] {
+                    let v = (entry & INDEX_MASK_U32) as usize;
+                    if color[v] == -1 {
+                        color[v] = next_c;
+                        queue.push_back(v);
+                    } else if color[v] != next_c {
+                        return Err(
+                            "graph is non-bipartite; metropolis-msc requires a bipartite 4-regular +-1 graph"
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+        }
+
+        let mut orig_to_sub = vec![0u32; n];
+        let mut even_len = 0usize;
+        let mut odd_len = 0usize;
+        for u in 0..n {
+            if color[u] == 0 {
+                orig_to_sub[u] = even_len as u32;
+                even_len += 1;
+            } else {
+                orig_to_sub[u] = (odd_len as u32) | SIGN_BIT_U32;
+                odd_len += 1;
+            }
+        }
+
+        let storage = if even_len <= (u16::MAX as usize) + 1 && odd_len <= (u16::MAX as usize) + 1 {
+            let mut even_nbrs = Vec::with_capacity(even_len);
+            let mut odd_nbrs = Vec::with_capacity(odd_len);
+            for (u, &entries) in adj4.iter().enumerate() {
+                let mut nbr = [0u16; 4];
+                let mut sign = [0i16; 4];
+                for k in 0..4 {
+                    let v = (entries[k] & INDEX_MASK_U32) as usize;
+                    let sub_v = orig_to_sub[v];
+                    debug_assert_ne!(color[u], (sub_v >> 31) as i8);
+                    nbr[k] = (sub_v & INDEX_MASK_U32) as u16;
+                    sign[k] = if (entries[k] & SIGN_BIT_U32) != 0 {
+                        -1i16
+                    } else {
+                        0i16
+                    };
+                }
+                let node = MscNode4U16 { nbr, sign };
+                if color[u] == 0 {
+                    even_nbrs.push(node);
+                } else {
+                    odd_nbrs.push(node);
+                }
+            }
+            MscStorage::Deg4U16 {
+                even_nbrs,
+                odd_nbrs,
+            }
+        } else {
+            let mut even_nbrs = Vec::with_capacity(even_len);
+            let mut odd_nbrs = Vec::with_capacity(odd_len);
+            for (u, &entries) in adj4.iter().enumerate() {
+                let mut nbr = [0u32; 4];
+                let mut sign = [0i16; 4];
+                for k in 0..4 {
+                    let v = (entries[k] & INDEX_MASK_U32) as usize;
+                    let sub_v = orig_to_sub[v];
+                    debug_assert_ne!(color[u], (sub_v >> 31) as i8);
+                    nbr[k] = sub_v & INDEX_MASK_U32;
+                    sign[k] = if (entries[k] & SIGN_BIT_U32) != 0 {
+                        -1i16
+                    } else {
+                        0i16
+                    };
+                }
+                let node = MscNode4U32 { nbr, sign };
+                if color[u] == 0 {
+                    even_nbrs.push(node);
+                } else {
+                    odd_nbrs.push(node);
+                }
+            }
+            MscStorage::Deg4U32 {
+                even_nbrs,
+                odd_nbrs,
+            }
+        };
+
+        Ok(Self {
+            num_nodes: n,
+            even_len,
+            odd_len,
+            orig_to_sub,
+            storage,
+        })
+    }
+
+    #[inline]
+    pub fn num_nodes(&self) -> usize {
+        self.num_nodes
+    }
+
+    #[inline]
+    pub fn even_len(&self) -> usize {
+        self.even_len
+    }
+
+    #[inline]
+    pub fn odd_len(&self) -> usize {
+        self.odd_len
+    }
+}
+
+#[inline(always)]
+fn msc_deg4_accept_masks(d0: u64, d1: u64, d2: u64, d3: u64) -> (u64, u64, u64) {
+    let s01 = d0 ^ d1;
+    let c01 = d0 & d1;
+    let s23 = d2 ^ d3;
+    let c23 = d2 & d3;
+    let is_neg4 = c01 & c23;
+    let is_neg2 = (c01 & s23) | (c23 & s01);
+    let always_acc = !(is_neg2 | is_neg4);
+    (always_acc, is_neg2, is_neg4)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct MscBernoulliParam {
+    thresh: u64,
+    leading_zeros: u32,
+    trailing_zeros: u32,
+    use_rare: bool,
+    any_thresh: u64,
+    k1_thresh: u64,
+    cdf: [u64; 64],
+}
+
+impl MscBernoulliParam {
+    fn from_prob(p: f64) -> Self {
+        if !(p.is_finite() && p > 0.0) {
+            return Self {
+                thresh: 0,
+                leading_zeros: 64,
+                trailing_zeros: 64,
+                use_rare: false,
+                any_thresh: 0,
+                k1_thresh: 0,
+                cdf: [0u64; 64],
+            };
+        }
+        let scale = (u64::MAX as f64) + 1.0;
+        let thresh = if p >= 1.0 {
+            u64::MAX
+        } else {
+            (p * scale) as u64
+        };
+        if thresh == 0 {
+            return Self {
+                thresh: 0,
+                leading_zeros: 64,
+                trailing_zeros: 64,
+                use_rare: false,
+                any_thresh: 0,
+                k1_thresh: 0,
+                cdf: [0u64; 64],
+            };
+        }
+
+        let mut cdf = [0u64; 64];
+        let mut use_rare = false;
+        let mut any_thresh = 0u64;
+        let mut k1_thresh = 0u64;
+
+        if p < MSC_RARE_P_CUTOFF {
+            let prob_0 = (64.0 * (-p).ln_1p()).exp();
+            let ratio = p / (1.0 - p);
+            let mut pk = prob_0;
+            let mut cum = 0.0_f64;
+            for (idx, slot) in cdf.iter_mut().enumerate() {
+                let k = (idx + 1) as f64;
+                pk *= ((65.0 - k) / k) * ratio;
+                cum += pk;
+                let scaled = cum * scale;
+                *slot = if scaled >= (u64::MAX as f64) {
+                    u64::MAX
+                } else {
+                    scaled as u64
+                };
+            }
+            any_thresh = cdf[63];
+            k1_thresh = cdf[0];
+            use_rare = any_thresh > 0;
+        }
+
+        Self {
+            thresh,
+            leading_zeros: thresh.leading_zeros(),
+            trailing_zeros: thresh.trailing_zeros(),
+            use_rare,
+            any_thresh,
+            k1_thresh,
+            cdf,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct MscAcceptParams {
+    p2: MscBernoulliParam,
+    p4: MscBernoulliParam,
+}
+
+impl MscAcceptParams {
+    pub fn new(temp: f64) -> Self {
+        let reject_cutoff = if temp > 0.0 { -20.0 * temp } else { 0.0 };
+        let calc = |abs_g: f64| -> MscBernoulliParam {
+            let g = -abs_g;
+            if temp <= 0.0 || g < reject_cutoff {
+                MscBernoulliParam::from_prob(0.0)
+            } else {
+                MscBernoulliParam::from_prob((g / temp).exp())
+            }
+        };
+        Self {
+            p2: calc(2.0),
+            p4: calc(4.0),
+        }
+    }
+}
+
+#[inline(always)]
+fn sample_bernoulli64(
+    rng_a: &mut FastXoshiro256Pp,
+    rng_b: &mut FastXoshiro256Pp,
+    mask: u64,
+    param: &MscBernoulliParam,
+) -> u64 {
+    if mask == 0 || param.thresh == 0 {
+        return 0;
+    }
+    if param.use_rare {
+        let u = rng_a.next_u64();
+        if u >= param.any_thresh {
+            return 0;
+        }
+        if u < param.k1_thresh {
+            return mask & (1u64 << (rng_b.next_u64() & 63));
+        }
+        let mut k = 2u32;
+        while (k as usize) < 64 && u >= param.cdf[(k as usize) - 1] {
+            k += 1;
+        }
+        if k == 64 {
+            return mask;
+        }
+        let mut out = 0u64;
+        loop {
+            let mut r = rng_b.next_u64();
+            for _ in 0..10 {
+                out |= 1u64 << (r & 63);
+                r >>= 6;
+                if out.count_ones() == k {
+                    return mask & out;
+                }
+            }
+        }
+    }
+
+    let mut undecided = mask;
+    let mut rem_lz = param.leading_zeros;
+    while rem_lz >= 2 {
+        let r0 = rng_a.next_u64();
+        let r1 = rng_b.next_u64();
+        undecided &= r0 & r1;
+        if undecided == 0 {
+            return 0;
+        }
+        rem_lz -= 2;
+    }
+    if rem_lz == 1 {
+        undecided &= rng_a.next_u64();
+        if undecided == 0 {
+            return 0;
+        }
+    }
+    let mut accepted = 0u64;
+    let mut bit = 63 - param.leading_zeros;
+    loop {
+        let r = rng_a.next_u64();
+        if ((param.thresh >> bit) & 1) != 0 {
+            accepted |= undecided & !r;
+            undecided &= r;
+        } else {
+            undecided &= !r;
+        }
+        if undecided == 0 || bit == param.trailing_zeros {
+            break;
+        }
+        bit -= 1;
+    }
+    accepted
+}
+
+#[inline]
+pub fn transpose64x64(a: &mut [u64; 64]) {
+    let mut j = 32usize;
+    let mut m = 0x0000_0000_FFFF_FFFF_u64;
+    while j != 0 {
+        let mut k = 0usize;
+        while k < 64 {
+            for i in k..(k + j) {
+                let t = ((a[i] >> j) ^ a[i + j]) & m;
+                a[i + j] ^= t;
+                a[i] ^= t << j;
+            }
+            k += j << 1;
+        }
+        j >>= 1;
+        m ^= m << j;
+    }
+}
+
+#[inline(always)]
+fn bit_slice_add_u64(acc: &mut [u64; 32], mut carry: u64) {
+    for slot in acc.iter_mut() {
+        let next_carry = *slot & carry;
+        *slot ^= carry;
+        carry = next_carry;
+        if carry == 0 {
+            break;
+        }
+    }
+}
+
+#[inline]
+fn decode_bit_slice_cuts(pos_acc: &[u64; 32], neg_acc: &[u64; 32]) -> [i64; 64] {
+    let mut cuts = [0i64; 64];
+    for (bit, (&pw, &nw)) in pos_acc.iter().zip(neg_acc.iter()).enumerate() {
+        if pw == 0 && nw == 0 {
+            continue;
+        }
+        let val = 1i64 << bit;
+        let mut p = pw;
+        while p != 0 {
+            let b = p.trailing_zeros() as usize;
+            p &= p - 1;
+            cuts[b] += val;
+        }
+        let mut n = nw;
+        while n != 0 {
+            let b = n.trailing_zeros() as usize;
+            n &= n - 1;
+            cuts[b] -= val;
+        }
+    }
+    cuts
+}
+
+#[inline]
+fn msc_update_chunk_u16(
+    spin_chunk: &mut [u64],
+    nbr_chunk: &[MscNode4U16],
+    opp_spins: &[u64],
+    params: &MscAcceptParams,
+    rng_a: &mut FastXoshiro256Pp,
+    rng_b: &mut FastXoshiro256Pp,
+) {
+    assert_eq!(spin_chunk.len(), nbr_chunk.len());
+    debug_assert!(nbr_chunk
+        .iter()
+        .all(|nd| nd.nbr.iter().all(|&j| (j as usize) < opp_spins.len())));
+    let p2_active = params.p2.thresh != 0;
+    let p4_active = params.p4.thresh != 0;
+
+    for (s_slot, node) in spin_chunk.iter_mut().zip(nbr_chunk.iter()) {
+        let s_i = *s_slot;
+        let (s0, s1, s2, s3) = unsafe {
+            (
+                *opp_spins.get_unchecked(node.nbr[0] as usize),
+                *opp_spins.get_unchecked(node.nbr[1] as usize),
+                *opp_spins.get_unchecked(node.nbr[2] as usize),
+                *opp_spins.get_unchecked(node.nbr[3] as usize),
+            )
+        };
+        let w0 = node.sign[0] as i64 as u64;
+        let w1 = node.sign[1] as i64 as u64;
+        let w2 = node.sign[2] as i64 as u64;
+        let w3 = node.sign[3] as i64 as u64;
+
+        let d0 = (s_i ^ s0) ^ w0;
+        let d1 = (s_i ^ s1) ^ w1;
+        let d2 = (s_i ^ s2) ^ w2;
+        let d3 = (s_i ^ s3) ^ w3;
+
+        let (always_acc, is_neg2, is_neg4) = msc_deg4_accept_masks(d0, d1, d2, d3);
+        let mut flip = always_acc;
+        if is_neg2 != 0 && p2_active {
+            flip |= sample_bernoulli64(rng_a, rng_b, is_neg2, &params.p2);
+        }
+        if is_neg4 != 0 && p4_active {
+            flip |= sample_bernoulli64(rng_b, rng_a, is_neg4, &params.p4);
+        }
+        *s_slot = s_i ^ flip;
+    }
+}
+
+#[inline]
+fn msc_update_chunk_u32(
+    spin_chunk: &mut [u64],
+    nbr_chunk: &[MscNode4U32],
+    opp_spins: &[u64],
+    params: &MscAcceptParams,
+    rng_a: &mut FastXoshiro256Pp,
+    rng_b: &mut FastXoshiro256Pp,
+) {
+    assert_eq!(spin_chunk.len(), nbr_chunk.len());
+    debug_assert!(nbr_chunk
+        .iter()
+        .all(|nd| nd.nbr.iter().all(|&j| (j as usize) < opp_spins.len())));
+    let p2_active = params.p2.thresh != 0;
+    let p4_active = params.p4.thresh != 0;
+
+    for (s_slot, node) in spin_chunk.iter_mut().zip(nbr_chunk.iter()) {
+        let s_i = *s_slot;
+        let (s0, s1, s2, s3) = unsafe {
+            (
+                *opp_spins.get_unchecked(node.nbr[0] as usize),
+                *opp_spins.get_unchecked(node.nbr[1] as usize),
+                *opp_spins.get_unchecked(node.nbr[2] as usize),
+                *opp_spins.get_unchecked(node.nbr[3] as usize),
+            )
+        };
+        let w0 = node.sign[0] as i64 as u64;
+        let w1 = node.sign[1] as i64 as u64;
+        let w2 = node.sign[2] as i64 as u64;
+        let w3 = node.sign[3] as i64 as u64;
+
+        let d0 = (s_i ^ s0) ^ w0;
+        let d1 = (s_i ^ s1) ^ w1;
+        let d2 = (s_i ^ s2) ^ w2;
+        let d3 = (s_i ^ s3) ^ w3;
+
+        let (always_acc, is_neg2, is_neg4) = msc_deg4_accept_masks(d0, d1, d2, d3);
+        let mut flip = always_acc;
+        if is_neg2 != 0 && p2_active {
+            flip |= sample_bernoulli64(rng_a, rng_b, is_neg2, &params.p2);
+        }
+        if is_neg4 != 0 && p4_active {
+            flip |= sample_bernoulli64(rng_b, rng_a, is_neg4, &params.p4);
+        }
+        *s_slot = s_i ^ flip;
+    }
+}
+
+pub struct MscBatchState {
+    even_spins: Vec<u64>,
+    odd_spins: Vec<u64>,
+    even_rngs: Vec<(FastXoshiro256Pp, FastXoshiro256Pp)>,
+    odd_rngs: Vec<(FastXoshiro256Pp, FastXoshiro256Pp)>,
+}
+
+impl MscBatchState {
+    pub fn new(graph: &MscBipartiteGraph, batch_seed: u64) -> Self {
+        let mk_rng_pair = |tag: u64, chunk: usize| {
+            let base = batch_seed
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                .wrapping_add(((chunk as u64) << 1) ^ tag);
+            (
+                FastXoshiro256Pp::seed_from_u64(base),
+                FastXoshiro256Pp::seed_from_u64(base ^ 0xD1B5_4A32_D192_ED03),
+            )
+        };
+        let even_rngs = (0..MSC_PAR_CHUNKS)
+            .map(|c| mk_rng_pair(0x4556_454E_0000_0001, c))
+            .collect();
+        let odd_rngs = (0..MSC_PAR_CHUNKS)
+            .map(|c| mk_rng_pair(0x4F44_4400_0000_0002, c))
+            .collect();
+        Self {
+            even_spins: vec![0u64; graph.even_len],
+            odd_spins: vec![0u64; graph.odd_len],
+            even_rngs,
+            odd_rngs,
+        }
+    }
+
+    pub fn pack_from_replicas(
+        &mut self,
+        graph: &MscBipartiteGraph,
+        num_words: usize,
+        replicas: &[RgcxReplica<()>],
+    ) {
+        let active = replicas.len().min(64);
+        let n = graph.num_nodes;
+        assert_eq!(self.even_spins.len(), graph.even_len);
+        assert_eq!(self.odd_spins.len(), graph.odd_len);
+        for w in 0..num_words {
+            let mut buf = [0u64; 64];
+            for (b, rep) in replicas.iter().take(active).enumerate() {
+                buf[b] = rep.bits[w];
+            }
+            transpose64x64(&mut buf);
+            let base = w << 6;
+            let count = (n - base).min(64);
+            for (lane, &word) in buf.iter().take(count).enumerate() {
+                let entry = graph.orig_to_sub[base + lane];
+                let local = (entry & INDEX_MASK_U32) as usize;
+                if (entry & SIGN_BIT_U32) == 0 {
+                    self.even_spins[local] = word;
+                } else {
+                    self.odd_spins[local] = word;
+                }
+            }
+        }
+    }
+
+    pub fn unpack_to_replicas(
+        &self,
+        graph: &MscBipartiteGraph,
+        num_words: usize,
+        replicas: &mut [RgcxReplica<()>],
+    ) {
+        let active = replicas.len().min(64);
+        let n = graph.num_nodes;
+        for w in 0..num_words {
+            let mut buf = [0u64; 64];
+            let base = w << 6;
+            let count = (n - base).min(64);
+            for (lane, slot) in buf.iter_mut().take(count).enumerate() {
+                let entry = graph.orig_to_sub[base + lane];
+                let local = (entry & INDEX_MASK_U32) as usize;
+                *slot = if (entry & SIGN_BIT_U32) == 0 {
+                    self.even_spins[local]
+                } else {
+                    self.odd_spins[local]
+                };
+            }
+            transpose64x64(&mut buf);
+            for (b, rep) in replicas.iter_mut().take(active).enumerate() {
+                rep.bits[w] = buf[b];
+            }
+        }
+    }
+
+    pub fn evaluate_cuts(&self, graph: &MscBipartiteGraph, parallel: bool) -> [i64; 64] {
+        let even_len = graph.even_len;
+        if even_len == 0 {
+            return [0i64; 64];
+        }
+        assert_eq!(self.even_spins.len(), even_len);
+        assert_eq!(self.odd_spins.len(), graph.odd_len);
+        let chunk_len = even_len.div_ceil(MSC_PAR_CHUNKS).max(1);
+        let odd_spins = &self.odd_spins;
+
+        match &graph.storage {
+            MscStorage::Deg4U16 { even_nbrs, .. } => {
+                let eval_chunk = |(s_chunk, n_chunk): (&[u64], &[MscNode4U16])| -> [i64; 64] {
+                    let mut pos_acc = [0u64; 32];
+                    let mut neg_acc = [0u64; 32];
+                    for (&s_i, node) in s_chunk.iter().zip(n_chunk.iter()) {
+                        for k in 0..4 {
+                            let s_j = odd_spins[node.nbr[k] as usize];
+                            let cut_mask = s_i ^ s_j;
+                            if node.sign[k] == 0 {
+                                bit_slice_add_u64(&mut pos_acc, cut_mask);
+                            } else {
+                                bit_slice_add_u64(&mut neg_acc, cut_mask);
+                            }
+                        }
+                    }
+                    decode_bit_slice_cuts(&pos_acc, &neg_acc)
+                };
+
+                let partials: Vec<[i64; 64]> = if parallel && even_len >= 512 {
+                    self.even_spins
+                        .par_chunks(chunk_len)
+                        .zip(even_nbrs.par_chunks(chunk_len))
+                        .map(eval_chunk)
+                        .collect()
+                } else {
+                    self.even_spins
+                        .chunks(chunk_len)
+                        .zip(even_nbrs.chunks(chunk_len))
+                        .map(eval_chunk)
+                        .collect()
+                };
+                let mut total = [0i64; 64];
+                for part in partials {
+                    for b in 0..64 {
+                        total[b] += part[b];
+                    }
+                }
+                total
+            }
+            MscStorage::Deg4U32 { even_nbrs, .. } => {
+                let eval_chunk = |(s_chunk, n_chunk): (&[u64], &[MscNode4U32])| -> [i64; 64] {
+                    let mut pos_acc = [0u64; 32];
+                    let mut neg_acc = [0u64; 32];
+                    for (&s_i, node) in s_chunk.iter().zip(n_chunk.iter()) {
+                        for k in 0..4 {
+                            let s_j = odd_spins[node.nbr[k] as usize];
+                            let cut_mask = s_i ^ s_j;
+                            if node.sign[k] == 0 {
+                                bit_slice_add_u64(&mut pos_acc, cut_mask);
+                            } else {
+                                bit_slice_add_u64(&mut neg_acc, cut_mask);
+                            }
+                        }
+                    }
+                    decode_bit_slice_cuts(&pos_acc, &neg_acc)
+                };
+
+                let partials: Vec<[i64; 64]> = if parallel && even_len >= 512 {
+                    self.even_spins
+                        .par_chunks(chunk_len)
+                        .zip(even_nbrs.par_chunks(chunk_len))
+                        .map(eval_chunk)
+                        .collect()
+                } else {
+                    self.even_spins
+                        .chunks(chunk_len)
+                        .zip(even_nbrs.chunks(chunk_len))
+                        .map(eval_chunk)
+                        .collect()
+                };
+                let mut total = [0i64; 64];
+                for part in partials {
+                    for b in 0..64 {
+                        total[b] += part[b];
+                    }
+                }
+                total
+            }
+        }
+    }
+
+    pub fn run_sweeps(
+        &mut self,
+        graph: &MscBipartiteGraph,
+        params: &MscAcceptParams,
+        num_sweeps: usize,
+        parallel_sublattice: bool,
+    ) {
+        if num_sweeps == 0 {
+            return;
+        }
+        assert_eq!(self.even_spins.len(), graph.even_len);
+        assert_eq!(self.odd_spins.len(), graph.odd_len);
+        let even_chunk_len = graph.even_len.div_ceil(MSC_PAR_CHUNKS).max(1);
+        let odd_chunk_len = graph.odd_len.div_ceil(MSC_PAR_CHUNKS).max(1);
+        let par_even = parallel_sublattice && graph.even_len >= 512;
+        let par_odd = parallel_sublattice && graph.odd_len >= 512;
+
+        match &graph.storage {
+            MscStorage::Deg4U16 {
+                even_nbrs,
+                odd_nbrs,
+            } => {
+                for _ in 0..num_sweeps {
+                    {
+                        let opp = &self.odd_spins;
+                        if par_even {
+                            self.even_spins
+                                .par_chunks_mut(even_chunk_len)
+                                .zip(even_nbrs.par_chunks(even_chunk_len))
+                                .zip(self.even_rngs.par_iter_mut())
+                                .for_each(|((s_ch, n_ch), (ra, rb))| {
+                                    msc_update_chunk_u16(s_ch, n_ch, opp, params, ra, rb);
+                                });
+                        } else {
+                            for ((s_ch, n_ch), (ra, rb)) in self
+                                .even_spins
+                                .chunks_mut(even_chunk_len)
+                                .zip(even_nbrs.chunks(even_chunk_len))
+                                .zip(self.even_rngs.iter_mut())
+                            {
+                                msc_update_chunk_u16(s_ch, n_ch, opp, params, ra, rb);
+                            }
+                        }
+                    }
+                    {
+                        let opp = &self.even_spins;
+                        if par_odd {
+                            self.odd_spins
+                                .par_chunks_mut(odd_chunk_len)
+                                .zip(odd_nbrs.par_chunks(odd_chunk_len))
+                                .zip(self.odd_rngs.par_iter_mut())
+                                .for_each(|((s_ch, n_ch), (ra, rb))| {
+                                    msc_update_chunk_u16(s_ch, n_ch, opp, params, ra, rb);
+                                });
+                        } else {
+                            for ((s_ch, n_ch), (ra, rb)) in self
+                                .odd_spins
+                                .chunks_mut(odd_chunk_len)
+                                .zip(odd_nbrs.chunks(odd_chunk_len))
+                                .zip(self.odd_rngs.iter_mut())
+                            {
+                                msc_update_chunk_u16(s_ch, n_ch, opp, params, ra, rb);
+                            }
+                        }
+                    }
+                }
+            }
+            MscStorage::Deg4U32 {
+                even_nbrs,
+                odd_nbrs,
+            } => {
+                for _ in 0..num_sweeps {
+                    {
+                        let opp = &self.odd_spins;
+                        if par_even {
+                            self.even_spins
+                                .par_chunks_mut(even_chunk_len)
+                                .zip(even_nbrs.par_chunks(even_chunk_len))
+                                .zip(self.even_rngs.par_iter_mut())
+                                .for_each(|((s_ch, n_ch), (ra, rb))| {
+                                    msc_update_chunk_u32(s_ch, n_ch, opp, params, ra, rb);
+                                });
+                        } else {
+                            for ((s_ch, n_ch), (ra, rb)) in self
+                                .even_spins
+                                .chunks_mut(even_chunk_len)
+                                .zip(even_nbrs.chunks(even_chunk_len))
+                                .zip(self.even_rngs.iter_mut())
+                            {
+                                msc_update_chunk_u32(s_ch, n_ch, opp, params, ra, rb);
+                            }
+                        }
+                    }
+                    {
+                        let opp = &self.even_spins;
+                        if par_odd {
+                            self.odd_spins
+                                .par_chunks_mut(odd_chunk_len)
+                                .zip(odd_nbrs.par_chunks(odd_chunk_len))
+                                .zip(self.odd_rngs.par_iter_mut())
+                                .for_each(|((s_ch, n_ch), (ra, rb))| {
+                                    msc_update_chunk_u32(s_ch, n_ch, opp, params, ra, rb);
+                                });
+                        } else {
+                            for ((s_ch, n_ch), (ra, rb)) in self
+                                .odd_spins
+                                .chunks_mut(odd_chunk_len)
+                                .zip(odd_nbrs.chunks(odd_chunk_len))
+                                .zip(self.odd_rngs.iter_mut())
+                            {
+                                msc_update_chunk_u32(s_ch, n_ch, opp, params, ra, rb);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::graph::{generate_torus_edges, TorusDim};
+
+    #[test]
+    fn accept_masks_and_transpose64x64_are_exact() {
+        for state in 0u64..16 {
+            let d0 = if (state & 1) != 0 { u64::MAX } else { 0 };
+            let d1 = if (state & 2) != 0 { u64::MAX } else { 0 };
+            let d2 = if (state & 4) != 0 { u64::MAX } else { 0 };
+            let d3 = if (state & 8) != 0 { u64::MAX } else { 0 };
+            let cnt = state.count_ones();
+            let (always, neg2, neg4) = msc_deg4_accept_masks(d0, d1, d2, d3);
+            assert_eq!(always, if cnt <= 2 { u64::MAX } else { 0 });
+            assert_eq!(neg2, if cnt == 3 { u64::MAX } else { 0 });
+            assert_eq!(neg4, if cnt == 4 { u64::MAX } else { 0 });
+        }
+
+        let mut rng = FastXoshiro256Pp::seed_from_u64(42);
+        let mut orig = [0u64; 64];
+        for slot in &mut orig {
+            *slot = rng.next_u64();
+        }
+        let mut mat = orig;
+        transpose64x64(&mut mat);
+        for (r, &orig_row) in orig.iter().enumerate() {
+            for (c, &mat_col) in mat.iter().enumerate() {
+                assert_eq!((orig_row >> c) & 1, (mat_col >> r) & 1);
+            }
+        }
+        transpose64x64(&mut mat);
+        assert_eq!(mat, orig);
+    }
+
+    #[test]
+    fn bernoulli64_matches_exact_mean_for_rare_and_dense_probs() {
+        let mut ra = FastXoshiro256Pp::seed_from_u64(101);
+        let mut rb = FastXoshiro256Pp::seed_from_u64(202);
+        for p in [0.0005, 0.005, 0.1353352832366127, 0.5] {
+            let param = MscBernoulliParam::from_prob(p);
+            let samples = 20_000usize;
+            let mut ones = 0u64;
+            for _ in 0..samples {
+                ones += sample_bernoulli64(&mut ra, &mut rb, u64::MAX, &param).count_ones() as u64;
+            }
+            let total_bits = (samples * 64) as f64;
+            let emp = (ones as f64) / total_bits;
+            let se = (p * (1.0 - p) / total_bits).sqrt();
+            assert!((emp - p).abs() < 5.0 * se + 1e-4);
+        }
+    }
+
+    #[test]
+    fn msc_detailed_balance_matches_exact_boltzmann_on_4x4_torus() {
+        let (n, edges) = generate_torus_edges(TorusDim::D2, 4, 7).unwrap();
+        let g = Graph::from_edges(n, edges).unwrap();
+        let msc_g = MscBipartiteGraph::try_from_graph(&g).unwrap();
+
+        let temp = 1.0_f64;
+        let mut z = 0.0_f64;
+        let mut num = 0.0_f64;
+        for bits_u32 in 0u32..(1u32 << 16) {
+            let bits = [bits_u32 as u64];
+            let cut = g.calculate_cut_bits(&bits) as f64;
+            let w = (cut / temp).exp();
+            z += w;
+            num += cut * w;
+        }
+        let exact_mean_cut = num / z;
+
+        let mut replicas: Vec<RgcxReplica<()>> = (0..64)
+            .map(|i| {
+                let mut rng = FastXoshiro256Pp::seed_from_u64(1000 + i as u64);
+                let w = rng.next_u64() & g.last_word_mask();
+                let cut = g.calculate_cut_bits(&[w]);
+                RgcxReplica::new_for_graph(&g, vec![w], cut, ())
+            })
+            .collect();
+        let mut batch = MscBatchState::new(&msc_g, 555);
+        batch.pack_from_replicas(&msc_g, g.num_words(), &replicas);
+        let params = MscAcceptParams::new(temp);
+        batch.run_sweeps(&msc_g, &params, 200, false);
+
+        let mut sum_cut = 0.0_f64;
+        let mut count = 0usize;
+        for _ in 0..400 {
+            batch.run_sweeps(&msc_g, &params, 5, false);
+            let cuts = batch.evaluate_cuts(&msc_g, false);
+            for &c in &cuts {
+                sum_cut += c as f64;
+                count += 1;
+            }
+        }
+        let emp_mean = sum_cut / (count as f64);
+        assert!((emp_mean - exact_mean_cut).abs() < 0.15);
+
+        batch.unpack_to_replicas(&msc_g, g.num_words(), &mut replicas);
+        let cuts_after = batch.evaluate_cuts(&msc_g, false);
+        for (i, rep) in replicas.iter().enumerate() {
+            assert_eq!(cuts_after[i], g.calculate_cut_bits(&rep.bits));
+        }
+    }
+
+    #[test]
+    fn msc_rejects_non_bipartite_graph() {
+        let (n, edges) = generate_torus_edges(TorusDim::D2, 5, 11).unwrap();
+        let g = Graph::from_edges(n, edges).unwrap();
+        assert!(MscBipartiteGraph::try_from_graph(&g).is_err());
+    }
+}

@@ -1,0 +1,107 @@
+{
+  "schema": "phaseloom-roadmap-v1",
+  "repo_contract": {
+    "comments_allowed": false,
+    "enforced_by_ci_test": true,
+    "documentation_format": "structured_json_and_typed_code",
+    "excluded_mechanisms": [
+      "scs_edge_coloring",
+      "dpws",
+      "alpha_annealing",
+      "synchronous_jacobi"
+    ]
+  },
+  "milestones": [
+    {
+      "id": "v0.1-core-clean-room-repo",
+      "status": "next_after_ensemble_scan",
+      "components": [
+        "s1_u16_w8_neon_checkerboard_and_kcolor_vertex_gs",
+        "s3_f64_w2_w4_neon_checkerboard_and_kcolor_vertex_gs",
+        "branchless_fused_8lane_bisector64_and_neon_8x8_transpose",
+        "butterfly2_rgcx_with_scratch_pool_and_half_n_cluster",
+        "fusion_blossom_mwpm_2d_torus_certifier_64mib_stack_u32_i32_manhattan",
+        "hybrid_50_50_shifted_seam_mwpm_warm_start",
+        "metropolis_msc_64way_checkerboard_baseline_with_warm_start",
+        "smart_auto_router_seeded_by_multi_instance_ensemble_scan",
+        "zero_comment_ci_enforcement_and_full_test_suite"
+      ]
+    },
+    {
+      "id": "v0.2-native-linear-field-h-i",
+      "status": "queued_immediately_after_v0.1",
+      "description": "native_linear_field_h_i_in_checkerboard_s1_s3_and_lemma1_exact_butterfly2_rgcx_without_ghost_hub",
+      "target_regime": "np_hard_2d_ea_with_field_non_submodular_grid_mrfs_and_hardware_lattices",
+      "excluded_traps": [
+        "ferromagnetic_rfim_J_gt_0_polytime_st_maxflow"
+      ],
+      "initial_studies": [
+        {
+          "id": "h1-study-1-opengm2-dtf-chinesechar",
+          "dataset": "OpenGM2_dtf_chinesechar_100_instances",
+          "structure": "binary_2label_non_submodular_2d_grid_mrf_deg_le_27_nonzero_unary_h_i",
+          "reference": "Kappes_et_al_IJCV_2015_Table_10",
+          "kpis_to_beat": {
+            "TRWS_pct": { "mean_energy": -49496.76, "mean_wall_s": 7.58, "optimal_of_100": 0 },
+            "TRWS": { "mean_energy": -49496.84, "mean_wall_s": 100.13, "optimal_of_100": 0 },
+            "CPLEX_ogm_ILP": { "mean_energy": -49533.85, "mean_wall_s": 3569.92, "optimal_of_100": 0 },
+            "CPLEX_ogm_ILP_pct": { "mean_energy": -49547.48, "mean_wall_s": 3556.36, "optimal_of_100": 0 },
+            "MCBC_pct": { "mean_energy": -49550.10, "mean_wall_s": 2053.89, "optimal_of_100": 56 }
+          },
+          "target_kpi": "mean_energy_le_-49550.10_in_lt_10s_per_instance"
+        },
+        {
+          "id": "h1-study-2-pegasus-zephyr-with-field",
+          "dataset": "SpinGlassPEPS_and_Chook_Pegasus_P16_5600_and_Zephyr_nonzero_h_i",
+          "structure": "quasi_2d_hardware_lattices_deg_15_to_20_random_and_embedded_tile_planting",
+          "references": [
+            "Dziubyna_et_al_arXiv_2411.16431",
+            "SpinGlassPEPS_arXiv_2502.02317",
+            "VeloxQ_arXiv_2501.19221"
+          ],
+          "kpis_to_beat": {
+            "SpinGlassPEPS_random_gt5k": "0.1pct_to_1pct_residual_energy_gap_and_100x_slower_than_SB_DWave",
+            "SpinGlassPEPS_tile_planted": "3x_faster_than_Ising_machines"
+          },
+          "action_before_run": "extract_exact_TTS_and_residual_energy_tables_from_arXiv_2411.16431_and_2501.19221_pdfs"
+        },
+        {
+          "id": "h1-study-3-frustrated-2d-3d-ea-with-field",
+          "dataset": "2d_torus_L16_32_64_100_and_3d_cubic_L6_8_10_12_pm1_and_gaussian_plus_h_0.1_0.2_0.5_1.0",
+          "structure": "barahona_1982_np_hard_frustrated_lattice_with_uniform_and_random_h_i",
+          "references": [
+            "Barahona_1982",
+            "De_Simone_et_al_1995",
+            "McSparse_ALENEX_2022",
+            "PT_ICM_Zhu_Ochoa_Katzgraber_2015"
+          ],
+          "kpis_to_beat": {
+            "small_medium_oracle": "McSparse_exact_optima_and_wall_clock",
+            "large_baseline": "builtin_64way_msc_metropolis_and_PT_ICM_residual_energy_and_TTS99"
+          }
+        }
+      ]
+    },
+    {
+      "id": "v0.3-certified-kw-planar-window-hybrid",
+      "status": "queued",
+      "description": "1_torus_fusion_blossom_upper_bound_U_plus_2_to_4_shifted_Khoshbakht_Weigel_L_minus_2_planar_MWPM_windows",
+      "target_regime": "2d_zero_field_tori_L_200_to_L_1000_250k_to_1M_spins",
+      "expected_scaling": "O(N^1.2_to_N^1.67)_with_exact_U_certification",
+      "reference": "Khoshbakht_Weigel_PRB_2018_arXiv_1710_01670"
+    },
+    {
+      "id": "v0.4-large-torus-L400-L500-extension",
+      "status": "queued",
+      "target_regime": "L400_160k_and_L500_250k_gold_standard_benchmark"
+    },
+    {
+      "id": "v0.5-dwave-qec-and-3d-L14-to-L20",
+      "status": "queued",
+      "components": [
+        "dwave_zephyr_pegasus_and_coupled_2layer_qec_benchmarks",
+        "3d_ea_L14_to_L20_scaling_study"
+      ]
+    }
+  ]
+}
