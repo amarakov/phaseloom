@@ -14,7 +14,8 @@
   "milestones": [
     {
       "id": "v0.1-core-clean-room-repo",
-      "status": "next_after_ensemble_scan",
+      "status": "done",
+      "commit": "3aedfeb",
       "components": [
         "s1_u16_w8_neon_checkerboard_and_kcolor_vertex_gs",
         "s3_f64_w2_w4_neon_checkerboard_and_kcolor_vertex_gs",
