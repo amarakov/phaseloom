@@ -178,7 +178,7 @@ struct Grid {
     positive: i64,
 }
 
-fn score_edges(original: &[(u32, u32, i8)], spins: &[bool]) -> i64 {
+fn score_edges(original: &[(u32, u32, i32)], spins: &[bool]) -> i64 {
     original
         .iter()
         .filter(|&&(u, v, _)| spins[u as usize] != spins[v as usize])
@@ -197,6 +197,9 @@ fn lookup_weight(adj: &[u32; 4], wts: &[i8; 4], target: usize) -> Option<i8> {
 }
 
 pub fn detect_signed_torus_dimensions(graph: &Graph) -> Option<(usize, usize)> {
+    if graph.has_fields() {
+        return None;
+    }
     let n = graph.num_nodes();
     if n < 9 || n > u32::MAX as usize || !graph.unit_weights() {
         return None;
@@ -431,7 +434,7 @@ impl Grid {
     fn candidate(
         &self,
         repair: &[bool],
-        original: &[(u32, u32, i8)],
+        original: &[(u32, u32, i32)],
     ) -> Result<(AttemptResult, Option<Vec<bool>>), String> {
         if repair.len() != self.edges.len() {
             return Err("wrong number of repair edges".into());
@@ -570,9 +573,9 @@ mod tests {
             let (y, x) = (u / 3, u % 3);
             for v in [3 * y + (x + 1) % 3, 3 * ((y + 1) % 3) + x] {
                 let w = if signs & (1 << edges.len()) == 0 {
-                    -1i8
+                    -1i32
                 } else {
-                    1i8
+                    1i32
                 };
                 let (a, b) = if u < v { (u as u32, v as u32) } else { (v as u32, u as u32) };
                 edges.push((a, b, w));
@@ -629,6 +632,16 @@ mod tests {
     fn certifier_returns_none_for_3d_torus() {
         let (n, edges) = generate_torus_edges(TorusDim::D3, 4, 9).unwrap();
         let g = Graph::from_edges(n, edges).unwrap();
+        assert!(certify_torus_graph(&g, 1, 0, true).unwrap().is_none());
+    }
+
+    #[test]
+    fn certifier_returns_none_for_2d_torus_with_fields() {
+        let (n, edges) = generate_torus_edges(TorusDim::D2, 4, 9).unwrap();
+        let mut fields = vec![0i32; n];
+        fields[0] = 1;
+        let g = Graph::from_edges_and_fields(n, edges, fields).unwrap();
+        assert!(detect_signed_torus_dimensions(&g).is_none());
         assert!(certify_torus_graph(&g, 1, 0, true).unwrap().is_none());
     }
 }

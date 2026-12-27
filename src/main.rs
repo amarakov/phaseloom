@@ -21,7 +21,7 @@ struct Cli {
 struct SolveArgs {
     #[arg(help = "Path to GSET graph file")]
     path: PathBuf,
-    #[arg(long, default_value = "auto", help = "Kernel: auto, s1, s3, or metropolis-msc")]
+    #[arg(long, default_value = "auto", help = "Kernel: auto, s1, s3, metropolis, or metropolis-msc")]
     kernel: String,
     #[arg(long, default_value_t = false, help = "Disable 2D torus fusion-blossom certification")]
     no_certify: bool,
@@ -255,10 +255,11 @@ fn run() -> Result<(), String> {
                     report.config.pair_schedule.as_str(),
                 );
                 println!(
-                    "hits={}/{} best={} mean={:.2} min={} mean_trial_s={:.4} batch_s={:.4} split=dyn:{:.1}%/align:{:.1}%/rgcx:{:.1}%",
+                    "hits={}/{} best={} ising_E={} mean={:.2} min={} mean_trial_s={:.4} batch_s={:.4} split=dyn:{:.1}%/align:{:.1}%/rgcx:{:.1}%",
                     report.hits,
                     report.trials,
                     report.best_cut,
+                    report.best_ising_energy,
                     report.mean_cut,
                     report.min_cut,
                     report.mean_trial_wall_s,
@@ -303,7 +304,7 @@ fn run() -> Result<(), String> {
                 println!("{}", s);
             } else {
                 println!(
-                    "N={} M={} deg=[{},{}] bipartite={} colors={} weights=[{},{}] topology={:?}",
+                    "N={} M={} deg=[{},{}] bipartite={} colors={} weights=[{},{}] fields=[{},{}]({}) topology={:?}",
                     out.profile.num_nodes,
                     out.profile.num_edges,
                     out.profile.min_degree,
@@ -312,6 +313,9 @@ fn run() -> Result<(), String> {
                     out.profile.vertex_colors,
                     out.profile.weight_min,
                     out.profile.weight_max,
+                    out.profile.field_min,
+                    out.profile.field_max,
+                    out.profile.nonzero_fields,
                     out.profile.topology,
                 );
                 println!(

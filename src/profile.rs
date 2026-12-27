@@ -9,6 +9,7 @@ pub enum TopologyClass {
     SignedTorus2D { width: usize, height: usize },
     WeightedBimodal2D,
     Bipartite3D,
+    FieldIsing,
     GeneralSparse,
 }
 
@@ -21,9 +22,13 @@ pub struct GraphProfile {
     pub mean_degree: f64,
     pub is_bipartite: bool,
     pub vertex_colors: usize,
-    pub weight_min: i8,
-    pub weight_max: i8,
+    pub weight_min: i32,
+    pub weight_max: i32,
     pub unit_weights: bool,
+    pub has_fields: bool,
+    pub nonzero_fields: usize,
+    pub field_min: i32,
+    pub field_max: i32,
     pub topology: TopologyClass,
 }
 
@@ -39,7 +44,9 @@ impl GraphProfile {
         let has_non_unit_weight = !graph.unit_weights()
             && (graph.weight_min().unsigned_abs() > 1 || graph.weight_max().unsigned_abs() > 1);
 
-        let topology = if let Some((width, height)) = detect_signed_torus_dimensions(graph) {
+        let topology = if graph.has_fields() {
+            TopologyClass::FieldIsing
+        } else if let Some((width, height)) = detect_signed_torus_dimensions(graph) {
             TopologyClass::SignedTorus2D { width, height }
         } else if has_non_unit_weight && graph.max_degree() <= 8 {
             TopologyClass::WeightedBimodal2D
@@ -64,6 +71,10 @@ impl GraphProfile {
             weight_min: graph.weight_min(),
             weight_max: graph.weight_max(),
             unit_weights: graph.unit_weights(),
+            has_fields: graph.has_fields(),
+            nonzero_fields: graph.nonzero_fields(),
+            field_min: graph.field_min(),
+            field_max: graph.field_max(),
             topology,
         }
     }
@@ -83,9 +94,9 @@ impl KernelKind {
             "auto" => Ok(None),
             "s1" => Ok(Some(Self::S1)),
             "s3" => Ok(Some(Self::S3)),
-            "metropolis-msc" | "msc" => Ok(Some(Self::MetropolisMsc)),
+            "metropolis-msc" | "msc" | "metropolis" => Ok(Some(Self::MetropolisMsc)),
             other => Err(format!(
-                "invalid kernel '{}': expected auto, s1, s3, or metropolis-msc",
+                "invalid kernel '{}': expected auto, s1, s3, metropolis, or metropolis-msc",
                 other
             )),
         }
@@ -203,22 +214,33 @@ impl SolveConfig {
                     }
                 }
             }
-            TopologyClass::WeightedBimodal2D => Self {
-                kernel: KernelKind::S3,
-                replicas: 48,
-                sweeps: 4096,
-                warmup_sweeps: 256,
-                interval: 128,
-                alpha_deg: 0.5,
-                temperature: 0.23,
-                s3_random_cuts: 4,
-                pair_schedule: PairSchedule::Butterfly2,
-                certify_torus: false,
-                certify_attempts: 1,
-                warm_start_mwpm: false,
-                warm_start_jitter_deg: 15.0,
-                warm_start_random_frac: 0.50,
-            },
+            TopologyClass::WeightedBimodal2D => {
+                let max_w = profile
+                    .weight_min
+                    .unsigned_abs()
+                    .max(profile.weight_max.unsigned_abs());
+                let alpha_deg = if max_w <= 4 {
+                    0.5
+                } else {
+                    2.0 / (max_w as f64)
+                };
+                Self {
+                    kernel: KernelKind::S3,
+                    replicas: 48,
+                    sweeps: 4096,
+                    warmup_sweeps: 256,
+                    interval: 128,
+                    alpha_deg,
+                    temperature: 0.23,
+                    s3_random_cuts: 4,
+                    pair_schedule: PairSchedule::Butterfly2,
+                    certify_torus: false,
+                    certify_attempts: 1,
+                    warm_start_mwpm: false,
+                    warm_start_jitter_deg: 15.0,
+                    warm_start_random_frac: 0.50,
+                }
+            }
             TopologyClass::Bipartite3D => Self {
                 kernel: KernelKind::S1,
                 replicas: 64,
@@ -235,6 +257,58 @@ impl SolveConfig {
                 warm_start_jitter_deg: 15.0,
                 warm_start_random_frac: 0.50,
             },
+            TopologyClass::FieldIsing => {
+                let max_w = profile
+                    .weight_min
+                    .unsigned_abs()
+                    .max(profile.weight_max.unsigned_abs());
+                let max_h2 = profile
+                    .field_min
+                    .unsigned_abs()
+                    .max(profile.field_max.unsigned_abs())
+                    .saturating_mul(2);
+                let max_coeff = max_w.max(max_h2).max(1);
+                if profile.unit_weights && max_coeff <= 4 {
+                    Self {
+                        kernel: KernelKind::S1,
+                        replicas: 64,
+                        sweeps: 4096,
+                        warmup_sweeps: 256,
+                        interval: 64,
+                        alpha_deg: 2.0,
+                        temperature: 0.23,
+                        s3_random_cuts: 4,
+                        pair_schedule: PairSchedule::Butterfly2,
+                        certify_torus: false,
+                        certify_attempts: 1,
+                        warm_start_mwpm: false,
+                        warm_start_jitter_deg: 15.0,
+                        warm_start_random_frac: 0.50,
+                    }
+                } else {
+                    let alpha_deg = if max_coeff <= 4 {
+                        0.5
+                    } else {
+                        2.0 / (max_coeff as f64)
+                    };
+                    Self {
+                        kernel: KernelKind::S3,
+                        replicas: 48,
+                        sweeps: 4096,
+                        warmup_sweeps: 256,
+                        interval: 128,
+                        alpha_deg,
+                        temperature: 0.23,
+                        s3_random_cuts: 4,
+                        pair_schedule: PairSchedule::Butterfly2,
+                        certify_torus: false,
+                        certify_attempts: 1,
+                        warm_start_mwpm: false,
+                        warm_start_jitter_deg: 15.0,
+                        warm_start_random_frac: 0.50,
+                    }
+                }
+            }
             TopologyClass::GeneralSparse => Self {
                 kernel: KernelKind::S1,
                 replicas: 64,
@@ -354,5 +428,40 @@ mod tests {
         assert_eq!(cw.interval, 128);
         assert_eq!(cw.warmup_sweeps, 256);
         assert_eq!(cw.alpha_deg, 0.5);
+
+        let (nf, ef) = generate_torus_edges(TorusDim::D2, 8, 7).unwrap();
+        let mut fields = vec![0i32; nf];
+        fields[0] = 1;
+        fields[3] = -1;
+        let gf = Graph::from_edges_and_fields(nf, ef, fields).unwrap();
+        let vcf = VertexColoring::compute(&gf);
+        let pf = GraphProfile::analyze(&gf, &vcf);
+        assert!(pf.has_fields);
+        assert_eq!(pf.nonzero_fields, 2);
+        assert_eq!(pf.field_min, -1);
+        assert_eq!(pf.field_max, 1);
+        assert_eq!(pf.topology, TopologyClass::FieldIsing);
+        let cf = SolveConfig::auto_for(&pf, true);
+        assert!(!cf.certify_torus);
+        assert!(!cf.warm_start_mwpm);
+        assert_eq!(cf.kernel, KernelKind::S1);
+        let pf_json = serde_json::to_string(&pf).unwrap();
+        assert!(pf_json.contains("\"has_fields\":true"));
+        assert!(pf_json.contains("\"field_ising\""));
+
+        let gf_scaled = Graph::from_edges_and_fields(
+            4,
+            vec![(0, 1, 1000), (1, 2, -1000), (2, 3, 1000), (3, 0, -1000)],
+            vec![200, -200, 0, 500],
+        )
+        .unwrap();
+        let vcs = VertexColoring::compute(&gf_scaled);
+        let ps = GraphProfile::analyze(&gf_scaled, &vcs);
+        assert_eq!(ps.topology, TopologyClass::FieldIsing);
+        let cs = SolveConfig::auto_for(&ps, true);
+        assert!(!cs.certify_torus);
+        assert!(!cs.warm_start_mwpm);
+        assert_eq!(cs.kernel, KernelKind::S3);
+        assert!((cs.alpha_deg - 0.002).abs() < 1e-12);
     }
 }

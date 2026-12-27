@@ -5,11 +5,17 @@ use rand_chacha::ChaCha8Rng;
 
 pub const U16_TURN: u32 = 65536;
 pub const U16_HALF_TURN: u16 = 1u16 << 15;
+pub const U16_QUARTER_TURN: u16 = 1u16 << 14;
 const RAD_TO_U16: f64 = (U16_TURN as f64) / (2.0 * std::f64::consts::PI);
 
 #[inline(always)]
 pub fn rad_to_u16(rad: f64) -> u16 {
     (rad * RAD_TO_U16).round() as i64 as u16
+}
+
+#[inline(always)]
+pub fn s1_pinned_bit_is_pos(phase: u16) -> bool {
+    phase.wrapping_add(U16_QUARTER_TURN) < U16_HALF_TURN
 }
 
 #[repr(C, align(16))]
@@ -38,11 +44,19 @@ enum S1ColorStorage {
     Deg4U32 {
         colors: Vec<(Vec<u32>, Vec<Node4U32>)>,
     },
-    Csr {
+    CsrI8 {
         colors: Vec<Vec<u32>>,
         offsets: Vec<u32>,
         nbr_idx: Vec<u32>,
         nbr_w: Vec<i8>,
+    },
+    CsrFieldI32 {
+        colors: Vec<Vec<u32>>,
+        offsets: Vec<u32>,
+        nbr_idx: Vec<u32>,
+        nbr_w: Vec<i32>,
+        fields: Vec<i32>,
+        small_coeffs: bool,
     },
 }
 
@@ -137,11 +151,28 @@ impl S1ColorGraph {
                         assert!((u as usize) < n);
                     }
                 }
-                S1ColorStorage::Csr {
-                    colors: coloring.colors().to_vec(),
-                    offsets: offsets.clone(),
-                    nbr_idx: nbr_idx.clone(),
-                    nbr_w: nbr_w.clone(),
+                if !graph.has_fields() && graph.weights_fit_i8() {
+                    let nbr_w_i8: Vec<i8> = nbr_w.iter().map(|&w| w as i8).collect();
+                    S1ColorStorage::CsrI8 {
+                        colors: coloring.colors().to_vec(),
+                        offsets: offsets.clone(),
+                        nbr_idx: nbr_idx.clone(),
+                        nbr_w: nbr_w_i8,
+                    }
+                } else {
+                    let max_abs_field = graph
+                        .field_min()
+                        .unsigned_abs()
+                        .max(graph.field_max().unsigned_abs());
+                    let small_coeffs = graph.weights_fit_i8() && max_abs_field <= 63;
+                    S1ColorStorage::CsrFieldI32 {
+                        colors: coloring.colors().to_vec(),
+                        offsets: offsets.clone(),
+                        nbr_idx: nbr_idx.clone(),
+                        nbr_w: nbr_w.clone(),
+                        fields: graph.fields().to_vec(),
+                        small_coeffs,
+                    }
                 }
             }
         };
@@ -168,7 +199,8 @@ impl S1ColorGraph {
         match &self.storage {
             S1ColorStorage::Deg4U16 { colors } => colors.len(),
             S1ColorStorage::Deg4U32 { colors } => colors.len(),
-            S1ColorStorage::Csr { colors, .. } => colors.len(),
+            S1ColorStorage::CsrI8 { colors, .. } => colors.len(),
+            S1ColorStorage::CsrFieldI32 { colors, .. } => colors.len(),
         }
     }
 }
@@ -402,6 +434,66 @@ fn color_step_csr_w8(
     }
 }
 
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn color_step_csr_field_i32_w8(
+    phases: &mut [Lane8],
+    indices: &[u32],
+    offsets: &[u32],
+    nbr_idx: &[u32],
+    nbr_w: &[i32],
+    fields: &[i32],
+    step_u16: u16,
+    step_f64: f64,
+    use_exact_u16: bool,
+) {
+    assert!(offsets.len() > phases.len() || phases.is_empty());
+    assert_eq!(nbr_idx.len(), nbr_w.len());
+    assert!(fields.is_empty() || fields.len() == phases.len());
+    let has_fields = !fields.is_empty();
+    let step_i64 = step_u16 as i64;
+
+    for &idx_u32 in indices {
+        let i = idx_u32 as usize;
+        let pi = phases[i].0;
+        let mut force = [0i64; 8];
+        let lo = offsets[i] as usize;
+        let hi = offsets[i + 1] as usize;
+        for e in lo..hi {
+            let j = nbr_idx[e] as usize;
+            let w = i64::from(nbr_w[e]);
+            let pj = phases[j].0;
+            for lane in 0..8 {
+                let diff = pj[lane].wrapping_sub(pi[lane]);
+                force[lane] += if (diff as i16) < 0 { w } else { -w };
+            }
+        }
+        if has_fields {
+            let h = i64::from(fields[i]);
+            if h != 0 {
+                let two_h = h << 1;
+                for lane in 0..8 {
+                    let diff = 0u16.wrapping_sub(pi[lane]);
+                    force[lane] += if (diff as i16) < 0 { -two_h } else { two_h };
+                }
+            }
+        }
+        let mut out = pi;
+        if use_exact_u16 {
+            for lane in 0..8 {
+                let delta = force[lane].wrapping_mul(step_i64) as u16;
+                out[lane] = out[lane].wrapping_add(delta);
+            }
+        } else {
+            for lane in 0..8 {
+                let delta = ((force[lane] as f64) * step_f64).round() as i64 as u16;
+                out[lane] = out[lane].wrapping_add(delta);
+            }
+        }
+        phases[i].0 = out;
+    }
+}
+
 pub struct S1StateW8 {
     phases: Vec<Lane8>,
 }
@@ -426,28 +518,42 @@ impl S1StateW8 {
 
     pub fn step_sweeps(&mut self, graph: &S1ColorGraph, num_sweeps: usize, alpha_rad: f64) {
         assert_eq!(self.phases.len(), graph.num_nodes);
-        let step_u16 = rad_to_u16(alpha_rad);
-        if step_u16 == 0 || num_sweeps == 0 {
+        if num_sweeps == 0 || alpha_rad == 0.0 {
             return;
         }
-        for _ in 0..num_sweeps {
-            match &graph.storage {
-                S1ColorStorage::Deg4U16 { colors } => {
+        let step_u16 = rad_to_u16(alpha_rad);
+        let step_f64 = alpha_rad * RAD_TO_U16;
+        match &graph.storage {
+            S1ColorStorage::Deg4U16 { colors } => {
+                if step_u16 == 0 {
+                    return;
+                }
+                for _ in 0..num_sweeps {
                     for (idxs, nodes) in colors {
                         color_step_deg4_u16_w8(&mut self.phases, idxs, nodes, step_u16);
                     }
                 }
-                S1ColorStorage::Deg4U32 { colors } => {
+            }
+            S1ColorStorage::Deg4U32 { colors } => {
+                if step_u16 == 0 {
+                    return;
+                }
+                for _ in 0..num_sweeps {
                     for (idxs, nodes) in colors {
                         color_step_deg4_u32_w8(&mut self.phases, idxs, nodes, step_u16);
                     }
                 }
-                S1ColorStorage::Csr {
-                    colors,
-                    offsets,
-                    nbr_idx,
-                    nbr_w,
-                } => {
+            }
+            S1ColorStorage::CsrI8 {
+                colors,
+                offsets,
+                nbr_idx,
+                nbr_w,
+            } => {
+                if step_u16 == 0 {
+                    return;
+                }
+                for _ in 0..num_sweeps {
                     for idxs in colors {
                         color_step_csr_w8(
                             &mut self.phases,
@@ -456,6 +562,31 @@ impl S1StateW8 {
                             nbr_idx,
                             nbr_w,
                             step_u16,
+                        );
+                    }
+                }
+            }
+            S1ColorStorage::CsrFieldI32 {
+                colors,
+                offsets,
+                nbr_idx,
+                nbr_w,
+                fields,
+                small_coeffs,
+            } => {
+                let use_exact_u16 = *small_coeffs && step_u16 > 0;
+                for _ in 0..num_sweeps {
+                    for idxs in colors {
+                        color_step_csr_field_i32_w8(
+                            &mut self.phases,
+                            idxs,
+                            offsets,
+                            nbr_idx,
+                            nbr_w,
+                            fields,
+                            step_u16,
+                            step_f64,
+                            use_exact_u16,
                         );
                     }
                 }
@@ -564,19 +695,26 @@ impl S1StateW8 {
 
     pub fn align_and_binarize_bisector64(
         &self,
-        edges: &[(u32, u32, i8)],
+        graph: &Graph,
         dst_phases: &mut [&mut [u16]; 8],
         dst_bits: &mut [&mut [u64]; 8],
     ) -> [i64; 8] {
+        assert!(!graph.has_fields());
         let n = self.phases.len();
+        assert_eq!(n, graph.num_nodes());
         let num_words = n.div_ceil(64);
         for lane in 0..8 {
             assert_eq!(dst_phases[lane].len(), n);
             assert!(dst_bits[lane].len() >= num_words);
         }
+        let edges = graph.edges();
         #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
         {
-            let (best_cuts, best_thetas) = bisector64_best_w8_neon(&self.phases, edges);
+            let (best_cuts, best_thetas) = if graph.weights_fit_i8() {
+                bisector64_best_w8_neon(&self.phases, edges)
+            } else {
+                bisector64_best_w8_portable(&self.phases, edges)
+            };
             rotate_unpack_binarize_w8_neon(&self.phases, best_thetas, dst_phases, dst_bits);
             best_cuts
         }
@@ -586,6 +724,33 @@ impl S1StateW8 {
             rotate_unpack_binarize_w8_portable(&self.phases, best_thetas, dst_phases, dst_bits);
             best_cuts
         }
+    }
+
+    pub fn unpack_and_binarize_pinned_axis(
+        &self,
+        graph: &Graph,
+        dst_phases: &mut [&mut [u16]; 8],
+        dst_bits: &mut [&mut [u64]; 8],
+    ) -> [i64; 8] {
+        let n = self.phases.len();
+        assert_eq!(n, graph.num_nodes());
+        let num_words = graph.num_words();
+        for lane in 0..8 {
+            assert_eq!(dst_phases[lane].len(), n);
+            assert!(dst_bits[lane].len() >= num_words);
+        }
+        self.unpack_into(dst_phases);
+        let mut objs = [0i64; 8];
+        for lane in 0..8 {
+            dst_bits[lane][..num_words].fill(0);
+            for (i, &p) in dst_phases[lane].iter().enumerate() {
+                if s1_pinned_bit_is_pos(p) {
+                    dst_bits[lane][i >> 6] |= 1u64 << (i & 63);
+                }
+            }
+            objs[lane] = graph.calculate_cut_bits(dst_bits[lane]);
+        }
+        objs
     }
 }
 
@@ -650,7 +815,7 @@ unsafe fn transpose_8x8_u16(
 }
 
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-fn bisector64_best_w8_neon(phases: &[Lane8], edges: &[(u32, u32, i8)]) -> ([i64; 8], [u16; 8]) {
+fn bisector64_best_w8_neon(phases: &[Lane8], edges: &[(u32, u32, i32)]) -> ([i64; 8], [u16; 8]) {
     use std::arch::aarch64::*;
     const EDGE_CHUNK: usize = 1 << 20;
     let mut cut0_total = [0i64; 8];
@@ -804,8 +969,7 @@ fn rotate_unpack_binarize_w8_neon(
     }
 }
 
-#[cfg(any(test, not(all(target_arch = "aarch64", target_endian = "little"))))]
-fn bisector64_best_w8_portable(phases: &[Lane8], edges: &[(u32, u32, i8)]) -> ([i64; 8], [u16; 8]) {
+fn bisector64_best_w8_portable(phases: &[Lane8], edges: &[(u32, u32, i32)]) -> ([i64; 8], [u16; 8]) {
     let mut cut0_total = [0i64; 8];
     let mut diff_total = [[0i64; 64]; 8];
 
@@ -952,7 +1116,7 @@ mod tests {
             .collect::<Vec<_>>()
             .try_into()
             .unwrap();
-        let cuts = state.align_and_binarize_bisector64(g.edges(), &mut p_arr, &mut b_arr);
+        let cuts = state.align_and_binarize_bisector64(&g, &mut p_arr, &mut b_arr);
         for lane in 0..8 {
             assert_eq!(cuts[lane], g.calculate_cut_bits(&b_bufs[lane]));
         }
@@ -982,7 +1146,7 @@ mod tests {
             .collect::<Vec<_>>()
             .try_into()
             .unwrap();
-        let cuts_fused = state.align_and_binarize_bisector64(g.edges(), &mut pf_arr, &mut bf_arr);
+        let cuts_fused = state.align_and_binarize_bisector64(&g, &mut pf_arr, &mut bf_arr);
 
         let (cuts_port, thetas_port) = bisector64_best_w8_portable(&state.phases, g.edges());
         let mut p_port: Vec<Vec<u16>> = (0..8).map(|_| vec![0u16; n]).collect();
@@ -1041,6 +1205,146 @@ mod tests {
         reloaded.pack_from(&refs);
         for i in 0..n {
             assert_eq!(state.phases[i].0, reloaded.phases[i].0);
+        }
+    }
+
+    #[test]
+    fn s1_linear_field_attracts_pinned_poles_and_balances_exact_tie() {
+        let g_pos = Graph::from_edges_and_fields(1, vec![], vec![1]).unwrap();
+        let g_neg = Graph::from_edges_and_fields(1, vec![], vec![-1]).unwrap();
+        let s1_pos = S1ColorGraph::from_graph(&g_pos, &VertexColoring::compute(&g_pos));
+        let s1_neg = S1ColorGraph::from_graph(&g_neg, &VertexColoring::compute(&g_neg));
+
+        let init = [10_000u16];
+        let mut st_pos = S1StateW8::new(1, &[1; 8]);
+        let mut st_neg = S1StateW8::new(1, &[1; 8]);
+        st_pos.pack_from(&[&init[..]; 8]);
+        st_neg.pack_from(&[&init[..]; 8]);
+
+        let alpha = 2.0_f64.to_radians();
+        st_pos.step_sweeps(&s1_pos, 20, alpha);
+        st_neg.step_sweeps(&s1_neg, 20, alpha);
+
+        let mut p_pos = vec![vec![0u16; 1]; 8];
+        let mut b_pos = vec![vec![0u64; 1]; 8];
+        let mut pp_arr: [&mut [u16]; 8] = p_pos
+            .iter_mut()
+            .map(|v| v.as_mut_slice())
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+        let mut bp_arr: [&mut [u64]; 8] = b_pos
+            .iter_mut()
+            .map(|v| v.as_mut_slice())
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+        let obj_pos = st_pos.unpack_and_binarize_pinned_axis(&g_pos, &mut pp_arr, &mut bp_arr);
+        assert_eq!(obj_pos, [1; 8]);
+        assert!(s1_pinned_bit_is_pos(p_pos[0][0]));
+
+        let mut p_neg = vec![vec![0u16; 1]; 8];
+        let mut b_neg = vec![vec![0u64; 1]; 8];
+        let mut pn_arr: [&mut [u16]; 8] = p_neg
+            .iter_mut()
+            .map(|v| v.as_mut_slice())
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+        let mut bn_arr: [&mut [u64]; 8] = b_neg
+            .iter_mut()
+            .map(|v| v.as_mut_slice())
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+        let obj_neg = st_neg.unpack_and_binarize_pinned_axis(&g_neg, &mut pn_arr, &mut bn_arr);
+        assert_eq!(obj_neg, [1; 8]);
+        assert!(!s1_pinned_bit_is_pos(p_neg[0][0]));
+
+        let g_tie = Graph::from_edges_and_fields(
+            3,
+            vec![(0, 1, 1), (0, 2, 1)],
+            vec![1, 0, 0],
+        )
+        .unwrap();
+        let s1_tie = S1ColorGraph::from_graph(&g_tie, &VertexColoring::compute(&g_tie));
+        let init_tie = [5_000u16, 0u16, 0u16];
+        let mut st_tie = S1StateW8::new(3, &[1; 8]);
+        st_tie.pack_from(&[&init_tie[..]; 8]);
+        let before = st_tie.phases[0].0;
+        let step_u16 = rad_to_u16(alpha);
+        if let S1ColorStorage::CsrFieldI32 {
+            offsets,
+            nbr_idx,
+            nbr_w,
+            fields,
+            ..
+        } = &s1_tie.storage
+        {
+            color_step_csr_field_i32_w8(
+                &mut st_tie.phases,
+                &[0],
+                offsets,
+                nbr_idx,
+                nbr_w,
+                fields,
+                step_u16,
+                alpha * RAD_TO_U16,
+                true,
+            );
+        } else {
+            panic!("expected CsrFieldI32 storage for field graph");
+        }
+        assert_eq!(st_tie.phases[0].0, before);
+    }
+
+    #[test]
+    fn bisector64_handles_large_i32_zero_field_weights_exactly() {
+        let (n, raw_edges) = generate_torus_edges(TorusDim::D2, 6, 88).unwrap();
+        let edges: Vec<(u32, u32, i32)> = raw_edges
+            .into_iter()
+            .enumerate()
+            .map(|(k, (u, v, w))| (u, v, w * (1000 + (k as i32) * 17)))
+            .collect();
+        let g = Graph::from_edges(n, edges).unwrap();
+        assert!(!g.weights_fit_i8());
+        assert!(!g.has_fields());
+        let vc = VertexColoring::compute(&g);
+        let s1g = S1ColorGraph::from_graph(&g, &vc);
+        let mut state = S1StateW8::new(n, &[1, 2, 3, 4, 5, 6, 7, 8]);
+        state.step_sweeps(&s1g, 8, 0.001_f64.to_radians());
+
+        let mut p_bufs: Vec<Vec<u16>> = (0..8).map(|_| vec![0u16; n]).collect();
+        let mut b_bufs: Vec<Vec<u64>> = (0..8).map(|_| vec![0u64; g.num_words()]).collect();
+        let mut p_arr: [&mut [u16]; 8] = p_bufs
+            .iter_mut()
+            .map(|v| v.as_mut_slice())
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+        let mut b_arr: [&mut [u64]; 8] = b_bufs
+            .iter_mut()
+            .map(|v| v.as_mut_slice())
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+        let cuts = state.align_and_binarize_bisector64(&g, &mut p_arr, &mut b_arr);
+        for (lane, &cut) in cuts.iter().enumerate() {
+            assert_eq!(cut, g.calculate_cut_bits(&b_bufs[lane]));
+            let mut brute = i64::MIN;
+            for k in 0..64u16 {
+                let theta = k << 9;
+                let mut c = 0i64;
+                for &(u, v, w) in g.edges() {
+                    let su = state.phases[u as usize].0[lane].wrapping_sub(theta) < U16_HALF_TURN;
+                    let sv = state.phases[v as usize].0[lane].wrapping_sub(theta) < U16_HALF_TURN;
+                    if su != sv {
+                        c += i64::from(w);
+                    }
+                }
+                brute = brute.max(c);
+            }
+            assert_eq!(cut, brute);
         }
     }
 }
