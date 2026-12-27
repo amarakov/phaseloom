@@ -111,8 +111,11 @@
       "target_compiler": "Rysana_FTLC"
     },
     {
-      "id": "v0.7-mwpm-algorithmic-and-multithreading-improvements",
-      "status": "queued",
+      "id": "v0.7-warpblossom-mwpm-algorithmic-and-multithreading-improvements",
+      "crate_name": "warpblossom",
+      "repo_layout": "standalone_sibling_repo_imported_by_phaseloom",
+      "repo_contract": "zero_comment_llm_native_structured_json_and_typed_code",
+      "status": "spec_initialized",
       "description": "algorithmic_and_multithreading_improvements_for_dense_50pct_defect_MWPM_in_torus_cert_and_kw_windows",
       "baseline_crate": "fusion-blossom_0.2.12_serial_DualModuleSerial_PrimalModuleSerialPtr",
       "root_bottlenecks": [
@@ -123,28 +126,25 @@
       ],
       "workstreams": [
         {
-          "id": "parallel-kw-window-execution",
+          "id": "stage-1-phaseloom-parallel-fusion-blossom",
+          "owner_repo": "phaseloom",
           "effort": "low",
-          "approach": "run_independent_shifted_KW_windows_or_partitioned_regions_across_rayon_threads_for_gap_gt_0_instances",
-          "expected_speedup": "2x_to_4x_wall_time_on_multi_window_instances"
+          "approach": "parallelize_shifted_KW_windows_across_rayon_and_enable_fusion_blossom_DualModuleParallel_2D_partition_tree",
+          "expected_speedup": "3x_to_6x_wall_time"
         },
         {
-          "id": "fusion-blossom-parallel-partition-tree",
-          "effort": "medium",
-          "approach": "enable_fusion_blossom_DualModuleParallel_PrimalModuleParallel_with_2D_spatial_partition_tree_on_8_cores",
-          "expected_speedup": "3x_to_6x_on_single_L400_to_L1000_solve"
-        },
-        {
-          "id": "clean-room-flat-arena-zero-lock-rust-mwpm",
+          "id": "stage-2-warpblossom-flat-arena-zero-lock-rust-mwpm",
+          "owner_repo": "warpblossom",
           "effort": "high",
-          "approach": "replace_Arc_RwLock_object_graph_with_flat_u32_arena_Sparse_Blossom_or_Blossom_V_priority_queues_and_implicit_4_neighbor_grid_edges",
-          "expected_speedup": "5x_to_15x_single_thread_and_scaling_reduction_from_N_1.7_toward_N_1.2"
+          "approach": "clean_room_flat_u32_arena_zero_Arc_RwLock_implicit_4_neighbor_grid_Sparse_Blossom_with_O1_integer_bucket_queues_and_2D_spatial_tile_fusion",
+          "expected_speedup": "20x_to_50x_total_and_scaling_reduction_from_N_1.7_toward_N_1.2"
         },
         {
-          "id": "incremental_dual_warm_start_across_shifted_kw_windows",
+          "id": "stage-3-warpblossom-incremental-seam-warm-start",
+          "owner_repo": "warpblossom",
           "effort": "high",
           "approach": "retain_interior_dual_variables_y_v_and_non_crossing_blossoms_when_shifting_KW_seam_only_releasing_O_L_boundary_paths_instead_of_O_L2_cold_solve",
-          "expected_speedup": "5x_to_20x_for_windows_2_to_6_in_CERT_KW"
+          "expected_speedup": "3x_to_10x_additional_for_windows_2_to_6_in_CERT_KW"
         }
       ]
     }
