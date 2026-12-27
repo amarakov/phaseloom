@@ -1,0 +1,165 @@
+use phaseloom::bit_torus::{write_cert_bundle, BitPackedTorus};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn temp_bundle_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "phaseloom_v040_cert_test_{}_{}",
+        std::process::id(),
+        tag
+    ));
+    if dir.exists() {
+        let _ = fs::remove_dir_all(&dir);
+    }
+    fs::create_dir_all(&dir).expect("create temp test dir");
+    dir
+}
+
+fn run_verifier(bundle_dir: &Path) -> std::process::Output {
+    let bin = env!("CARGO_BIN_EXE_verify_torus_cert");
+    Command::new(bin)
+        .arg(bundle_dir)
+        .output()
+        .expect("execute verify_torus_cert")
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(bytes);
+    format!("{:x}", h.finalize())
+}
+
+#[test]
+fn verify_torus_cert_has_zero_solver_imports() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let src = fs::read_to_string(manifest_dir.join("src/bin/verify_torus_cert.rs"))
+        .expect("read verify_torus_cert.rs");
+    assert!(!src.contains("warpblossom"));
+    assert!(!src.contains("phaseloom::"));
+    assert!(!src.contains("use phaseloom"));
+}
+
+#[test]
+fn end_to_end_cert_bundle_passes_and_rejects_tampering() {
+    let mut saw_direct = false;
+    let mut saw_kw = false;
+
+    for &side in &[16u32, 32u32, 64u32, 100u32] {
+        let mut found = None;
+        for seed in 1u64..=32 {
+            let torus = BitPackedTorus::generate_pm1(side, side, seed).unwrap();
+            let res = torus.certify_kw(6, 2, true).unwrap();
+            if res.certified_optimal {
+                if side == 16 && !saw_direct && res.certified_direct {
+                    saw_direct = true;
+                    found = Some((seed, torus, res));
+                    break;
+                }
+                if side == 32 && !saw_kw && !res.certified_direct {
+                    saw_kw = true;
+                    found = Some((seed, torus, res));
+                    break;
+                }
+                if side > 32 || (saw_direct && saw_kw) {
+                    if res.certified_direct {
+                        saw_direct = true;
+                    } else {
+                        saw_kw = true;
+                    }
+                    found = Some((seed, torus, res));
+                    break;
+                }
+            }
+        }
+        let (seed, torus, res) = found.expect("found certified optimal torus");
+        let dir = temp_bundle_dir(&format!("L{}_s{}", side, seed));
+        let manifest = write_cert_bundle(&dir, &torus, seed, &res).unwrap();
+        assert!(manifest.certified_optimal);
+        assert_eq!(manifest.witness_cut, manifest.upper_bound_u);
+
+        let out = run_verifier(&dir);
+        assert!(
+            out.status.success(),
+            "verifier failed on L={} seed={}: stdout={} stderr={}",
+            side,
+            seed,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let expected_line = format!(
+            "VERIFIED OPTIMAL: Cut(s) == U == {} (gap = 0)",
+            res.upper_bound_u
+        );
+        assert!(
+            stdout.contains(&expected_line),
+            "unexpected verifier stdout: {}",
+            stdout
+        );
+
+        if side == 32 {
+            let spins_path = dir.join("spins.bin");
+            let orig_spins = fs::read(&spins_path).unwrap();
+            let mut tampered_spins = orig_spins.clone();
+            tampered_spins[0] ^= 1u8;
+            fs::write(&spins_path, &tampered_spins).unwrap();
+            let out_spin_hash = run_verifier(&dir);
+            assert!(!out_spin_hash.status.success());
+
+            let manifest_path = dir.join("manifest.json");
+            let orig_manifest_raw = fs::read_to_string(&manifest_path).unwrap();
+            let mut mv: Value = serde_json::from_str(&orig_manifest_raw).unwrap();
+            mv["sha256"]["spins_bin"] = Value::String(sha256_hex(&tampered_spins));
+            fs::write(&manifest_path, serde_json::to_string_pretty(&mv).unwrap()).unwrap();
+            let out_spin_cut = run_verifier(&dir);
+            assert!(!out_spin_cut.status.success());
+
+            fs::write(&spins_path, &orig_spins).unwrap();
+            fs::write(&manifest_path, &orig_manifest_raw).unwrap();
+
+            let dual_path = dir.join("dual_cert.bin");
+            let orig_dual = fs::read(&dual_path).unwrap();
+            let mut tampered_dual = orig_dual.clone();
+            let last_idx = tampered_dual.len() - 1;
+            tampered_dual[last_idx] ^= 1u8;
+            fs::write(&dual_path, &tampered_dual).unwrap();
+            let out_dual_hash = run_verifier(&dir);
+            assert!(!out_dual_hash.status.success());
+
+            let mut forged_dual = orig_dual.clone();
+            let cur_obj = u64::from_le_bytes(forged_dual[20..28].try_into().unwrap());
+            forged_dual[20..28].copy_from_slice(&(cur_obj + 2).to_le_bytes());
+            let mut pos = 28usize;
+            for _ in 0..torus.num_nodes() {
+                if forged_dual[pos] < 126 && forged_dual[pos] > 0 {
+                    forged_dual[pos] += 2;
+                    break;
+                }
+                while (forged_dual[pos] & 0x80) != 0 {
+                    pos += 1;
+                }
+                pos += 1;
+            }
+            fs::write(&dual_path, &forged_dual).unwrap();
+            let mut mv2: Value = serde_json::from_str(&orig_manifest_raw).unwrap();
+            mv2["sha256"]["dual_cert_bin"] = Value::String(sha256_hex(&forged_dual));
+            mv2["matching_cost"] = Value::from(manifest.matching_cost + 1);
+            mv2["upper_bound_u"] = Value::from(manifest.upper_bound_u - 1);
+            fs::write(&manifest_path, serde_json::to_string_pretty(&mv2).unwrap()).unwrap();
+            let out_dual_forged = run_verifier(&dir);
+            assert!(!out_dual_forged.status.success());
+
+            fs::write(&dual_path, &orig_dual).unwrap();
+            fs::write(&manifest_path, &orig_manifest_raw).unwrap();
+            let out_restored = run_verifier(&dir);
+            assert!(out_restored.status.success());
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    assert!(saw_direct || saw_kw);
+}

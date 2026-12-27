@@ -1,5 +1,5 @@
 use crate::graph::{Graph, VertexColoring};
-use crate::kw_window::solve_kw_from_repair;
+use crate::kw_window::solve_kw_from_repair_with_warm;
 use crate::msc::{
     FastXoshiro256Pp, GeneralMetropolisGraph, MscAcceptParams, MscBatchState, MscBipartiteGraph,
 };
@@ -13,7 +13,8 @@ use crate::s3::{
     align_and_binarize_s3_emergent_plane, S3AlignScratch, S3ColorGraph, S3StateF64, S3StateF64W4,
 };
 use crate::torus_cert::{
-    certify_torus_graph, project_mwpm_seam_spins, warm_start_seam_coords, TorusMatchingRepair,
+    certify_torus_graph_with_options, project_mwpm_seam_spins, warm_start_seam_coords,
+    TorusMatchingRepair,
 };
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -1697,9 +1698,16 @@ pub fn run_solve_batch(
 
     if config.certify_torus {
         let t_cert = Instant::now();
-        if let Some((dec, repair)) =
-            certify_torus_graph(&graph, config.certify_attempts, opts.seed, true)?
-        {
+        let cert_threads = opts.cores.max(1);
+        let want_warm = config.kw_windows > 0;
+        if let Some((dec, repair, torus_warm)) = certify_torus_graph_with_options(
+            &graph,
+            config.certify_attempts,
+            opts.seed,
+            true,
+            cert_threads,
+            want_warm,
+        )? {
             let certify_time_s = t_cert.elapsed().as_secs_f64();
             let u = dec.upper_bound;
             let direct = dec.first_witness.is_some();
@@ -1760,7 +1768,13 @@ pub fn run_solve_batch(
                 });
             }
             if config.kw_windows > 0 && dec.width >= 4 && dec.height >= 4 {
-                let kw = solve_kw_from_repair(&graph, &repair, config.kw_windows)?;
+                let kw = solve_kw_from_repair_with_warm(
+                    &graph,
+                    &repair,
+                    torus_warm.as_ref(),
+                    config.kw_windows,
+                    cert_threads,
+                )?;
                 summary.kw_windows_run = kw.windows_run;
                 summary.kw_time_s = kw.elapsed_s;
                 summary.kw_best_cut = Some(kw.best_cut);
@@ -1973,6 +1987,8 @@ pub fn default_pair_schedule() -> PairSchedule {
 mod tests {
     use super::*;
     use crate::graph::{generate_torus_edges, TorusDim};
+    use crate::kw_window::solve_kw_from_repair;
+    use crate::torus_cert::certify_torus_graph;
 
     #[test]
     fn s1_s3_and_msc_are_seq_par_bit_identical() {

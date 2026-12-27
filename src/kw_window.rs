@@ -1,17 +1,14 @@
 use crate::graph::{Adjacency, Graph, INDEX_MASK_U32, SIGN_BIT_U32};
 use crate::torus_cert::{
-    certify_torus_graph, detect_signed_torus_dimensions, project_mwpm_seam_spins,
+    certify_torus_graph_with_options, detect_signed_torus_dimensions, project_mwpm_seam_spins,
     TorusMatchingRepair,
 };
-use fusion_blossom::dual_module::{DualModuleImpl, DualModuleInterfacePtr, DualNodeClass};
-use fusion_blossom::dual_module_serial::DualModuleSerial;
-use fusion_blossom::primal_module::PrimalModuleImpl;
-use fusion_blossom::primal_module_serial::PrimalModuleSerialPtr;
-use fusion_blossom::util::{SolverInitializer, SyndromePattern, VertexIndex};
 use serde::{Deserialize, Serialize};
 use std::time::Instant;
-
-const KW_MWPM_STACK_BYTES: usize = 64 * 1024 * 1024;
+use warpblossom::{
+    BoundaryMode, NodeId, SolverConfig, Topology, WarmState, WarpBlossomSolver, WeightMode,
+    WindowPlacement,
+};
 
 #[derive(Debug, Clone)]
 pub struct TorusWindowGrid {
@@ -132,13 +129,15 @@ impl TorusWindowGrid {
         self.height
     }
 
-    pub fn solve_window(
+    pub fn solve_window_with_warm(
         &self,
         graph: &Graph,
         spins: &[u64],
         x0: usize,
         y0: usize,
-    ) -> Result<WindowSolveResult, String> {
+        solver: &mut WarpBlossomSolver,
+        warm_state: Option<&WarmState>,
+    ) -> Result<(WindowSolveResult, WarmState), String> {
         let w = self.width;
         let h = self.height;
         let n = w * h;
@@ -158,9 +157,9 @@ impl TorusWindowGrid {
         let dw = iw + 1;
         let dh = ih + 1;
         let num_faces = dw * dh;
-        if num_faces > (i32::MAX as usize) / 4 {
+        if num_faces > (u32::MAX as usize) / 4 {
             return Err(format!(
-                "dual face count {} exceeds fusion-blossom i32 weight/index guard",
+                "dual face count {} exceeds warpblossom index limit",
                 num_faces
             ));
         }
@@ -216,109 +215,69 @@ impl TorusWindowGrid {
             }
         }
 
-        let defects: Vec<VertexIndex> = face_odd
+        let defects: Vec<NodeId> = face_odd
             .iter()
             .enumerate()
-            .filter_map(|(f, &odd)| odd.then_some(f as VertexIndex))
+            .filter_map(|(f, &odd)| odd.then_some(NodeId(f as u32)))
             .collect();
         assert_eq!(defects.len() % 2, 0);
         let odd_faces = defects.len();
 
+        let placement = WindowPlacement::from_kw_anchor(w as u32, h as u32, ax as u32, ay as u32);
+        let (sol, next_warm) = if let Some(ws) = warm_state {
+            solver
+                .re_solve_window(ws, placement, &defects, None)
+                .map_err(|e| format!("warpblossom window warm solve failed: {}", e))?
+        } else {
+            let (sol, ws) = solver
+                .solve_with_warm_state(&defects, None)
+                .map_err(|e| format!("warpblossom window solve failed: {}", e))?;
+            (sol, ws.with_placement(placement))
+        };
+
         let mut repaired_h = vec![false; dw * ih];
         let mut repaired_v = vec![false; iw * dh];
-        let mut repair_cost = 0usize;
 
-        if !defects.is_empty() {
-            let mut weighted_edges = Vec::with_capacity(iw * dh + dw * ih);
-            for fy in 0..dh {
-                let row = fy * dw;
-                for fx in 0..(dw - 1) {
-                    weighted_edges.push(((row + fx) as VertexIndex, (row + fx + 1) as VertexIndex, 2));
-                }
+        for pair in &sol.pairs {
+            let f1 = pair.u.index();
+            let f2 = pair
+                .v
+                .ok_or_else(|| "unexpected virtual matching on open planar window".to_string())?
+                .index();
+            let mut x = f1 % dw;
+            let mut y = f1 / dw;
+            let x2 = f2 % dw;
+            let y2 = f2 / dw;
+
+            while x < x2 {
+                repaired_v[y * iw + x] ^= true;
+                x += 1;
             }
-            for fy in 0..(dh - 1) {
-                let row = fy * dw;
-                let next_row = (fy + 1) * dw;
-                for fx in 0..dw {
-                    weighted_edges.push(((row + fx) as VertexIndex, (next_row + fx) as VertexIndex, 2));
-                }
+            while x > x2 {
+                x -= 1;
+                repaired_v[y * iw + x] ^= true;
             }
-
-            let handle = std::thread::Builder::new()
-                .name("kw-window-mwpm".into())
-                .stack_size(KW_MWPM_STACK_BYTES)
-                .spawn(move || -> Result<(i32, Vec<(usize, usize)>), String> {
-                    let initializer = SolverInitializer {
-                        vertex_num: num_faces as VertexIndex,
-                        weighted_edges,
-                        virtual_vertices: vec![],
-                    };
-                    let mut dual_module = DualModuleSerial::new_empty(&initializer);
-                    let mut primal_module = PrimalModuleSerialPtr::new_empty(&initializer);
-                    let interface_ptr = DualModuleInterfacePtr::new_empty();
-                    let syndrome = SyndromePattern::new_vertices(defects);
-                    primal_module.solve(&interface_ptr, &syndrome, &mut dual_module);
-                    let pm = primal_module.perfect_matching(&interface_ptr, &mut dual_module);
-                    if !pm.virtual_matchings.is_empty() {
-                        return Err("unexpected virtual matching on open planar window".into());
-                    }
-                    let dual_sum = interface_ptr.sum_dual_variables();
-                    let mut pairs = Vec::with_capacity(pm.peer_matchings.len());
-                    for (ptr_1, ptr_2) in &pm.peer_matchings {
-                        let a = match &ptr_1.read_recursive().class {
-                            DualNodeClass::DefectVertex { defect_index } => *defect_index as usize,
-                            _ => return Err("matched node is not a defect vertex".into()),
-                        };
-                        let b = match &ptr_2.read_recursive().class {
-                            DualNodeClass::DefectVertex { defect_index } => *defect_index as usize,
-                            _ => return Err("matched node is not a defect vertex".into()),
-                        };
-                        pairs.push((a, b));
-                    }
-                    Ok((dual_sum, pairs))
-                })
-                .map_err(|e| format!("failed to spawn kw-window-mwpm worker thread: {}", e))?;
-
-            let (dual_sum, pairs) = handle
-                .join()
-                .map_err(|_| "kw-window-mwpm worker thread panicked".to_string())??;
-
-            for (f1, f2) in pairs {
-                let mut x = f1 % dw;
-                let mut y = f1 / dw;
-                let x2 = f2 % dw;
-                let y2 = f2 / dw;
-
-                while x < x2 {
-                    repaired_v[y * iw + x] ^= true;
-                    x += 1;
-                }
-                while x > x2 {
-                    x -= 1;
-                    repaired_v[y * iw + x] ^= true;
-                }
-                while y < y2 {
-                    repaired_h[y * dw + x] ^= true;
-                    y += 1;
-                }
-                while y > y2 {
-                    y -= 1;
-                    repaired_h[y * dw + x] ^= true;
-                }
+            while y < y2 {
+                repaired_h[y * dw + x] ^= true;
+                y += 1;
             }
-
-            repair_cost = repaired_h.iter().filter(|&&b| b).count()
-                + repaired_v.iter().filter(|&&b| b).count();
-            let expected_dual = i64::try_from(repair_cost)
-                .ok()
-                .and_then(|c| c.checked_mul(2))
-                .ok_or_else(|| "window repair size overflow".to_string())?;
-            if i64::from(dual_sum) != expected_dual {
-                return Err(format!(
-                    "planar window matching cost ({}) differs from solver dual bound ({})",
-                    expected_dual, dual_sum
-                ));
+            while y > y2 {
+                y -= 1;
+                repaired_h[y * dw + x] ^= true;
             }
+        }
+
+        let repair_cost = repaired_h.iter().filter(|&&b| b).count()
+            + repaired_v.iter().filter(|&&b| b).count();
+        let expected_dual = i64::try_from(repair_cost)
+            .ok()
+            .and_then(|c| c.checked_mul(2))
+            .ok_or_else(|| "window repair size overflow".to_string())?;
+        if repair_cost as u64 != sol.total_weight || sol.dual_objective_2x != expected_dual {
+            return Err(format!(
+                "planar window matching cost ({}) differs from solver dual bound ({})",
+                expected_dual, sol.dual_objective_2x
+            ));
         }
 
         let mut cut_eff_h = vec![false; dw * ih];
@@ -383,7 +342,11 @@ impl TorusWindowGrid {
             let spin_row = iy * iw;
             for ix in 0..iw {
                 let tx = (ax + 2 + ix) % w;
-                set_spin_bit(&mut new_spins, row_base + tx, interior_spin[spin_row + ix] != 0);
+                set_spin_bit(
+                    &mut new_spins,
+                    row_base + tx,
+                    interior_spin[spin_row + ix] != 0,
+                );
             }
         }
 
@@ -395,14 +358,41 @@ impl TorusWindowGrid {
             ));
         }
 
-        Ok(WindowSolveResult {
-            anchor: (ax, ay),
-            old_cut,
-            cut: new_cut,
-            odd_faces,
-            repair_cost,
-            spins: new_spins,
-        })
+        Ok((
+            WindowSolveResult {
+                anchor: (ax, ay),
+                old_cut,
+                cut: new_cut,
+                odd_faces,
+                repair_cost,
+                spins: new_spins,
+            },
+            next_warm,
+        ))
+    }
+
+    pub fn solve_window(
+        &self,
+        graph: &Graph,
+        spins: &[u64],
+        x0: usize,
+        y0: usize,
+    ) -> Result<WindowSolveResult, String> {
+        let topo = Topology::PlanarGrid2D {
+            width: (self.width - 1) as u32,
+            height: (self.height - 1) as u32,
+            boundary_mode: BoundaryMode::Free,
+        };
+        let cfg = SolverConfig {
+            parallel_threads: rayon::current_num_threads().max(1),
+            enable_dist1_prematch: true,
+            verify_certificate_debug: cfg!(debug_assertions),
+            ..SolverConfig::default()
+        };
+        let mut solver = WarpBlossomSolver::new(topo, WeightMode::UnitWeight, cfg)
+            .map_err(|e| format!("warpblossom window init failed: {}", e))?;
+        let (res, _warm) = self.solve_window_with_warm(graph, spins, x0, y0, &mut solver, None)?;
+        Ok(res)
     }
 }
 
@@ -446,10 +436,12 @@ pub fn kw_window_anchor(width: usize, height: usize, window_idx: usize) -> (usiz
     }
 }
 
-pub fn solve_kw_from_repair(
+pub fn solve_kw_from_repair_with_warm(
     graph: &Graph,
     repair: &TorusMatchingRepair,
+    torus_warm: Option<&WarmState>,
     kw_windows: usize,
+    threads: usize,
 ) -> Result<KwSolveResult, String> {
     let t0 = Instant::now();
     let w = repair.width;
@@ -481,13 +473,34 @@ pub fn solve_kw_from_repair(
     }
 
     let grid = TorusWindowGrid::from_graph(graph)?;
+    let topo = Topology::PlanarGrid2D {
+        width: (w - 1) as u32,
+        height: (h - 1) as u32,
+        boundary_mode: BoundaryMode::Free,
+    };
+    let cfg = SolverConfig {
+        parallel_threads: threads.max(1),
+        enable_dist1_prematch: true,
+        verify_certificate_debug: cfg!(debug_assertions),
+        ..SolverConfig::default()
+    };
+    let mut solver = WarpBlossomSolver::new(topo, WeightMode::UnitWeight, cfg)
+        .map_err(|e| format!("warpblossom kw solver init failed: {}", e))?;
+
     let mut cur_cut = init_cut;
     let mut records = Vec::with_capacity(kw_windows);
+    let mut owned_warm: Option<WarmState> = None;
 
     for win_idx in 0..kw_windows {
         let (ax, ay) = kw_window_anchor(w, h, win_idx);
         let tw = Instant::now();
-        let res = grid.solve_window(graph, &cur_spins, ax, ay)?;
+        let warm_ref = if win_idx == 0 {
+            torus_warm
+        } else {
+            owned_warm.as_ref()
+        };
+        let (res, next_warm) =
+            grid.solve_window_with_warm(graph, &cur_spins, ax, ay, &mut solver, warm_ref)?;
         let win_s = tw.elapsed().as_secs_f64();
         assert!(res.cut >= cur_cut);
         assert!(res.cut <= u);
@@ -502,6 +515,7 @@ pub fn solve_kw_from_repair(
         });
         cur_cut = res.cut;
         cur_spins = res.spins;
+        owned_warm = Some(next_warm);
         if cur_cut == u {
             break;
         }
@@ -523,16 +537,39 @@ pub fn solve_kw_from_repair(
     })
 }
 
+pub fn solve_kw_from_repair(
+    graph: &Graph,
+    repair: &TorusMatchingRepair,
+    kw_windows: usize,
+) -> Result<KwSolveResult, String> {
+    solve_kw_from_repair_with_warm(graph, repair, None, kw_windows, 1)
+}
+
 pub fn solve_kw_certified_torus(
     graph: &Graph,
     certify_attempts: usize,
     seed: u64,
     kw_windows: usize,
 ) -> Result<Option<KwSolveResult>, String> {
-    let Some((_dec, repair)) = certify_torus_graph(graph, certify_attempts, seed, true)? else {
+    let threads = rayon::current_num_threads().max(1);
+    let Some((_dec, repair, torus_warm)) = certify_torus_graph_with_options(
+        graph,
+        certify_attempts,
+        seed,
+        true,
+        threads,
+        kw_windows > 0,
+    )?
+    else {
         return Ok(None);
     };
-    let res = solve_kw_from_repair(graph, &repair, kw_windows)?;
+    let res = solve_kw_from_repair_with_warm(
+        graph,
+        &repair,
+        torus_warm.as_ref(),
+        kw_windows,
+        threads,
+    )?;
     Ok(Some(res))
 }
 

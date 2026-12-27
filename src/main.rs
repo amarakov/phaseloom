@@ -1,10 +1,11 @@
 use clap::{Parser, Subcommand};
+use phaseloom::bit_torus::{write_cert_bundle, BitPackedTorus, CertBundleSha256};
 use phaseloom::graph::{load_gset_file, write_torus_gset, TorusDim, VertexColoring};
-use phaseloom::kw_window::{solve_kw_from_repair, KwWindowRecord};
+use phaseloom::kw_window::{solve_kw_from_repair_with_warm, KwWindowRecord};
 use phaseloom::profile::{GraphProfile, KernelKind, ParallelMode, SolveConfig};
 use phaseloom::rgcx::PairSchedule;
 use phaseloom::solver::{run_solve_batch, BatchRunOptions};
-use phaseloom::torus_cert::certify_torus_graph;
+use phaseloom::torus_cert::certify_torus_graph_with_options;
 use serde::Serialize;
 use std::fs;
 use std::path::PathBuf;
@@ -24,7 +25,7 @@ struct SolveArgs {
     path: PathBuf,
     #[arg(long, default_value = "auto", help = "Kernel: auto, s1, s3, metropolis, or metropolis-msc")]
     kernel: String,
-    #[arg(long, default_value_t = false, help = "Disable 2D torus fusion-blossom certification")]
+    #[arg(long, default_value_t = false, help = "Disable 2D torus warpblossom certification")]
     no_certify: bool,
     #[arg(long, default_value_t = false, help = "Disable 50/50 shifted-seam MWPM warm-start")]
     no_warm_start: bool,
@@ -83,7 +84,7 @@ enum Commands {
         #[arg(long, default_value_t = false, help = "Emit machine-readable JSON")]
         json: bool,
     },
-    #[command(about = "Run standalone fusion-blossom dual MWPM certification on a 2D signed torus")]
+    #[command(about = "Run standalone warpblossom dual MWPM certification on a 2D signed torus")]
     Certify {
         #[arg(help = "Path to GSET graph file")]
         path: PathBuf,
@@ -93,8 +94,27 @@ enum Commands {
         seed: u64,
         #[arg(long, default_value_t = 0, help = "Khoshbakht-Weigel (W-2)x(H-2) planar MWPM windows after torus certifier")]
         kw_windows: usize,
+        #[arg(long, help = "CPU worker threads (default: logical cores)")]
+        cores: Option<usize>,
         #[arg(long, default_value_t = false, help = "Emit machine-readable JSON")]
         json: bool,
+    },
+    #[command(about = "Certify a bit-packed +-1 2D torus via warpblossom m2+m3 and optionally emit a zero-trust certificate bundle")]
+    TorusCert {
+        #[arg(long, help = "Torus width W (>= 3)")]
+        width: u32,
+        #[arg(long, help = "Torus height H (>= 3)")]
+        height: u32,
+        #[arg(long, default_value_t = 1, help = "Deterministic ChaCha8Rng seed")]
+        seed: u64,
+        #[arg(long, default_value_t = 6, help = "Maximum Khoshbakht-Weigel shifted planar windows")]
+        kw_windows: usize,
+        #[arg(long, help = "CPU worker threads (default: logical cores)")]
+        cores: Option<usize>,
+        #[arg(long, help = "Write zero-trust certificate bundle (spins.bin, dual_cert.bin, manifest.json) to DIR")]
+        emit_cert_bundle: Option<PathBuf>,
+        #[arg(long, help = "Write JSON summary report to PATH")]
+        json_out: Option<PathBuf>,
     },
     #[command(about = "Generate a deterministic periodic +-1 2D or 3D torus in GSET format")]
     GenerateTorus {
@@ -135,6 +155,33 @@ struct CertifyOutput {
     certified_optimal: bool,
     optimality_gap: Option<i64>,
     kw_window_records: Vec<KwWindowRecord>,
+}
+
+#[derive(Serialize)]
+struct TorusCertOutput {
+    width: u32,
+    height: u32,
+    seed: u64,
+    cores: usize,
+    positive_edges_p: i64,
+    odd_faces: usize,
+    matching_cost: u64,
+    upper_bound_u: i64,
+    winding: [bool; 2],
+    init_cut: i64,
+    witness_cut: i64,
+    certified_direct: bool,
+    certified_optimal: bool,
+    optimality_gap: i64,
+    kw_windows_requested: usize,
+    windows_used: usize,
+    cert_s: f64,
+    kw_s: f64,
+    total_s: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bundle_dir: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sha256: Option<CertBundleSha256>,
 }
 
 fn format_alpha_deg(alpha_deg: f64) -> String {
@@ -401,18 +448,33 @@ fn run() -> Result<(), String> {
             attempts,
             seed,
             kw_windows,
+            cores,
             json,
         } => {
             let graph = load_gset_file(&path)?;
+            let n_cores = cores.unwrap_or_else(num_cpus::get).max(1);
             let t0 = Instant::now();
-            let res = certify_torus_graph(&graph, attempts, seed, true)?;
+            let res = certify_torus_graph_with_options(
+                &graph,
+                attempts,
+                seed,
+                true,
+                n_cores,
+                kw_windows > 0,
+            )?;
             let dt = t0.elapsed().as_secs_f64();
             let out = match res {
-                Some((dec, repair)) => {
+                Some((dec, repair, torus_warm)) => {
                     let direct = dec.first_witness.is_some();
                     let u = dec.upper_bound;
                     if !direct && kw_windows > 0 && dec.width >= 4 && dec.height >= 4 {
-                        let kw = solve_kw_from_repair(&graph, &repair, kw_windows)?;
+                        let kw = solve_kw_from_repair_with_warm(
+                            &graph,
+                            &repair,
+                            torus_warm.as_ref(),
+                            kw_windows,
+                            n_cores,
+                        )?;
                         CertifyOutput {
                             supported_torus: true,
                             certify_time_s: dt,
@@ -517,6 +579,84 @@ fn run() -> Result<(), String> {
                 }
             } else {
                 println!("supported_torus=false time_s={:.4}", out.certify_time_s);
+            }
+            Ok(())
+        }
+        Commands::TorusCert {
+            width,
+            height,
+            seed,
+            kw_windows,
+            cores,
+            emit_cert_bundle,
+            json_out,
+        } => {
+            let n_cores = cores.unwrap_or_else(num_cpus::get).max(1);
+            let torus = BitPackedTorus::generate_pm1(width, height, seed)?;
+            let keep_dual = emit_cert_bundle.is_some();
+            let res = torus.certify_kw(kw_windows, n_cores, keep_dual)?;
+            let (bundle_dir_str, sha256_opt) = if let Some(dir) = emit_cert_bundle {
+                let manifest = write_cert_bundle(&dir, &torus, seed, &res)?;
+                (Some(dir.display().to_string()), Some(manifest.sha256))
+            } else {
+                (None, None)
+            };
+            let out = TorusCertOutput {
+                width: res.width,
+                height: res.height,
+                seed,
+                cores: n_cores,
+                positive_edges_p: res.positive_edges_p,
+                odd_faces: res.odd_faces,
+                matching_cost: res.matching_cost,
+                upper_bound_u: res.upper_bound_u,
+                winding: res.winding,
+                init_cut: res.init_cut,
+                witness_cut: res.witness_cut,
+                certified_direct: res.certified_direct,
+                certified_optimal: res.certified_optimal,
+                optimality_gap: res.upper_bound_u - res.witness_cut,
+                kw_windows_requested: kw_windows,
+                windows_used: res.windows_used,
+                cert_s: res.cert_s,
+                kw_s: res.kw_s,
+                total_s: res.total_s,
+                bundle_dir: bundle_dir_str,
+                sha256: sha256_opt,
+            };
+            println!(
+                "torus={}x{} seed={} cores={} P={} odd_faces={} matching_cost={} U={} witness_cut={} gap={} optimal={} direct={} winding={:?} windows={}/{} cert_s={:.4} kw_s={:.4} total_s={:.4}",
+                out.width,
+                out.height,
+                out.seed,
+                out.cores,
+                out.positive_edges_p,
+                out.odd_faces,
+                out.matching_cost,
+                out.upper_bound_u,
+                out.witness_cut,
+                out.optimality_gap,
+                out.certified_optimal,
+                out.certified_direct,
+                out.winding,
+                out.windows_used,
+                out.kw_windows_requested,
+                out.cert_s,
+                out.kw_s,
+                out.total_s,
+            );
+            if let Some(out_path) = json_out {
+                if let Some(parent) = out_path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        fs::create_dir_all(parent).map_err(|e| {
+                            format!("failed to create dir '{}': {}", parent.display(), e)
+                        })?;
+                    }
+                }
+                let body = serde_json::to_string_pretty(&out)
+                    .map_err(|e| format!("failed to serialize torus-cert output: {}", e))?;
+                fs::write(&out_path, body)
+                    .map_err(|e| format!("failed to write '{}': {}", out_path.display(), e))?;
             }
             Ok(())
         }

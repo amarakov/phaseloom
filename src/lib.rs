@@ -1,3 +1,4 @@
+pub mod bit_torus;
 pub mod graph;
 pub mod kw_window;
 pub mod msc;

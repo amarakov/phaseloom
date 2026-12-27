@@ -1,0 +1,895 @@
+use crate::graph::Graph;
+use crate::kw_window::kw_window_anchor;
+use rand::{RngCore, SeedableRng};
+use rand_chacha::ChaCha8Rng;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::{BufWriter, Write};
+use std::path::Path;
+use std::time::Instant;
+use warpblossom::{
+    BlossomDualEntry, BoundaryMode, NodeId, SolverConfig, Topology, WarmState, WarpBlossomSolver,
+    WeightMode, WindowPlacement,
+};
+
+pub const DUAL_CERT_MAGIC: &[u8; 8] = b"PLDC0001";
+pub const CERT_BUNDLE_SCHEMA: &str = "phaseloom-torus-cert-v1";
+pub const BIT_TORUS_GENERATOR: &str = "chacha8_u64_words_jh_then_jv";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BitPackedTorus {
+    pub width: u32,
+    pub height: u32,
+    pub j_h: Vec<u64>,
+    pub j_v: Vec<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CertBundleSha256 {
+    pub bonds_jh_jv: String,
+    pub spins_bin: String,
+    pub dual_cert_bin: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CertBundleManifest {
+    pub schema: String,
+    pub width: u32,
+    pub height: u32,
+    pub generator: String,
+    pub seed: u64,
+    pub positive_edges_p: i64,
+    pub odd_faces: usize,
+    pub matching_cost: u64,
+    pub upper_bound_u: i64,
+    pub witness_cut: i64,
+    pub certified_optimal: bool,
+    pub windows_used: usize,
+    pub cert_s: f64,
+    pub kw_s: f64,
+    pub total_s: f64,
+    pub sha256: CertBundleSha256,
+}
+
+#[derive(Debug, Clone)]
+pub struct BitTorusCertResult {
+    pub width: u32,
+    pub height: u32,
+    pub positive_edges_p: i64,
+    pub odd_faces: usize,
+    pub matching_cost: u64,
+    pub upper_bound_u: i64,
+    pub winding: [bool; 2],
+    pub init_cut: i64,
+    pub witness_cut: i64,
+    pub certified_direct: bool,
+    pub certified_optimal: bool,
+    pub windows_used: usize,
+    pub cert_s: f64,
+    pub kw_s: f64,
+    pub total_s: f64,
+    pub spins: Vec<u64>,
+    pub dual_cert_bytes: Option<Vec<u8>>,
+}
+
+#[inline]
+fn last_word_mask(n: usize) -> u64 {
+    let rem = n & 63;
+    if n == 0 {
+        0
+    } else if rem == 0 {
+        u64::MAX
+    } else {
+        (1u64 << rem) - 1
+    }
+}
+
+#[inline]
+fn get_bit(words: &[u64], idx: usize) -> bool {
+    ((words[idx >> 6] >> (idx & 63)) & 1) != 0
+}
+
+#[inline]
+fn set_bit(words: &mut [u64], idx: usize, val: bool) {
+    let mask = 1u64 << (idx & 63);
+    if val {
+        words[idx >> 6] |= mask;
+    } else {
+        words[idx >> 6] &= !mask;
+    }
+}
+
+#[inline]
+fn toggle_bit(words: &mut [u64], idx: usize) {
+    words[idx >> 6] ^= 1u64 << (idx & 63);
+}
+
+#[inline]
+fn push_varint_u32(out: &mut Vec<u8>, mut v: u32) {
+    loop {
+        let mut byte = (v & 0x7F) as u8;
+        v >>= 7;
+        if v != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if v == 0 {
+            break;
+        }
+    }
+}
+
+fn encode_dual_cert_bytes(
+    width: u32,
+    height: u32,
+    num_defects: u32,
+    dual_objective_2x: u64,
+    node_duals_2x: &[i32],
+    blossom_duals: &[BlossomDualEntry],
+) -> Result<Vec<u8>, String> {
+    let n = (width as usize) * (height as usize);
+    if node_duals_2x.len() != n {
+        return Err(format!(
+            "node_duals_2x length {} does not match N = {}",
+            node_duals_2x.len(),
+            n
+        ));
+    }
+    let mut out = Vec::with_capacity(28 + n + blossom_duals.len() * 32);
+    out.extend_from_slice(DUAL_CERT_MAGIC);
+    out.extend_from_slice(&width.to_le_bytes());
+    out.extend_from_slice(&height.to_le_bytes());
+    out.extend_from_slice(&num_defects.to_le_bytes());
+    out.extend_from_slice(&dual_objective_2x.to_le_bytes());
+
+    for &y in node_duals_2x {
+        if y < 0 {
+            return Err(format!("negative node dual {} in certificate", y));
+        }
+        push_varint_u32(&mut out, y as u32);
+    }
+
+    let n_blossoms = u32::try_from(blossom_duals.len())
+        .map_err(|_| "blossom count exceeds u32".to_string())?;
+    out.extend_from_slice(&n_blossoms.to_le_bytes());
+
+    let mut id_map: HashMap<u32, u32> = HashMap::with_capacity(blossom_duals.len());
+    for (idx, b) in blossom_duals.iter().enumerate() {
+        id_map.insert(b.blossom_id.0, idx as u32);
+    }
+
+    for b in blossom_duals {
+        let parent_dense = if b.parent.is_none() {
+            u32::MAX
+        } else {
+            *id_map
+                .get(&b.parent.0)
+                .ok_or_else(|| format!("missing parent blossom id {}", b.parent.0))?
+        };
+        let member_count = u32::try_from(b.member_nodes.len())
+            .map_err(|_| "blossom member count exceeds u32".to_string())?;
+        out.extend_from_slice(&parent_dense.to_le_bytes());
+        out.extend_from_slice(&b.z_2x.to_le_bytes());
+        out.extend_from_slice(&member_count.to_le_bytes());
+        for &node in &b.member_nodes {
+            out.extend_from_slice(&node.0.to_le_bytes());
+        }
+    }
+
+    Ok(out)
+}
+
+impl BitPackedTorus {
+    pub fn generate_pm1(width: u32, height: u32, seed: u64) -> Result<Self, String> {
+        if width < 3 || height < 3 {
+            return Err(format!(
+                "torus dimensions must be >= 3x3, got {}x{}",
+                width, height
+            ));
+        }
+        let n_u64 = u64::from(width) * u64::from(height);
+        if n_u64 > (u32::MAX as u64) / 4 {
+            return Err(format!(
+                "torus vertex count {} exceeds warpblossom index limit",
+                n_u64
+            ));
+        }
+        let n = n_u64 as usize;
+        let n_words = n.div_ceil(64);
+        let mask = last_word_mask(n);
+        let mut rng = ChaCha8Rng::seed_from_u64(seed);
+        let mut j_h = vec![0u64; n_words];
+        let mut j_v = vec![0u64; n_words];
+        for w in &mut j_h {
+            *w = rng.next_u64();
+        }
+        if let Some(last) = j_h.last_mut() {
+            *last &= mask;
+        }
+        for w in &mut j_v {
+            *w = rng.next_u64();
+        }
+        if let Some(last) = j_v.last_mut() {
+            *last &= mask;
+        }
+        Ok(Self {
+            width,
+            height,
+            j_h,
+            j_v,
+        })
+    }
+
+    #[inline]
+    pub fn num_nodes(&self) -> usize {
+        (self.width as usize) * (self.height as usize)
+    }
+
+    #[inline]
+    pub fn num_words(&self) -> usize {
+        self.num_nodes().div_ceil(64)
+    }
+
+    pub fn positive_edges_p(&self) -> i64 {
+        let mut p = 0i64;
+        for &w in &self.j_h {
+            p += i64::from(w.count_ones());
+        }
+        for &w in &self.j_v {
+            p += i64::from(w.count_ones());
+        }
+        p
+    }
+
+    pub fn bonds_sha256_hex(&self) -> String {
+        let mut hasher = Sha256::new();
+        for &w in &self.j_h {
+            hasher.update(w.to_le_bytes());
+        }
+        for &w in &self.j_v {
+            hasher.update(w.to_le_bytes());
+        }
+        format!("{:x}", hasher.finalize())
+    }
+
+    pub fn cut_bits(&self, spins: &[u64]) -> i64 {
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let n_words = self.num_words();
+        assert!(spins.len() >= n_words);
+        let mut cut = 0i64;
+        for y in 0..h {
+            let row = y * w;
+            let next_row = if y + 1 == h { 0 } else { row + w };
+            for x in 0..w {
+                let u = row + x;
+                let right = row + if x + 1 == w { 0 } else { x + 1 };
+                let down = next_row + x;
+                let su = get_bit(spins, u);
+                if su != get_bit(spins, right) {
+                    cut += if get_bit(&self.j_h, u) { 1 } else { -1 };
+                }
+                if su != get_bit(spins, down) {
+                    cut += if get_bit(&self.j_v, u) { 1 } else { -1 };
+                }
+            }
+        }
+        cut
+    }
+
+    pub fn odd_face_defects(&self) -> Vec<NodeId> {
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let mut defects = Vec::with_capacity((w * h) / 2 + 16);
+        for y in 0..h {
+            let row = y * w;
+            let next_row = if y + 1 == h { 0 } else { row + w };
+            for x in 0..w {
+                let nx = if x + 1 == w { 0 } else { x + 1 };
+                let u = row + x;
+                let parity = get_bit(&self.j_h, u)
+                    ^ get_bit(&self.j_h, next_row + x)
+                    ^ get_bit(&self.j_v, u)
+                    ^ get_bit(&self.j_v, row + nx);
+                if parity {
+                    defects.push(NodeId(u as u32));
+                }
+            }
+        }
+        defects
+    }
+
+    pub fn to_graph(&self) -> Result<Graph, String> {
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let n = w * h;
+        let mut edges = Vec::with_capacity(2 * n);
+        for y in 0..h {
+            let ny = (y + 1) % h;
+            for x in 0..w {
+                let nx = (x + 1) % w;
+                let u = y * w + x;
+                let r = y * w + nx;
+                let d = ny * w + x;
+                let wh = if get_bit(&self.j_h, u) { 1i32 } else { -1i32 };
+                let wv = if get_bit(&self.j_v, u) { 1i32 } else { -1i32 };
+                let (ah, bh) = if u < r {
+                    (u as u32, r as u32)
+                } else {
+                    (r as u32, u as u32)
+                };
+                edges.push((ah, bh, wh));
+                let (av, bv) = if u < d {
+                    (u as u32, d as u32)
+                } else {
+                    (d as u32, u as u32)
+                };
+                edges.push((av, bv, wv));
+            }
+        }
+        Graph::from_edges(n, edges)
+    }
+
+    fn project_seam_spins_compact(
+        &self,
+        repaired_h: &[u64],
+        repaired_v: &[u64],
+        seam_x: usize,
+        seam_y: usize,
+    ) -> Vec<u64> {
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let n = w * h;
+        let n_words = n.div_ceil(64);
+        let mut spins = vec![0u64; n_words];
+
+        let x_start = (seam_x + 1) % w;
+        let y_start = (seam_y + 1) % h;
+
+        let mut cur_col = false;
+        set_bit(&mut spins, y_start * w + x_start, cur_col);
+        for dy in 1..h {
+            let y_prev = (y_start + dy - 1) % h;
+            let y_cur = (y_start + dy) % h;
+            let u_prev = y_prev * w + x_start;
+            let edge_cut = get_bit(&self.j_v, u_prev) ^ get_bit(repaired_v, u_prev);
+            cur_col ^= edge_cut;
+            set_bit(&mut spins, y_cur * w + x_start, cur_col);
+        }
+
+        for y in 0..h {
+            let row = y * w;
+            let mut cur = get_bit(&spins, row + x_start);
+            for dx in 1..w {
+                let x_prev = (x_start + dx - 1) % w;
+                let x_cur = (x_start + dx) % w;
+                let u_prev = row + x_prev;
+                let edge_cut = get_bit(&self.j_h, u_prev) ^ get_bit(repaired_h, u_prev);
+                cur ^= edge_cut;
+                set_bit(&mut spins, row + x_cur, cur);
+            }
+        }
+
+        if let Some(last) = spins.last_mut() {
+            *last &= last_word_mask(n);
+        }
+        spins
+    }
+
+    fn build_kw_window_defects(
+        &self,
+        spins: &[u64],
+        ax: usize,
+        ay: usize,
+    ) -> (Vec<NodeId>, Vec<u64>) {
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let iw = w - 2;
+        let ih = h - 2;
+        let dw = iw + 1;
+        let dh = ih + 1;
+        let mut prefer_cut_eff_h = vec![0u64; (dw * ih).div_ceil(64)];
+        let mut face_odd = vec![0u64; (dw * dh).div_ceil(64)];
+
+        for iy in 0..ih {
+            let ty = (ay + 2 + iy) % h;
+            let row_base = ty * w;
+            let row_h = iy * dw;
+            let next_row_h = (iy + 1) * dw;
+            for gx in 0..dw {
+                let tx_left = (ax + 1 + gx) % w;
+                let u_left = row_base + tx_left;
+                let mut pref = get_bit(&self.j_h, u_left);
+                if gx == 0 {
+                    pref ^= get_bit(spins, u_left);
+                } else if gx == iw {
+                    let tx_right = (ax + 2 + gx) % w;
+                    pref ^= get_bit(spins, row_base + tx_right);
+                }
+                if pref {
+                    set_bit(&mut prefer_cut_eff_h, row_h + gx, true);
+                    toggle_bit(&mut face_odd, row_h + gx);
+                    toggle_bit(&mut face_odd, next_row_h + gx);
+                }
+            }
+        }
+
+        for gy in 0..dh {
+            let ty_top = (ay + 1 + gy) % h;
+            let top_base = ty_top * w;
+            let ty_bot = (ay + 2 + gy) % h;
+            let bot_base = ty_bot * w;
+            let face_row = gy * dw;
+            for ix in 0..iw {
+                let tx = (ax + 2 + ix) % w;
+                let u_top = top_base + tx;
+                let mut pref = get_bit(&self.j_v, u_top);
+                if gy == 0 {
+                    pref ^= get_bit(spins, u_top);
+                } else if gy == ih {
+                    pref ^= get_bit(spins, bot_base + tx);
+                }
+                if pref {
+                    toggle_bit(&mut face_odd, face_row + ix);
+                    toggle_bit(&mut face_odd, face_row + ix + 1);
+                }
+            }
+        }
+
+        let num_faces = dw * dh;
+        let mut defects = Vec::with_capacity(num_faces / 2 + 16);
+        for (wi, &word) in face_odd.iter().enumerate() {
+            let mut rem = word;
+            let base = wi << 6;
+            while rem != 0 {
+                let tz = rem.trailing_zeros() as usize;
+                let f = base + tz;
+                if f < num_faces {
+                    defects.push(NodeId(f as u32));
+                }
+                rem &= rem - 1;
+            }
+        }
+        assert_eq!(defects.len() % 2, 0);
+        (defects, prefer_cut_eff_h)
+    }
+
+    pub fn certify_kw(
+        &self,
+        kw_windows: usize,
+        threads: usize,
+        keep_dual_cert: bool,
+    ) -> Result<BitTorusCertResult, String> {
+        let t_total = Instant::now();
+        let t_cert = Instant::now();
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let n = w * h;
+        let n_words = n.div_ceil(64);
+        let p = self.positive_edges_p();
+        let defects = self.odd_face_defects();
+        let odd_faces = defects.len();
+        if (odd_faces & 1) != 0 {
+            return Err(format!("odd number of frustrated faces ({})", odd_faces));
+        }
+
+        let torus_topo = Topology::TorusGrid2D {
+            width: self.width,
+            height: self.height,
+        };
+        let cfg = SolverConfig {
+            parallel_threads: threads.max(1),
+            enable_dist1_prematch: true,
+            verify_certificate_debug: cfg!(debug_assertions),
+            ..SolverConfig::default()
+        };
+
+        let (sol, mut torus_warm, dual_cert_bytes) = {
+            let mut solver = WarpBlossomSolver::new(torus_topo, WeightMode::UnitWeight, cfg)
+                .map_err(|e| format!("warpblossom torus init failed: {}", e))?;
+            if kw_windows > 0 && self.width >= 4 && self.height >= 4 {
+                let (sol, warm) = solver
+                    .solve_with_warm_state(&defects, None)
+                    .map_err(|e| format!("warpblossom torus solve failed: {}", e))?;
+                let dc = if keep_dual_cert {
+                    Some(encode_dual_cert_bytes(
+                        self.width,
+                        self.height,
+                        odd_faces as u32,
+                        sol.dual_objective_2x as u64,
+                        warm.node_duals_2x(),
+                        warm.blossom_duals(),
+                    )?)
+                } else {
+                    None
+                };
+                (sol, Some(warm), dc)
+            } else if keep_dual_cert {
+                let (sol, cert) = solver
+                    .solve_with_certificate(&defects, None)
+                    .map_err(|e| format!("warpblossom torus cert solve failed: {}", e))?;
+                let dc = encode_dual_cert_bytes(
+                    self.width,
+                    self.height,
+                    odd_faces as u32,
+                    cert.dual_objective_2x as u64,
+                    &cert.node_duals_2x,
+                    &cert.blossom_duals,
+                )?;
+                (sol, None, Some(dc))
+            } else {
+                let sol = solver
+                    .solve(&defects, None)
+                    .map_err(|e| format!("warpblossom torus solve failed: {}", e))?;
+                (sol, None, None)
+            }
+        };
+
+        let mut repaired_h = vec![0u64; n_words];
+        let mut repaired_v = vec![0u64; n_words];
+        for pair in &sol.pairs {
+            let f1 = pair.u.index();
+            let f2 = pair
+                .v
+                .ok_or_else(|| "unexpected virtual matching on closed torus".to_string())?
+                .index();
+            let mut x = f1 % w;
+            let mut y = f1 / w;
+            let x2 = f2 % w;
+            let y2 = f2 / w;
+
+            let dx_fwd = (x2 + w - x) % w;
+            let dx_bwd = (x + w - x2) % w;
+            if dx_fwd <= dx_bwd {
+                for _ in 0..dx_fwd {
+                    x = if x + 1 == w { 0 } else { x + 1 };
+                    toggle_bit(&mut repaired_v, y * w + x);
+                }
+            } else {
+                for _ in 0..dx_bwd {
+                    toggle_bit(&mut repaired_v, y * w + x);
+                    x = if x == 0 { w - 1 } else { x - 1 };
+                }
+            }
+
+            let dy_fwd = (y2 + h - y) % h;
+            let dy_bwd = (y + h - y2) % h;
+            if dy_fwd <= dy_bwd {
+                for _ in 0..dy_fwd {
+                    y = if y + 1 == h { 0 } else { y + 1 };
+                    toggle_bit(&mut repaired_h, y * w + x);
+                }
+            } else {
+                for _ in 0..dy_bwd {
+                    toggle_bit(&mut repaired_h, y * w + x);
+                    y = if y == 0 { h - 1 } else { y - 1 };
+                }
+            }
+        }
+
+        let mut repaired_count = 0u64;
+        for &word in &repaired_h {
+            repaired_count += u64::from(word.count_ones());
+        }
+        for &word in &repaired_v {
+            repaired_count += u64::from(word.count_ones());
+        }
+        let expected_dual_2x = i64::try_from(repaired_count)
+            .ok()
+            .and_then(|c| c.checked_mul(2))
+            .ok_or_else(|| "matching repair size overflow".to_string())?;
+        if repaired_count != sol.total_weight || sol.dual_objective_2x != expected_dual_2x {
+            return Err("torus repair count differs from solver dual bound".to_string());
+        }
+
+        let mut wind_h = false;
+        for x in 0..w {
+            wind_h ^= get_bit(&self.j_h, x) ^ get_bit(&repaired_h, x);
+        }
+        let mut wind_v = false;
+        for y in 0..h {
+            let u = y * w;
+            wind_v ^= get_bit(&self.j_v, u) ^ get_bit(&repaired_v, u);
+        }
+        let winding = [wind_h, wind_v];
+        let direct = !wind_h && !wind_v;
+        let matching_cost = sol.total_weight;
+        let upper_bound_u = p - (matching_cost as i64);
+
+        let mut spins = self.project_seam_spins_compact(&repaired_h, &repaired_v, w / 2, h / 2);
+        drop(repaired_h);
+        drop(repaired_v);
+
+        let init_cut = self.cut_bits(&spins);
+        if init_cut > upper_bound_u {
+            return Err(format!(
+                "projected cut {} exceeds dual upper bound {}",
+                init_cut, upper_bound_u
+            ));
+        }
+        if direct && init_cut != upper_bound_u {
+            return Err(format!(
+                "direct zero-winding projection cut {} != upper bound {}",
+                init_cut, upper_bound_u
+            ));
+        }
+        let cert_s = t_cert.elapsed().as_secs_f64();
+
+        if direct || init_cut == upper_bound_u || kw_windows == 0 || self.width < 4 || self.height < 4 {
+            drop(torus_warm);
+            return Ok(BitTorusCertResult {
+                width: self.width,
+                height: self.height,
+                positive_edges_p: p,
+                odd_faces,
+                matching_cost,
+                upper_bound_u,
+                winding,
+                init_cut,
+                witness_cut: init_cut,
+                certified_direct: direct,
+                certified_optimal: init_cut == upper_bound_u,
+                windows_used: 0,
+                cert_s,
+                kw_s: 0.0,
+                total_s: t_total.elapsed().as_secs_f64(),
+                spins,
+                dual_cert_bytes,
+            });
+        }
+
+        let t_kw = Instant::now();
+        let kw_topo = Topology::PlanarGrid2D {
+            width: self.width - 1,
+            height: self.height - 1,
+            boundary_mode: BoundaryMode::Free,
+        };
+        let mut kw_solver = WarpBlossomSolver::new(kw_topo, WeightMode::UnitWeight, cfg)
+            .map_err(|e| format!("warpblossom kw init failed: {}", e))?;
+
+        let iw = w - 2;
+        let ih = h - 2;
+        let dw = iw + 1;
+        let mut cur_warm: WarmState = torus_warm
+            .take()
+            .ok_or_else(|| "missing torus warm state for kw window".to_string())?;
+        let mut cur_cut = init_cut;
+        let mut windows_used = 0usize;
+
+        for win_idx in 0..kw_windows {
+            let (ax, ay) = kw_window_anchor(w, h, win_idx);
+            let (win_defects, prefer_cut_eff_h) = self.build_kw_window_defects(&spins, ax, ay);
+            let placement = WindowPlacement::from_kw_anchor(
+                self.width,
+                self.height,
+                ax as u32,
+                ay as u32,
+            );
+            let (win_sol, next_warm) = kw_solver
+                .re_solve_window(&cur_warm, placement, &win_defects, None)
+                .map_err(|e| format!("warpblossom kw window {} failed: {}", win_idx, e))?;
+            cur_warm = next_warm;
+
+            let mut repaired_h = vec![0u64; (dw * ih).div_ceil(64)];
+            for pair in &win_sol.pairs {
+                let f1 = pair.u.index();
+                let f2 = pair
+                    .v
+                    .ok_or_else(|| "unexpected virtual matching on kw window".to_string())?
+                    .index();
+                let x2 = f2 % dw;
+                let mut y = f1 / dw;
+                let y2 = f2 / dw;
+                while y < y2 {
+                    toggle_bit(&mut repaired_h, y * dw + x2);
+                    y += 1;
+                }
+                while y > y2 {
+                    y -= 1;
+                    toggle_bit(&mut repaired_h, y * dw + x2);
+                }
+            }
+
+            for iy in 0..ih {
+                let ty = (ay + 2 + iy) % h;
+                let row_base = ty * w;
+                let row_h = iy * dw;
+                let mut cur = get_bit(&prefer_cut_eff_h, row_h) ^ get_bit(&repaired_h, row_h);
+                set_bit(&mut spins, row_base + (ax + 2) % w, cur);
+                for ix in 1..iw {
+                    cur ^=
+                        get_bit(&prefer_cut_eff_h, row_h + ix) ^ get_bit(&repaired_h, row_h + ix);
+                    set_bit(&mut spins, row_base + (ax + 2 + ix) % w, cur);
+                }
+            }
+            if let Some(last) = spins.last_mut() {
+                *last &= last_word_mask(n);
+            }
+
+            let new_cut = self.cut_bits(&spins);
+            if new_cut < cur_cut {
+                return Err(format!(
+                    "kw window {} decreased cut from {} to {}",
+                    win_idx, cur_cut, new_cut
+                ));
+            }
+            if new_cut > upper_bound_u {
+                return Err(format!(
+                    "kw window {} cut {} exceeded upper bound {}",
+                    win_idx, new_cut, upper_bound_u
+                ));
+            }
+            cur_cut = new_cut;
+            windows_used += 1;
+            if cur_cut == upper_bound_u {
+                break;
+            }
+        }
+        drop(cur_warm);
+        let kw_s = t_kw.elapsed().as_secs_f64();
+
+        Ok(BitTorusCertResult {
+            width: self.width,
+            height: self.height,
+            positive_edges_p: p,
+            odd_faces,
+            matching_cost,
+            upper_bound_u,
+            winding,
+            init_cut,
+            witness_cut: cur_cut,
+            certified_direct: false,
+            certified_optimal: cur_cut == upper_bound_u,
+            windows_used,
+            cert_s,
+            kw_s,
+            total_s: t_total.elapsed().as_secs_f64(),
+            spins,
+            dual_cert_bytes,
+        })
+    }
+}
+
+pub fn write_cert_bundle(
+    bundle_dir: &Path,
+    torus: &BitPackedTorus,
+    seed: u64,
+    res: &BitTorusCertResult,
+) -> Result<CertBundleManifest, String> {
+    let dual_bytes = res
+        .dual_cert_bytes
+        .as_deref()
+        .ok_or_else(|| "cannot write cert bundle without dual certificate bytes".to_string())?;
+    fs::create_dir_all(bundle_dir).map_err(|e| {
+        format!(
+            "failed to create cert bundle directory '{}': {}",
+            bundle_dir.display(),
+            e
+        )
+    })?;
+
+    let n = torus.num_nodes();
+    let spin_bytes_len = n.div_ceil(8);
+    let spins_path = bundle_dir.join("spins.bin");
+    let spins_sha256 = {
+        let file = File::create(&spins_path)
+            .map_err(|e| format!("failed to create '{}': {}", spins_path.display(), e))?;
+        let mut writer = BufWriter::with_capacity(256 * 1024, file);
+        let mut hasher = Sha256::new();
+        let mut written = 0usize;
+        for &word in &res.spins {
+            if written >= spin_bytes_len {
+                break;
+            }
+            let le = word.to_le_bytes();
+            let take = (spin_bytes_len - written).min(8);
+            writer
+                .write_all(&le[..take])
+                .map_err(|e| format!("failed writing '{}': {}", spins_path.display(), e))?;
+            hasher.update(&le[..take]);
+            written += take;
+        }
+        writer
+            .flush()
+            .map_err(|e| format!("failed flushing '{}': {}", spins_path.display(), e))?;
+        format!("{:x}", hasher.finalize())
+    };
+
+    let dual_path = bundle_dir.join("dual_cert.bin");
+    let dual_sha256 = {
+        let mut hasher = Sha256::new();
+        hasher.update(dual_bytes);
+        fs::write(&dual_path, dual_bytes)
+            .map_err(|e| format!("failed writing '{}': {}", dual_path.display(), e))?;
+        format!("{:x}", hasher.finalize())
+    };
+
+    let manifest = CertBundleManifest {
+        schema: CERT_BUNDLE_SCHEMA.to_string(),
+        width: torus.width,
+        height: torus.height,
+        generator: BIT_TORUS_GENERATOR.to_string(),
+        seed,
+        positive_edges_p: res.positive_edges_p,
+        odd_faces: res.odd_faces,
+        matching_cost: res.matching_cost,
+        upper_bound_u: res.upper_bound_u,
+        witness_cut: res.witness_cut,
+        certified_optimal: res.certified_optimal,
+        windows_used: res.windows_used,
+        cert_s: res.cert_s,
+        kw_s: res.kw_s,
+        total_s: res.total_s,
+        sha256: CertBundleSha256 {
+            bonds_jh_jv: torus.bonds_sha256_hex(),
+            spins_bin: spins_sha256,
+            dual_cert_bin: dual_sha256,
+        },
+    };
+
+    let manifest_path = bundle_dir.join("manifest.json");
+    let body = serde_json::to_string_pretty(&manifest)
+        .map_err(|e| format!("failed serializing manifest: {}", e))?;
+    fs::write(&manifest_path, body)
+        .map_err(|e| format!("failed writing '{}': {}", manifest_path.display(), e))?;
+
+    Ok(manifest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::torus_cert::certify_torus_graph;
+
+    #[test]
+    fn bit_packed_torus_cut_matches_graph_calculate_cut_bits() {
+        for &(w, h, seed) in &[(16u32, 16u32, 11u64), (32u32, 32u32, 29u64), (17u32, 19u32, 7u64)] {
+            let torus = BitPackedTorus::generate_pm1(w, h, seed).unwrap();
+            let graph = torus.to_graph().unwrap();
+            let mut rng = ChaCha8Rng::seed_from_u64(seed + 1000);
+            let n = torus.num_nodes();
+            let n_words = torus.num_words();
+            let mask = last_word_mask(n);
+            for _ in 0..8 {
+                let mut spins = vec![0u64; n_words];
+                for word in &mut spins {
+                    *word = rng.next_u64();
+                }
+                if let Some(last) = spins.last_mut() {
+                    *last &= mask;
+                }
+                assert_eq!(torus.cut_bits(&spins), graph.calculate_cut_bits(&spins));
+            }
+            let (dec, _repair) = certify_torus_graph(&graph, 1, seed, true).unwrap().unwrap();
+            let res = torus.certify_kw(6, 2, true).unwrap();
+            assert_eq!(res.odd_faces, dec.odd_faces);
+            assert_eq!(res.upper_bound_u, dec.upper_bound);
+            assert_eq!(res.witness_cut, graph.calculate_cut_bits(&res.spins));
+            assert!(res.witness_cut <= res.upper_bound_u);
+        }
+    }
+
+    #[test]
+    fn bit_packed_torus_m1_m2_parity_on_rect_40x20_and_square_tori() {
+        for &(w, h, seed) in &[
+            (40u32, 20u32, 11u64),
+            (16u32, 16u32, 3u64),
+            (32u32, 32u32, 5u64),
+            (64u32, 64u32, 7u64),
+        ] {
+            let torus = BitPackedTorus::generate_pm1(w, h, seed).unwrap();
+            let r1 = torus.certify_kw(4, 1, false).unwrap();
+            let r4 = torus.certify_kw(4, 4, true).unwrap();
+            assert_eq!(r1.positive_edges_p, r4.positive_edges_p);
+            assert_eq!(r1.odd_faces, r4.odd_faces);
+            assert_eq!(r1.matching_cost, r4.matching_cost);
+            assert_eq!(r1.upper_bound_u, r4.upper_bound_u);
+            assert!(r1.witness_cut <= r1.upper_bound_u);
+            assert!(r4.witness_cut <= r4.upper_bound_u);
+            assert_eq!(r1.witness_cut, torus.cut_bits(&r1.spins));
+            assert_eq!(r4.witness_cut, torus.cut_bits(&r4.spins));
+        }
+    }
+}

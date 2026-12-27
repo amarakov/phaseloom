@@ -1,15 +1,8 @@
 use crate::graph::{Adjacency, Graph, INDEX_MASK_U32, SIGN_BIT_U32};
-use fusion_blossom::dual_module::{DualModuleImpl, DualModuleInterfacePtr, DualNodeClass};
-use fusion_blossom::dual_module_serial::DualModuleSerial;
-use fusion_blossom::primal_module::PrimalModuleImpl;
-use fusion_blossom::primal_module_serial::PrimalModuleSerialPtr;
-use fusion_blossom::util::{SolverInitializer, SyndromePattern, VertexIndex};
-use rand::seq::SliceRandom;
-use rand::SeedableRng;
+use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
-
-const MWPM_STACK_BYTES: usize = 64 * 1024 * 1024;
+use warpblossom::{NodeId, SolverConfig, Topology, WarmState, WarpBlossomSolver, WeightMode};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttemptResult {
@@ -312,84 +305,86 @@ impl Grid {
 
     fn minimum_repair(
         &self,
-        order: &[usize],
-        face_labels: &[usize],
-        defects: &[usize],
-    ) -> Result<Vec<bool>, String> {
-        let n = self.width * self.height;
+        shift: (usize, usize),
+        threads: usize,
+        keep_warm_state: bool,
+    ) -> Result<(Vec<bool>, Option<WarmState>), String> {
+        let w = self.width;
+        let h = self.height;
+        let n = w * h;
         let mut repaired = vec![false; self.edges.len()];
-        if defects.is_empty() {
-            return Ok(repaired);
-        }
-        if n > (i32::MAX as usize) / 4 {
+        if n > (u32::MAX as usize) / 4 {
             return Err(format!(
-                "torus vertex count {} exceeds fusion-blossom i32 weight/index guard",
+                "torus vertex count {} exceeds warpblossom index limit",
                 n
             ));
         }
+        let topo = Topology::TorusGrid2D {
+            width: w as u32,
+            height: h as u32,
+        };
+        let cfg = SolverConfig {
+            parallel_threads: threads.max(1),
+            enable_dist1_prematch: true,
+            verify_certificate_debug: cfg!(debug_assertions),
+            ..SolverConfig::default()
+        };
+        let (sx, sy) = (shift.0 % w, shift.1 % h);
+        let native_coords = sx == 0 && sy == 0;
 
-        let weighted_edges: Vec<(VertexIndex, VertexIndex, i32)> = order
-            .iter()
-            .map(|&e| {
-                let (u, v) = self.edges[e].dual;
-                (face_labels[u] as VertexIndex, face_labels[v] as VertexIndex, 2)
-            })
-            .collect();
-        let mut labeled_defects: Vec<VertexIndex> = defects
-            .iter()
-            .map(|&f| face_labels[f] as VertexIndex)
-            .collect();
-        labeled_defects.sort_unstable();
-
-        let mut inv_face_labels = vec![0usize; n];
-        for (orig_face, &label) in face_labels.iter().enumerate() {
-            inv_face_labels[label] = orig_face;
+        if self.defects.is_empty() {
+            let warm_opt = if keep_warm_state && native_coords {
+                let mut solver = WarpBlossomSolver::new(topo, WeightMode::UnitWeight, cfg)
+                    .map_err(|e| format!("warpblossom init failed: {}", e))?;
+                let (_sol, warm) = solver
+                    .solve_with_warm_state(&[], None)
+                    .map_err(|e| format!("warpblossom empty torus solve failed: {}", e))?;
+                Some(warm)
+            } else {
+                None
+            };
+            return Ok((repaired, warm_opt));
         }
 
-        let handle = std::thread::Builder::new()
-            .name("torus-mwpm".into())
-            .stack_size(MWPM_STACK_BYTES)
-            .spawn(move || -> Result<(i32, Vec<(usize, usize)>), String> {
-                let initializer = SolverInitializer {
-                    vertex_num: n as VertexIndex,
-                    weighted_edges,
-                    virtual_vertices: vec![],
-                };
-                let mut dual_module = DualModuleSerial::new_empty(&initializer);
-                let mut primal_module = PrimalModuleSerialPtr::new_empty(&initializer);
-                let interface_ptr = DualModuleInterfacePtr::new_empty();
-                let syndrome = SyndromePattern::new_vertices(labeled_defects);
-                primal_module.solve(&interface_ptr, &syndrome, &mut dual_module);
-                let pm = primal_module.perfect_matching(&interface_ptr, &mut dual_module);
-                if !pm.virtual_matchings.is_empty() {
-                    return Err("unexpected virtual matching on closed torus".into());
-                }
-                let dual_sum = interface_ptr.sum_dual_variables();
-                let mut pairs = Vec::with_capacity(pm.peer_matchings.len());
-                for (ptr_1, ptr_2) in &pm.peer_matchings {
-                    let a_lbl = match &ptr_1.read_recursive().class {
-                        DualNodeClass::DefectVertex { defect_index } => *defect_index as usize,
-                        _ => return Err("matched node is not a defect vertex".into()),
-                    };
-                    let b_lbl = match &ptr_2.read_recursive().class {
-                        DualNodeClass::DefectVertex { defect_index } => *defect_index as usize,
-                        _ => return Err("matched node is not a defect vertex".into()),
-                    };
-                    pairs.push((inv_face_labels[a_lbl], inv_face_labels[b_lbl]));
-                }
-                Ok((dual_sum, pairs))
-            })
-            .map_err(|e| format!("failed to spawn torus-mwpm worker thread: {}", e))?;
+        let mut shifted_defects: Vec<NodeId> = Vec::with_capacity(self.defects.len());
+        if native_coords {
+            for &f in &self.defects {
+                shifted_defects.push(NodeId(f as u32));
+            }
+        } else {
+            for &f in &self.defects {
+                let fx = (f % w + sx) % w;
+                let fy = (f / w + sy) % h;
+                shifted_defects.push(NodeId((fy * w + fx) as u32));
+            }
+            shifted_defects.sort_unstable();
+        }
 
-        let (dual_sum, pairs) = handle
-            .join()
-            .map_err(|_| "torus-mwpm worker thread panicked".to_string())??;
+        let mut solver = WarpBlossomSolver::new(topo, WeightMode::UnitWeight, cfg)
+            .map_err(|e| format!("warpblossom init failed: {}", e))?;
 
-        let w = self.width;
-        let h = self.height;
-        for (f1, f2) in pairs {
-            let (mut y, mut x) = (f1 / w, f1 % w);
-            let (y2, x2) = (f2 / w, f2 % w);
+        let (sol, warm_opt) = if keep_warm_state && native_coords {
+            let (sol, warm) = solver
+                .solve_with_warm_state(&shifted_defects, None)
+                .map_err(|e| format!("warpblossom torus solve failed: {}", e))?;
+            (sol, Some(warm))
+        } else {
+            let sol = solver
+                .solve(&shifted_defects, None)
+                .map_err(|e| format!("warpblossom torus solve failed: {}", e))?;
+            (sol, None)
+        };
+
+        for pair in &sol.pairs {
+            let u_s = pair.u.index();
+            let v_s = pair
+                .v
+                .ok_or_else(|| "unexpected virtual matching on closed torus".to_string())?
+                .index();
+            let mut x = (u_s % w + w - sx) % w;
+            let mut y = (u_s / w + h - sy) % h;
+            let x2 = (v_s % w + w - sx) % w;
+            let y2 = (v_s / w + h - sy) % h;
 
             let dx_fwd = (x2 + w - x) % w;
             let dx_bwd = (x + w - x2) % w;
@@ -425,10 +420,10 @@ impl Grid {
             .ok()
             .and_then(|len| len.checked_mul(2))
             .ok_or_else(|| "matching repair size overflow".to_string())?;
-        if i64::from(dual_sum) != expected_dual {
+        if repair_cost as u64 != sol.total_weight || sol.dual_objective_2x != expected_dual {
             return Err("matching cost differs from the solver dual bound".into());
         }
-        Ok(repaired)
+        Ok((repaired, warm_opt))
     }
 
     fn candidate(
@@ -498,21 +493,20 @@ impl Grid {
     }
 }
 
-pub fn certify_torus_graph(
+pub fn certify_torus_graph_with_options(
     graph: &Graph,
     attempts: usize,
     seed: u64,
     stop_on_first: bool,
-) -> Result<Option<(DecodeResult, TorusMatchingRepair)>, String> {
+    threads: usize,
+    keep_warm_state: bool,
+) -> Result<Option<(DecodeResult, TorusMatchingRepair, Option<WarmState>)>, String> {
     if attempts == 0 {
         return Err("certify attempts must be >= 1".into());
     }
     let Some(grid) = Grid::from_graph(graph) else {
         return Ok(None);
     };
-    let n = grid.width * grid.height;
-    let mut order: Vec<usize> = (0..grid.edges.len()).collect();
-    let mut face_labels: Vec<usize> = (0..n).collect();
     let mut rng = ChaCha8Rng::seed_from_u64(seed);
     let mut result = DecodeResult {
         width: grid.width,
@@ -525,13 +519,19 @@ pub fn certify_torus_graph(
     };
     let mut last_repair = Vec::new();
     let mut last_winding = [false, false];
+    let mut last_warm: Option<WarmState> = None;
 
     for index in 0..attempts {
-        if index > 0 {
-            order.shuffle(&mut rng);
-            face_labels.shuffle(&mut rng);
-        }
-        let repair = grid.minimum_repair(&order, &face_labels, &grid.defects)?;
+        let shift = if index == 0 {
+            (0usize, 0usize)
+        } else {
+            (
+                rng.random_range(0..grid.width),
+                rng.random_range(0..grid.height),
+            )
+        };
+        let want_warm = keep_warm_state && index == 0;
+        let (repair, warm_opt) = grid.minimum_repair(shift, threads, want_warm)?;
         let (attempt, witness) = grid.candidate(&repair, graph.edges())?;
         let upper = grid.positive - attempt.matching_cost as i64;
         if index > 0 && upper != result.upper_bound {
@@ -540,6 +540,11 @@ pub fn certify_torus_graph(
         result.upper_bound = upper;
         last_winding = attempt.winding;
         last_repair = repair;
+        if index == 0 {
+            last_warm = warm_opt;
+        } else {
+            last_warm = None;
+        }
         result.attempts.push(attempt);
         if result.first_witness.is_none() && witness.is_some() {
             result.first_feasible_try = Some(index + 1);
@@ -559,7 +564,21 @@ pub fn certify_torus_graph(
         winding: last_winding,
         upper_bound: result.upper_bound,
     };
-    Ok(Some((result, repair_info)))
+    Ok(Some((result, repair_info, last_warm)))
+}
+
+pub fn certify_torus_graph(
+    graph: &Graph,
+    attempts: usize,
+    seed: u64,
+    stop_on_first: bool,
+) -> Result<Option<(DecodeResult, TorusMatchingRepair)>, String> {
+    let Some((dec, repair, _warm)) =
+        certify_torus_graph_with_options(graph, attempts, seed, stop_on_first, 1, false)?
+    else {
+        return Ok(None);
+    };
+    Ok(Some((dec, repair)))
 }
 
 #[cfg(test)]
