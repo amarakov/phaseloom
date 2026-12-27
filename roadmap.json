@@ -103,6 +103,12 @@
         "dwave_zephyr_pegasus_and_coupled_2layer_qec_benchmarks",
         "3d_ea_L14_to_L20_scaling_study"
       ]
+    },
+    {
+      "id": "v0.6-rysana-ftlc-compiler-port",
+      "status": "queued",
+      "description": "port_phaseloom_kernels_to_Rysana_FTLC_compiler",
+      "target_compiler": "Rysana_FTLC"
     }
   ]
 }
