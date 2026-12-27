@@ -351,7 +351,8 @@ enum S3ColorStorage {
         colors: Vec<Vec<u32>>,
         offsets: Vec<u32>,
         nbr_idx: Vec<u32>,
-        nbr_w: Vec<i8>,
+        nbr_w: Vec<i32>,
+        fields: Vec<i32>,
     },
 }
 
@@ -400,6 +401,7 @@ impl S3ColorGraph {
                     offsets: offsets.clone(),
                     nbr_idx: nbr_idx.clone(),
                     nbr_w: nbr_w.clone(),
+                    fields: graph.fields().to_vec(),
                 }
             }
         };
@@ -602,7 +604,10 @@ impl<V: VecF64> S3State<V> {
                     offsets,
                     nbr_idx,
                     nbr_w,
+                    fields,
                 } => {
+                    let has_fields = !fields.is_empty();
+                    let e0 = [one, zero, zero, zero];
                     for idxs in colors {
                         for &u in idxs {
                             let ui = u as usize;
@@ -624,6 +629,15 @@ impl<V: VecF64> S3State<V> {
                                 accumulate_unit_tangent(
                                     &mut vel, &pi, &pj, coeff, one, zero, eps_sq,
                                 );
+                            }
+                            if has_fields {
+                                let h = fields[ui];
+                                if h != 0 {
+                                    let f_coeff = V::splat(2.0 * (h as f64));
+                                    accumulate_unit_tangent(
+                                        &mut vel, &pi, &e0, f_coeff, one, zero, eps_sq,
+                                    );
+                                }
                             }
                             self.phases[ui] = exp_map_s3(pi, vel, alpha_v, one, eps_sq);
                         }
@@ -894,6 +908,11 @@ pub fn align_and_binarize_s3_emergent_plane(
             rep.bits[i >> 6] |= 1u64 << (i & 63);
         }
     }
+    if graph.has_fields() {
+        rep.cut = graph.calculate_cut_bits(&rep.bits);
+        rep.cont_flipped = false;
+        return;
+    }
     let mut best_cut = graph.calculate_cut_bits(&rep.bits);
     let mut best_normal = [1.0_f64, 0.0, 0.0, 0.0];
     let mut need_householder = false;
@@ -1085,5 +1104,62 @@ mod tests {
         let after_dot = dot_arr(&rep.cont.0[0], &rep.cont.0[5]);
         assert!((before_dot - after_dot).abs() < 1e-12);
         assert_eq!(rep.cut, g.calculate_cut_bits(&rep.bits));
+    }
+
+    #[test]
+    fn s3_linear_field_pulls_toward_pinned_e0_and_balances_exact_tie() {
+        let g_pos = Graph::from_edges_and_fields(1, vec![], vec![1]).unwrap();
+        let g_neg = Graph::from_edges_and_fields(1, vec![], vec![-1]).unwrap();
+        let s3_pos = S3ColorGraph::from_graph(&g_pos, &VertexColoring::compute(&g_pos));
+        let s3_neg = S3ColorGraph::from_graph(&g_neg, &VertexColoring::compute(&g_neg));
+
+        let init = [[0.0_f64, 1.0, 0.0, 0.0]];
+        let mut st_pos = S3StateF64::new(1, &[1, 2]);
+        let mut st_neg = S3StateF64::new(1, &[1, 2]);
+        st_pos.pack_from(&[&init, &init]);
+        st_neg.pack_from(&[&init, &init]);
+
+        st_pos.step_sweeps(&s3_pos, 5, 5.0_f64.to_radians());
+        st_neg.step_sweeps(&s3_neg, 5, 5.0_f64.to_radians());
+
+        let mut out_pos = vec![[0.0; 4]; 1];
+        let mut out_neg = vec![[0.0; 4]; 1];
+        st_pos.unpack_into(&mut [&mut out_pos]);
+        st_neg.unpack_into(&mut [&mut out_neg]);
+        assert!(out_pos[0][0] > 0.5);
+        assert!(out_neg[0][0] < -0.5);
+
+        let mut rep_pos = RgcxReplica::new(vec![0u64; 1], 0, S3ReplicaF64(out_pos.clone()));
+        let mut rng = ChaCha8Rng::seed_from_u64(17);
+        let mut scratch = S3AlignScratch::default();
+        align_and_binarize_s3_emergent_plane(&g_pos, &mut rep_pos, 4, &mut rng, &mut scratch);
+        assert_eq!(rep_pos.cont.0, out_pos);
+        assert_eq!(rep_pos.cut, 1);
+        assert_eq!(rep_pos.bits[0] & 1, 1);
+
+        let mut rep_neg = RgcxReplica::new(vec![0u64; 1], 0, S3ReplicaF64(out_neg.clone()));
+        align_and_binarize_s3_emergent_plane(&g_neg, &mut rep_neg, 4, &mut rng, &mut scratch);
+        assert_eq!(rep_neg.cont.0, out_neg);
+        assert_eq!(rep_neg.cut, 1);
+        assert_eq!(rep_neg.bits[0] & 1, 0);
+
+        let g_tie = Graph::from_edges_and_fields(
+            3,
+            vec![(0, 1, 1), (0, 2, 1)],
+            vec![1, 0, 0],
+        )
+        .unwrap();
+        let s3_tie = S3ColorGraph::from_graph(&g_tie, &VertexColoring::compute(&g_tie));
+        let p0 = [0.6_f64, 0.8, 0.0, 0.0];
+        let e0 = [1.0_f64, 0.0, 0.0, 0.0];
+        let mut st_tie = S3StateF64::new(3, &[3, 4]);
+        let init_tie = [p0, e0, e0];
+        st_tie.pack_from(&[&init_tie, &init_tie]);
+        st_tie.step_sweeps(&s3_tie, 1, 10.0_f64.to_radians());
+        let mut out_tie = vec![[0.0; 4]; 3];
+        st_tie.unpack_into(&mut [&mut out_tie]);
+        for (&a, &b) in out_tie[0].iter().zip(p0.iter()) {
+            assert!((a - b).abs() < 1e-12);
+        }
     }
 }

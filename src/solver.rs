@@ -1,5 +1,7 @@
 use crate::graph::{Graph, VertexColoring};
-use crate::msc::{FastXoshiro256Pp, MscAcceptParams, MscBatchState, MscBipartiteGraph};
+use crate::msc::{
+    FastXoshiro256Pp, GeneralMetropolisGraph, MscAcceptParams, MscBatchState, MscBipartiteGraph,
+};
 use crate::profile::{GraphProfile, KernelKind, ParallelMode, SolveConfig};
 use crate::rgcx::{
     best_cut_and_idx, PairSchedule, RgcxEngine, RgcxPassStats, RgcxReplica, S1Replica,
@@ -110,6 +112,7 @@ pub struct SolveBatchReport {
     pub batch_wall_s: f64,
     pub mean_trial_wall_s: f64,
     pub best_cut: i64,
+    pub best_ising_energy: i64,
     pub mean_cut: f64,
     pub min_cut: i64,
     pub hits: usize,
@@ -155,6 +158,7 @@ pub struct PreparedSolver {
     pub s1_graph: Option<S1ColorGraph>,
     pub s3_graph: Option<S3ColorGraph>,
     pub msc_graph: Option<MscBipartiteGraph>,
+    pub general_metro_graph: Option<GeneralMetropolisGraph>,
     pub torus_repair: Option<TorusMatchingRepair>,
 }
 
@@ -176,10 +180,16 @@ impl PreparedSolver {
         } else {
             None
         };
-        let msc_graph = if kernel == KernelKind::MetropolisMsc {
-            Some(MscBipartiteGraph::try_from_graph(&graph)?)
+        let (msc_graph, general_metro_graph) = if kernel == KernelKind::MetropolisMsc {
+            match MscBipartiteGraph::try_from_graph(&graph) {
+                Ok(mg) => (Some(mg), None),
+                Err(_) => (
+                    None,
+                    Some(GeneralMetropolisGraph::from_graph(&graph, &coloring)),
+                ),
+            }
         } else {
-            None
+            (None, None)
         };
         Ok(Self {
             graph,
@@ -188,6 +198,7 @@ impl PreparedSolver {
             s1_graph,
             s3_graph,
             msc_graph,
+            general_metro_graph,
             torus_repair,
         })
     }
@@ -441,7 +452,6 @@ fn run_s1_trial(
         timing.dynamics_s += t0.elapsed().as_secs_f64();
 
         let t1 = Instant::now();
-        let edges = graph.edges();
         let align_batch = |(batch, rep_chunk): (&S1StateW8, &mut [RgcxReplica<S1Replica>])| {
             let [r0, r1, r2, r3, r4, r5, r6, r7] = rep_chunk else {
                 unreachable!()
@@ -466,7 +476,11 @@ fn run_s1_trial(
                 r6.bits.as_mut_slice(),
                 r7.bits.as_mut_slice(),
             ];
-            let cuts = batch.align_and_binarize_bisector64(edges, &mut p_slices, &mut b_slices);
+            let cuts = if graph.has_fields() {
+                batch.unpack_and_binarize_pinned_axis(graph, &mut p_slices, &mut b_slices)
+            } else {
+                batch.align_and_binarize_bisector64(graph, &mut p_slices, &mut b_slices)
+            };
             for (rep, &cut) in rep_chunk.iter_mut().zip(cuts.iter()) {
                 rep.cut = cut;
                 rep.cont_flipped = false;
@@ -881,9 +895,19 @@ fn run_msc_trial(
     stop_on_target: bool,
     parallel: bool,
 ) -> TrialResult {
+    let Some(msc_graph) = prepared.msc_graph.as_ref() else {
+        return run_general_metropolis_trial(
+            prepared,
+            cfg,
+            trial_idx,
+            seed,
+            target_cut,
+            stop_on_target,
+            parallel,
+        );
+    };
     let t_run = Instant::now();
     let graph = &prepared.graph;
-    let msc_graph = prepared.msc_graph.as_ref().expect("msc_graph prepared");
     let r = cfg.replicas;
     let num_words = graph.num_words();
     let last_mask = graph.last_word_mask();
@@ -1075,6 +1099,181 @@ fn run_msc_trial(
     }
 }
 
+fn run_general_metropolis_trial(
+    prepared: &PreparedSolver,
+    cfg: &SolveConfig,
+    trial_idx: usize,
+    seed: u64,
+    target_cut: Option<i64>,
+    stop_on_target: bool,
+    parallel: bool,
+) -> TrialResult {
+    let t_run = Instant::now();
+    let graph = &prepared.graph;
+    let metro_graph = prepared
+        .general_metro_graph
+        .as_ref()
+        .expect("general_metro_graph prepared");
+    let r = cfg.replicas;
+    let num_words = graph.num_words();
+    let last_mask = graph.last_word_mask();
+    let temp = cfg.temperature;
+
+    let mut replicas: Vec<RgcxReplica<()>> = (0..r)
+        .map(|idx| {
+            let mut rng = FastXoshiro256Pp::seed_from_u64(seed.wrapping_add(idx as u64));
+            let mut bits = vec![0u64; num_words];
+            for w in &mut bits {
+                *w = rng.next_u64();
+            }
+            if let Some(last) = bits.last_mut() {
+                *last &= last_mask;
+            }
+            RgcxReplica::new(bits, i64::MIN, ())
+        })
+        .collect();
+
+    let mut rngs: Vec<FastXoshiro256Pp> = (0..r)
+        .map(|idx| {
+            FastXoshiro256Pp::seed_from_u64(
+                seed.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                    .wrapping_add(((idx as u64) + 1).wrapping_mul(0xBF58_476D_1CE4_E5B9))
+                    ^ 0xD1B5_4A32_D192_ED03,
+            )
+        })
+        .collect();
+
+    let mut engine = RgcxEngine::new(graph, r, parallel);
+    let mut timing = TimingSplit::default();
+    let mut pass_stats = RgcxPassStats::default();
+    let mut checkpoints = Vec::new();
+    let mut first_hit: Option<FirstHit> = None;
+    let mut best_cut_overall = i64::MIN;
+    let mut best_bits_overall = vec![0u64; num_words];
+    let mut rgcx_calls = 0usize;
+
+    let mut sweep = 0usize;
+    let total_sweeps = cfg.sweeps;
+    let mut first_chunk = true;
+
+    while sweep < total_sweeps {
+        let step_len = if first_chunk {
+            first_chunk = false;
+            cfg.warmup_sweeps.max(cfg.interval).min(total_sweeps - sweep)
+        } else {
+            cfg.interval.min(total_sweeps - sweep)
+        };
+        sweep += step_len;
+
+        let t0 = Instant::now();
+        if parallel && r > 1 {
+            replicas
+                .par_iter_mut()
+                .zip(rngs.par_iter_mut())
+                .for_each(|(rep, rng)| {
+                    metro_graph.run_sweeps_single(&mut rep.bits, rng, temp, step_len);
+                });
+        } else {
+            for (rep, rng) in replicas.iter_mut().zip(rngs.iter_mut()) {
+                metro_graph.run_sweeps_single(&mut rep.bits, rng, temp, step_len);
+            }
+        }
+        timing.dynamics_s += t0.elapsed().as_secs_f64();
+
+        let t1 = Instant::now();
+        if parallel && r > 1 {
+            replicas.par_iter_mut().for_each(|rep| {
+                rep.cut = graph.calculate_cut_bits(&rep.bits);
+                rep.cont_flipped = false;
+            });
+        } else {
+            for rep in replicas.iter_mut() {
+                rep.cut = graph.calculate_cut_bits(&rep.bits);
+                rep.cont_flipped = false;
+            }
+        }
+        timing.align_s += t1.elapsed().as_secs_f64();
+
+        let (post_dyn_best, post_dyn_idx) = best_cut_and_idx(&replicas);
+        if post_dyn_best > best_cut_overall {
+            best_cut_overall = post_dyn_best;
+            best_bits_overall.clone_from(&replicas[post_dyn_idx].bits);
+        }
+        if first_hit.is_none() {
+            if let Some(target) = target_cut {
+                if post_dyn_best >= target {
+                    first_hit = Some(FirstHit {
+                        sweep,
+                        wall_s: t_run.elapsed().as_secs_f64(),
+                        source: HitSource::Dynamics,
+                    });
+                }
+            }
+        }
+
+        let mut cur_pass = RgcxPassStats::default();
+        if !(stop_on_target && first_hit.is_some()) {
+            let t2 = Instant::now();
+            cur_pass = engine.run_pass(graph, &mut replicas, parallel, cfg.pair_schedule);
+            rgcx_calls += 1;
+            pass_stats.accumulate(cur_pass);
+            timing.rgcx_s += t2.elapsed().as_secs_f64();
+        }
+
+        let (post_rgcx_best, post_rgcx_idx) = best_cut_and_idx(&replicas);
+        if post_rgcx_best > best_cut_overall {
+            best_cut_overall = post_rgcx_best;
+            best_bits_overall.clone_from(&replicas[post_rgcx_idx].bits);
+        }
+        if first_hit.is_none() {
+            if let Some(target) = target_cut {
+                if post_rgcx_best >= target {
+                    first_hit = Some(FirstHit {
+                        sweep,
+                        wall_s: t_run.elapsed().as_secs_f64(),
+                        source: HitSource::Rgcx,
+                    });
+                }
+            }
+        }
+
+        let cl_per_pair = if cur_pass.total_pairs > 0 {
+            (cur_pass.total_clusters as f64) / (cur_pass.total_pairs as f64)
+        } else {
+            0.0
+        };
+        checkpoints.push(TrialCheckpoint {
+            sweep,
+            elapsed_s: t_run.elapsed().as_secs_f64(),
+            best_cut_post_dynamics: post_dyn_best,
+            best_cut_post_rgcx: post_rgcx_best,
+            mean_clusters_per_pair: cl_per_pair,
+        });
+
+        if stop_on_target && first_hit.is_some() {
+            break;
+        }
+    }
+
+    timing.total_s = t_run.elapsed().as_secs_f64();
+    let cuts: Vec<i64> = replicas.iter().map(|rep| rep.cut).collect();
+    let fingerprint = compute_state_fingerprint(best_cut_overall, &cuts, &best_bits_overall);
+
+    TrialResult {
+        trial_idx,
+        seed,
+        best_cut: best_cut_overall,
+        best_bits: best_bits_overall,
+        state_fingerprint: fingerprint,
+        first_hit,
+        sweeps_executed: sweep,
+        rgcx_calls,
+        timing,
+        pass_stats,
+        checkpoints,
+    }
+}
+
 pub fn build_checkpoint_curve(results: &[TrialResult]) -> Vec<CheckpointSummary> {
     let ref_trial = results.iter().max_by_key(|r| r.checkpoints.len());
     let max_ckpts = ref_trial.map(|r| r.checkpoints.len()).unwrap_or(0);
@@ -1173,6 +1372,7 @@ pub fn run_solve_batch(
                 warm_start_used,
             });
             if direct {
+                let best_ising_energy = graph.ising_energy_from_objective(u);
                 return Ok(SolveBatchReport {
                     profile,
                     config,
@@ -1186,6 +1386,7 @@ pub fn run_solve_batch(
                     batch_wall_s: certify_time_s,
                     mean_trial_wall_s: 0.0,
                     best_cut: u,
+                    best_ising_energy,
                     mean_cut: u as f64,
                     min_cut: u,
                     hits: 1,
@@ -1276,6 +1477,7 @@ pub fn run_solve_batch(
     let batch_wall_s = t_batch.elapsed().as_secs_f64();
 
     let best_cut = results.iter().map(|r| r.best_cut).max().unwrap_or(i64::MIN);
+    let best_ising_energy = prepared.graph.ising_energy_from_objective(best_cut);
     let min_cut = results.iter().map(|r| r.best_cut).min().unwrap_or(i64::MIN);
     let mean_cut =
         results.iter().map(|r| r.best_cut as f64).sum::<f64>() / (results.len() as f64);
@@ -1340,6 +1542,7 @@ pub fn run_solve_batch(
         batch_wall_s,
         mean_trial_wall_s,
         best_cut,
+        best_ising_energy,
         mean_cut,
         min_cut,
         hits,
@@ -1399,6 +1602,194 @@ mod tests {
             assert_eq!(seq.state_fingerprint, par.state_fingerprint);
             assert_eq!(seq.best_bits, par.best_bits);
             assert_eq!(seq.best_cut, g.calculate_cut_bits(&seq.best_bits));
+        }
+    }
+
+    #[test]
+    fn brute_force_4x4_frustrated_torus_with_fields_exact_optimum_s1_s3_and_metropolis() {
+        let (n, edges) = generate_torus_edges(TorusDim::D2, 4, 31415).unwrap();
+        assert_eq!(n, 16);
+        let fields: Vec<i32> = vec![
+            1, -2, 0, 1, -1, 2, -1, 0, 2, -1, 1, -2, 0, 1, -1, 2,
+        ];
+        let g = Graph::from_edges_and_fields(n, edges.clone(), fields.clone()).unwrap();
+        assert!(g.has_fields());
+
+        let mut exact_opt_obj = i64::MIN;
+        let mut exact_min_ising = i64::MAX;
+        let mut saw_asymmetry = false;
+        for state in 0u32..(1u32 << 16) {
+            let bits = [state as u64];
+            let obj = g.calculate_cut_bits(&bits);
+            let mut direct_obj = 0i64;
+            let mut direct_ising = 0i64;
+            for &(u, v, w) in &edges {
+                let su = if ((state >> u) & 1) != 0 { 1i64 } else { -1i64 };
+                let sv = if ((state >> v) & 1) != 0 { 1i64 } else { -1i64 };
+                if su != sv {
+                    direct_obj += i64::from(w);
+                }
+                direct_ising += i64::from(w) * su * sv;
+            }
+            for (i, &h) in fields.iter().enumerate() {
+                let si = if ((state >> i) & 1) != 0 { 1i64 } else { -1i64 };
+                direct_obj += i64::from(h) * si;
+                direct_ising -= 2 * i64::from(h) * si;
+            }
+            assert_eq!(obj, direct_obj);
+            assert_eq!(g.ising_energy_from_objective(obj), direct_ising);
+            if obj > exact_opt_obj {
+                exact_opt_obj = obj;
+            }
+            if direct_ising < exact_min_ising {
+                exact_min_ising = direct_ising;
+            }
+            if state == 0 {
+                let comp = g.calculate_cut_bits(&[0xFFFFu64]);
+                if obj != comp {
+                    saw_asymmetry = true;
+                }
+            }
+        }
+        assert!(saw_asymmetry);
+        assert_eq!(g.ising_energy_from_objective(exact_opt_obj), exact_min_ising);
+
+        let vc = VertexColoring::compute(&g);
+        let prof = GraphProfile::analyze(&g, &vc);
+        assert!(prof.has_fields);
+
+        for (kernel, replicas, alpha_deg, temp) in [
+            (KernelKind::S1, 32usize, 2.0, 0.23),
+            (KernelKind::S3, 16usize, 2.0, 0.23),
+            (KernelKind::MetropolisMsc, 64usize, 2.0, 0.45),
+        ] {
+            let prep = PreparedSolver::build(g.clone(), vc.clone(), prof.clone(), kernel, None)
+                .unwrap();
+            let cfg = SolveConfig {
+                kernel,
+                replicas,
+                sweeps: 512,
+                warmup_sweeps: 64,
+                interval: 64,
+                alpha_deg,
+                temperature: temp,
+                s3_random_cuts: 4,
+                pair_schedule: PairSchedule::Butterfly2,
+                certify_torus: false,
+                certify_attempts: 1,
+                warm_start_mwpm: false,
+                warm_start_jitter_deg: 15.0,
+                warm_start_random_frac: 0.5,
+            };
+            let seq = run_single_trial(&prep, &cfg, 0, 77, None, false, false);
+            let par = run_single_trial(&prep, &cfg, 0, 77, None, false, true);
+            assert_eq!(seq.best_cut, par.best_cut);
+            assert_eq!(seq.state_fingerprint, par.state_fingerprint);
+            assert_eq!(seq.best_bits, par.best_bits);
+            assert_eq!(seq.best_cut, g.calculate_cut_bits(&seq.best_bits));
+            assert_eq!(
+                seq.best_cut,
+                exact_opt_obj,
+                "kernel {} missed exact brute-force optimum {} (got {})",
+                kernel.as_str(),
+                exact_opt_obj,
+                seq.best_cut
+            );
+        }
+
+        let auto_cfg = SolveConfig::auto_for(&prof, true);
+        assert!(!auto_cfg.certify_torus);
+        assert!(!auto_cfg.warm_start_mwpm);
+        let mut quick_cfg = auto_cfg;
+        quick_cfg.sweeps = 512;
+        quick_cfg.warmup_sweeps = 64;
+        let report = run_solve_batch(
+            g,
+            vc,
+            prof,
+            quick_cfg,
+            BatchRunOptions {
+                trials: 1,
+                seed: 77,
+                cores: 1,
+                parallel_mode: ParallelMode::Inside,
+                target_cut: Some(exact_opt_obj),
+                stop_on_target: true,
+            },
+        )
+        .unwrap();
+        assert!(report.certification.is_none());
+        assert_eq!(report.best_cut, exact_opt_obj);
+        assert_eq!(report.best_ising_energy, exact_min_ising);
+        assert_eq!(report.hits, 1);
+    }
+
+    #[test]
+    fn scaled_i32_fixed_point_4x4_with_fields_exact_optimum_s1_and_s3() {
+        let (n, raw_edges) = generate_torus_edges(TorusDim::D2, 4, 27182).unwrap();
+        let edges: Vec<(u32, u32, i32)> = raw_edges
+            .into_iter()
+            .enumerate()
+            .map(|(idx, (u, v, w))| {
+                let jitter = ((idx as i32 % 5) - 2) * 75;
+                (u, v, w * 1000 + jitter)
+            })
+            .collect();
+        let fields: Vec<i32> = (0..n)
+            .map(|i| match i % 4 {
+                0 => 450,
+                1 => -625,
+                2 => 300,
+                _ => -175,
+            })
+            .collect();
+        let g = Graph::from_edges_and_fields(n, edges, fields).unwrap();
+        assert!(g.has_fields());
+        assert!(!g.weights_fit_i8());
+
+        let mut exact_opt_obj = i64::MIN;
+        for state in 0u32..(1u32 << 16) {
+            let obj = g.calculate_cut_bits(&[state as u64]);
+            if obj > exact_opt_obj {
+                exact_opt_obj = obj;
+            }
+        }
+
+        let vc = VertexColoring::compute(&g);
+        let prof = GraphProfile::analyze(&g, &vc);
+        let auto_cfg = SolveConfig::auto_for(&prof, true);
+        assert_eq!(auto_cfg.kernel, KernelKind::S3);
+        assert!(!auto_cfg.certify_torus);
+
+        for (kernel, replicas) in [(KernelKind::S1, 32usize), (KernelKind::S3, 16usize)] {
+            let prep = PreparedSolver::build(g.clone(), vc.clone(), prof.clone(), kernel, None)
+                .unwrap();
+            let cfg = SolveConfig {
+                kernel,
+                replicas,
+                sweeps: 512,
+                warmup_sweeps: 64,
+                interval: 64,
+                alpha_deg: auto_cfg.alpha_deg,
+                temperature: 250.0,
+                s3_random_cuts: 4,
+                pair_schedule: PairSchedule::Butterfly2,
+                certify_torus: false,
+                certify_attempts: 1,
+                warm_start_mwpm: false,
+                warm_start_jitter_deg: 15.0,
+                warm_start_random_frac: 0.5,
+            };
+            let res = run_single_trial(&prep, &cfg, 0, 123, None, false, false);
+            assert_eq!(res.best_cut, g.calculate_cut_bits(&res.best_bits));
+            assert_eq!(
+                res.best_cut,
+                exact_opt_obj,
+                "scaled i32 kernel {} missed exact optimum {} (got {})",
+                kernel.as_str(),
+                exact_opt_obj,
+                res.best_cut
+            );
         }
     }
 }

@@ -1,4 +1,4 @@
-use crate::graph::{Adjacency, Graph, INDEX_MASK_U32, SIGN_BIT_U32};
+use crate::graph::{Adjacency, Graph, VertexColoring, INDEX_MASK_U32, SIGN_BIT_U32};
 use crate::rgcx::RgcxReplica;
 use rayon::prelude::*;
 use std::collections::VecDeque;
@@ -79,6 +79,12 @@ pub struct MscBipartiteGraph {
 
 impl MscBipartiteGraph {
     pub fn try_from_graph(graph: &Graph) -> Result<Self, String> {
+        if graph.has_fields() {
+            return Err(
+                "metropolis-msc 64-way bit-parallel fast path requires zero linear fields"
+                    .to_string(),
+            );
+        }
         let Adjacency::UnitDeg4(adj4) = graph.adj() else {
             return Err(
                 "metropolis-msc requires a bipartite 4-regular +-1 graph".to_string(),
@@ -852,6 +858,106 @@ impl MscBatchState {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct GeneralMetropolisGraph {
+    num_nodes: usize,
+    colors: Vec<Vec<u32>>,
+    offsets: Vec<u32>,
+    nbr_idx: Vec<u32>,
+    nbr_w: Vec<i32>,
+    fields: Vec<i32>,
+}
+
+impl GeneralMetropolisGraph {
+    pub fn from_graph(graph: &Graph, coloring: &VertexColoring) -> Self {
+        let n = graph.num_nodes();
+        let (offsets, nbr_idx, nbr_w) = match graph.adj() {
+            Adjacency::UnitDeg4(adj4) => {
+                let mut offsets = Vec::with_capacity(n + 1);
+                let mut nbr_idx = Vec::with_capacity(4 * n);
+                let mut nbr_w = Vec::with_capacity(4 * n);
+                offsets.push(0u32);
+                for row in adj4 {
+                    for &entry in row {
+                        nbr_idx.push(entry & INDEX_MASK_U32);
+                        nbr_w.push(if (entry & SIGN_BIT_U32) != 0 { -1 } else { 1 });
+                    }
+                    offsets.push(nbr_idx.len() as u32);
+                }
+                (offsets, nbr_idx, nbr_w)
+            }
+            Adjacency::Csr {
+                offsets,
+                nbr_idx,
+                nbr_w,
+            } => (offsets.clone(), nbr_idx.clone(), nbr_w.clone()),
+        };
+        Self {
+            num_nodes: n,
+            colors: coloring.colors().to_vec(),
+            offsets,
+            nbr_idx,
+            nbr_w,
+            fields: graph.fields().to_vec(),
+        }
+    }
+
+    #[inline]
+    pub fn num_nodes(&self) -> usize {
+        self.num_nodes
+    }
+
+    pub fn run_sweeps_single(
+        &self,
+        bits: &mut [u64],
+        rng: &mut FastXoshiro256Pp,
+        temp: f64,
+        num_sweeps: usize,
+    ) {
+        if num_sweeps == 0 || self.num_nodes == 0 {
+            return;
+        }
+        let has_fields = !self.fields.is_empty();
+        let reject_cutoff = if temp > 0.0 { -20.0 * temp } else { 0.0 };
+        let inv_temp = if temp > 0.0 { 1.0 / temp } else { 0.0 };
+        const U53_SCALE: f64 = 1.0 / ((1u64 << 53) as f64);
+
+        for _ in 0..num_sweeps {
+            for color_verts in &self.colors {
+                for &u_u32 in color_verts {
+                    let i = u_u32 as usize;
+                    let si = (bits[i >> 6] >> (i & 63)) & 1;
+                    let lo = self.offsets[i] as usize;
+                    let hi = self.offsets[i + 1] as usize;
+                    let mut g = 0i64;
+                    for e in lo..hi {
+                        let j = self.nbr_idx[e] as usize;
+                        let sj = (bits[j >> 6] >> (j & 63)) & 1;
+                        let w = i64::from(self.nbr_w[e]);
+                        g += if si == sj { w } else { -w };
+                    }
+                    if has_fields {
+                        let h = i64::from(self.fields[i]);
+                        g += if si == 0 { h << 1 } else { -(h << 1) };
+                    }
+                    let accept = if g >= 0 {
+                        true
+                    } else if temp > 0.0 && (g as f64) >= reject_cutoff {
+                        let p = ((g as f64) * inv_temp).exp();
+                        let u_f64 = ((rng.next_u64() >> 11) as f64) * U53_SCALE;
+                        u_f64 < p
+                    } else {
+                        false
+                    };
+                    if accept {
+                        bits[i >> 6] ^= 1u64 << (i & 63);
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -961,5 +1067,49 @@ mod tests {
         let (n, edges) = generate_torus_edges(TorusDim::D2, 5, 11).unwrap();
         let g = Graph::from_edges(n, edges).unwrap();
         assert!(MscBipartiteGraph::try_from_graph(&g).is_err());
+    }
+
+    #[test]
+    fn general_metropolis_detailed_balance_matches_exact_boltzmann_with_fields() {
+        let (n, edges) = generate_torus_edges(TorusDim::D2, 4, 19).unwrap();
+        let fields: Vec<i32> = (0..n)
+            .map(|i| match i % 4 {
+                0 => 1,
+                1 => -1,
+                2 => 2,
+                _ => 0,
+            })
+            .collect();
+        let g = Graph::from_edges_and_fields(n, edges, fields).unwrap();
+        assert!(MscBipartiteGraph::try_from_graph(&g).is_err());
+        let vc = VertexColoring::compute(&g);
+        let mg = GeneralMetropolisGraph::from_graph(&g, &vc);
+
+        let temp = 1.5_f64;
+        let mut z = 0.0_f64;
+        let mut num = 0.0_f64;
+        for bits_u32 in 0u32..(1u32 << 16) {
+            let bits = [bits_u32 as u64];
+            let obj = g.calculate_cut_bits(&bits) as f64;
+            let w = (obj / temp).exp();
+            z += w;
+            num += obj * w;
+        }
+        let exact_mean = num / z;
+
+        let mut sum_obj = 0.0_f64;
+        let mut count = 0usize;
+        for r in 0..32usize {
+            let mut rng = FastXoshiro256Pp::seed_from_u64(5000 + r as u64);
+            let mut bits = [rng.next_u64() & g.last_word_mask()];
+            mg.run_sweeps_single(&mut bits, &mut rng, temp, 200);
+            for _ in 0..400 {
+                mg.run_sweeps_single(&mut bits, &mut rng, temp, 5);
+                sum_obj += g.calculate_cut_bits(&bits) as f64;
+                count += 1;
+            }
+        }
+        let emp_mean = sum_obj / (count as f64);
+        assert!((emp_mean - exact_mean).abs() < 0.20);
     }
 }

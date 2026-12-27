@@ -15,7 +15,7 @@ pub enum Adjacency {
     Csr {
         offsets: Vec<u32>,
         nbr_idx: Vec<u32>,
-        nbr_w: Vec<i8>,
+        nbr_w: Vec<i32>,
     },
 }
 
@@ -24,27 +24,50 @@ pub struct Graph {
     num_nodes: usize,
     num_words: usize,
     last_word_mask: u64,
-    edges: Vec<(u32, u32, i8)>,
+    edges: Vec<(u32, u32, i32)>,
+    fields: Vec<i32>,
     adj: Adjacency,
     min_degree: usize,
     max_degree: usize,
-    weight_min: i8,
-    weight_max: i8,
+    weight_min: i32,
+    weight_max: i32,
+    field_min: i32,
+    field_max: i32,
+    nonzero_fields: usize,
     unit_weights: bool,
+    weights_fit_i8: bool,
+    total_edge_weight: i64,
 }
 
 impl Graph {
-    pub fn from_edges(num_nodes: usize, edges: Vec<(u32, u32, i8)>) -> Result<Self, String> {
-        Self::from_edges_inner(num_nodes, edges, true)
+    pub fn from_edges(num_nodes: usize, edges: Vec<(u32, u32, i32)>) -> Result<Self, String> {
+        Self::from_edges_inner(num_nodes, edges, Vec::new(), true)
     }
 
-    pub fn from_edges_csr(num_nodes: usize, edges: Vec<(u32, u32, i8)>) -> Result<Self, String> {
-        Self::from_edges_inner(num_nodes, edges, false)
+    pub fn from_edges_csr(num_nodes: usize, edges: Vec<(u32, u32, i32)>) -> Result<Self, String> {
+        Self::from_edges_inner(num_nodes, edges, Vec::new(), false)
+    }
+
+    pub fn from_edges_and_fields(
+        num_nodes: usize,
+        edges: Vec<(u32, u32, i32)>,
+        fields: Vec<i32>,
+    ) -> Result<Self, String> {
+        Self::from_edges_inner(num_nodes, edges, fields, true)
+    }
+
+    pub fn from_edges_and_fields_csr(
+        num_nodes: usize,
+        edges: Vec<(u32, u32, i32)>,
+        fields: Vec<i32>,
+    ) -> Result<Self, String> {
+        Self::from_edges_inner(num_nodes, edges, fields, false)
     }
 
     fn from_edges_inner(
         num_nodes: usize,
-        edges: Vec<(u32, u32, i8)>,
+        edges: Vec<(u32, u32, i32)>,
+        fields_in: Vec<i32>,
         allow_unit_deg4: bool,
     ) -> Result<Self, String> {
         if num_nodes > INDEX_MASK_U32 as usize {
@@ -53,10 +76,43 @@ impl Graph {
                 num_nodes, INDEX_MASK_U32
             ));
         }
+        if !fields_in.is_empty() && fields_in.len() != num_nodes {
+            return Err(format!(
+                "fields length {} does not match num_nodes {}",
+                fields_in.len(),
+                num_nodes
+            ));
+        }
+
+        let mut nonzero_fields = 0usize;
+        let mut field_min = i32::MAX;
+        let mut field_max = i32::MIN;
+        for &h in &fields_in {
+            if h != 0 {
+                nonzero_fields += 1;
+            }
+            if h < field_min {
+                field_min = h;
+            }
+            if h > field_max {
+                field_max = h;
+            }
+        }
+        let fields = if nonzero_fields == 0 {
+            field_min = 0;
+            field_max = 0;
+            Vec::new()
+        } else {
+            fields_in
+        };
+        let has_fields = !fields.is_empty();
+
         let mut degrees = vec![0u32; num_nodes];
         let mut unit_weights = true;
-        let mut weight_min = i8::MAX;
-        let mut weight_max = i8::MIN;
+        let mut weights_fit_i8 = true;
+        let mut weight_min = i32::MAX;
+        let mut weight_max = i32::MIN;
+        let mut total_edge_weight = 0i64;
 
         for &(u, v, w) in &edges {
             let ui = u as usize;
@@ -79,12 +135,18 @@ impl Graph {
             if w != 1 && w != -1 {
                 unit_weights = false;
             }
+            if w < i32::from(i8::MIN) || w > i32::from(i8::MAX) {
+                weights_fit_i8 = false;
+            }
             if w < weight_min {
                 weight_min = w;
             }
             if w > weight_max {
                 weight_max = w;
             }
+            total_edge_weight = total_edge_weight
+                .checked_add(i64::from(w))
+                .ok_or_else(|| "total edge weight i64 overflow".to_string())?;
         }
 
         if edges.is_empty() {
@@ -112,7 +174,7 @@ impl Graph {
         }
 
         let mut cursor = offsets[..num_nodes].to_vec();
-        let mut pairs = vec![(0u32, 0i8); total_half_edges];
+        let mut pairs = vec![(0u32, 0i32); total_half_edges];
         for &(u, v, w) in &edges {
             let ui = u as usize;
             let vi = v as usize;
@@ -139,8 +201,12 @@ impl Graph {
             }
         }
 
-        let is_unit_deg4 =
-            allow_unit_deg4 && num_nodes > 0 && unit_weights && min_degree == 4 && max_degree == 4;
+        let is_unit_deg4 = allow_unit_deg4
+            && !has_fields
+            && num_nodes > 0
+            && unit_weights
+            && min_degree == 4
+            && max_degree == 4;
 
         let adj = if is_unit_deg4 {
             let mut adj4 = Vec::with_capacity(num_nodes);
@@ -184,12 +250,18 @@ impl Graph {
             num_words,
             last_word_mask,
             edges,
+            fields,
             adj,
             min_degree,
             max_degree,
             weight_min,
             weight_max,
+            field_min,
+            field_max,
+            nonzero_fields,
             unit_weights,
+            weights_fit_i8,
+            total_edge_weight,
         })
     }
 
@@ -214,8 +286,42 @@ impl Graph {
     }
 
     #[inline]
-    pub fn edges(&self) -> &[(u32, u32, i8)] {
+    pub fn edges(&self) -> &[(u32, u32, i32)] {
         &self.edges
+    }
+
+    #[inline]
+    pub fn fields(&self) -> &[i32] {
+        &self.fields
+    }
+
+    #[inline]
+    pub fn has_fields(&self) -> bool {
+        !self.fields.is_empty()
+    }
+
+    #[inline]
+    pub fn field_at(&self, u: usize) -> i32 {
+        if self.fields.is_empty() {
+            0
+        } else {
+            self.fields[u]
+        }
+    }
+
+    #[inline]
+    pub fn field_min(&self) -> i32 {
+        self.field_min
+    }
+
+    #[inline]
+    pub fn field_max(&self) -> i32 {
+        self.field_max
+    }
+
+    #[inline]
+    pub fn nonzero_fields(&self) -> usize {
+        self.nonzero_fields
     }
 
     #[inline]
@@ -234,18 +340,33 @@ impl Graph {
     }
 
     #[inline]
-    pub fn weight_min(&self) -> i8 {
+    pub fn weight_min(&self) -> i32 {
         self.weight_min
     }
 
     #[inline]
-    pub fn weight_max(&self) -> i8 {
+    pub fn weight_max(&self) -> i32 {
         self.weight_max
     }
 
     #[inline]
     pub fn unit_weights(&self) -> bool {
         self.unit_weights
+    }
+
+    #[inline]
+    pub fn weights_fit_i8(&self) -> bool {
+        self.weights_fit_i8
+    }
+
+    #[inline]
+    pub fn total_edge_weight(&self) -> i64 {
+        self.total_edge_weight
+    }
+
+    #[inline]
+    pub fn ising_energy_from_objective(&self, objective: i64) -> i64 {
+        self.total_edge_weight - 2 * objective
     }
 
     pub fn calculate_cut_bits(&self, bits: &[u64]) -> i64 {
@@ -255,17 +376,29 @@ impl Graph {
             bits.len(),
             self.num_words
         );
-        let mut cut = 0i64;
+        let mut obj = 0i64;
         for &(u, v, w) in &self.edges {
             let ui = u as usize;
             let vi = v as usize;
             let su = (bits[ui >> 6] >> (ui & 63)) & 1;
             let sv = (bits[vi >> 6] >> (vi & 63)) & 1;
             if su != sv {
-                cut += i64::from(w);
+                obj += i64::from(w);
             }
         }
-        cut
+        if !self.fields.is_empty() {
+            for (i, &h) in self.fields.iter().enumerate() {
+                if h != 0 {
+                    let si = (bits[i >> 6] >> (i & 63)) & 1;
+                    obj += if si != 0 {
+                        i64::from(h)
+                    } else {
+                        -i64::from(h)
+                    };
+                }
+            }
+        }
+        obj
     }
 }
 
@@ -339,6 +472,8 @@ pub fn load_gset_reader<R: BufRead>(mut reader: R, label: &str) -> Result<Graph,
     }
 
     let mut edges = Vec::with_capacity(declared_edges.min(1 << 24));
+    let mut fields: Vec<i32> = Vec::new();
+    let mut field_entries = 0usize;
     loop {
         line.clear();
         let n_read = reader
@@ -392,37 +527,40 @@ pub fn load_gset_reader<R: BufRead>(mut reader: R, label: &str) -> Result<Graph,
                 num_nodes, line_no, label, u_raw, v_raw
             ));
         }
-        if u_raw == v_raw {
-            return Err(format!(
-                "self-loop ({}, {}) on line {} of '{}'",
-                u_raw, v_raw, line_no, label
-            ));
-        }
-        let w_i8 = i8::try_from(w_raw).map_err(|_| {
-            format!(
-                "weight {} out of i8 range on line {} of '{}'",
-                w_raw, line_no, label
-            )
-        })?;
         let u = (u_raw - 1) as u32;
         let v = (v_raw - 1) as u32;
-        if u < v {
-            edges.push((u, v, w_i8));
+        if u == v {
+            if fields.is_empty() {
+                fields.resize(num_nodes, 0);
+            }
+            let ui = u as usize;
+            fields[ui] = fields[ui].checked_add(w_raw).ok_or_else(|| {
+                format!(
+                    "linear field overflow on vertex {} line {} of '{}'",
+                    u_raw, line_no, label
+                )
+            })?;
+            field_entries += 1;
+        } else if u < v {
+            edges.push((u, v, w_raw));
         } else {
-            edges.push((v, u, w_i8));
+            edges.push((v, u, w_raw));
         }
     }
 
-    if edges.len() != declared_edges {
+    let total_entries = edges.len() + field_entries;
+    if total_entries != declared_edges {
         return Err(format!(
-            "edge count mismatch in '{}': header declared {}, parsed {}",
+            "entry count mismatch in '{}': header declared {}, parsed {} ({} edges + {} fields)",
             label,
             declared_edges,
-            edges.len()
+            total_entries,
+            edges.len(),
+            field_entries
         ));
     }
 
-    Graph::from_edges(num_nodes, edges)
+    Graph::from_edges_and_fields(num_nodes, edges, fields)
 }
 
 #[derive(Debug, Clone)]
@@ -636,7 +774,7 @@ pub enum TorusDim {
     D3,
 }
 
-pub type EdgeList = Vec<(u32, u32, i8)>;
+pub type EdgeList = Vec<(u32, u32, i32)>;
 
 pub fn generate_torus_edges(
     dim: TorusDim,
@@ -666,8 +804,8 @@ pub fn generate_torus_edges(
                     let u = (y * length + x) as u32;
                     let vx = (y * length + nx) as u32;
                     let vy = (ny * length + x) as u32;
-                    let wx = if rng.random::<bool>() { 1i8 } else { -1i8 };
-                    let wy = if rng.random::<bool>() { 1i8 } else { -1i8 };
+                    let wx = if rng.random::<bool>() { 1i32 } else { -1i32 };
+                    let wy = if rng.random::<bool>() { 1i32 } else { -1i32 };
                     edges.push(if u < vx { (u, vx, wx) } else { (vx, u, wx) });
                     edges.push(if u < vy { (u, vy, wy) } else { (vy, u, wy) });
                 }
@@ -699,7 +837,7 @@ pub fn generate_torus_edges(
                         let vy = (z * l2 + ny * length + x) as u32;
                         let vz = (nz * l2 + y * length + x) as u32;
                         for v in [vx, vy, vz] {
-                            let w = if rng.random::<bool>() { 1i8 } else { -1i8 };
+                            let w = if rng.random::<bool>() { 1i32 } else { -1i32 };
                             edges.push(if u < v { (u, v, w) } else { (v, u, w) });
                         }
                     }
@@ -772,11 +910,28 @@ mod tests {
         assert_eq!(g.num_nodes(), 4);
         assert_eq!(g.num_edges(), 4);
         assert!(!g.unit_weights());
+        assert!(!g.has_fields());
+        assert!(g.weights_fit_i8());
         assert_eq!(g.weight_min(), -2);
         assert_eq!(g.weight_max(), 2);
 
-        let self_loop = "3 2\n1 2 1\n2 2 -1\n";
-        assert!(load_gset_reader(Cursor::new(self_loop), "loop").is_err());
+        let with_field = "3 3\n1 2 1000\n2 2 -250\n2 2 50\n";
+        let gf = load_gset_reader(Cursor::new(with_field), "with_field").unwrap();
+        assert_eq!(gf.num_nodes(), 3);
+        assert_eq!(gf.num_edges(), 1);
+        assert!(gf.has_fields());
+        assert!(!gf.weights_fit_i8());
+        assert_eq!(gf.nonzero_fields(), 1);
+        assert_eq!(gf.field_at(0), 0);
+        assert_eq!(gf.field_at(1), -200);
+        assert_eq!(gf.field_at(2), 0);
+        assert_eq!(gf.field_min(), -200);
+        assert_eq!(gf.field_max(), 0);
+        assert_eq!(gf.calculate_cut_bits(&[0b001]), 1000 + 200);
+        assert_eq!(gf.calculate_cut_bits(&[0b010]), 1000 - 200);
+        assert_eq!(gf.calculate_cut_bits(&[0b000]), 200);
+        assert_eq!(gf.calculate_cut_bits(&[0b011]), -200);
+        assert_eq!(gf.ising_energy_from_objective(gf.calculate_cut_bits(&[0b001])), 1000 - 2 * 1200);
 
         let dup = "3 2\n1 2 1\n2 1 -1\n";
         assert!(load_gset_reader(Cursor::new(dup), "dup").is_err());
@@ -784,8 +939,10 @@ mod tests {
         let oob = "3 1\n1 4 1\n";
         assert!(load_gset_reader(Cursor::new(oob), "oob").is_err());
 
-        let bad_w = "3 1\n1 2 200\n";
-        assert!(load_gset_reader(Cursor::new(bad_w), "bad_w").is_err());
+        let overflow_w = "3 1\n1 2 3000000000\n";
+        assert!(load_gset_reader(Cursor::new(overflow_w), "overflow_w").is_err());
+
+        assert!(Graph::from_edges(3, vec![(1, 1, 1)]).is_err());
     }
 
     #[test]

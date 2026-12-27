@@ -139,11 +139,16 @@ pub struct RgcxWorkspace {
 
 impl RgcxWorkspace {
     pub fn new(graph: &Graph) -> Self {
+        let cluster_cap = if graph.has_fields() {
+            graph.num_nodes().max(1)
+        } else {
+            (graph.num_nodes() / 2).max(1)
+        };
         Self {
             xor_bits: vec![0u64; graph.num_words()],
             stamp: vec![0u16; graph.num_nodes()],
             cur_stamp: 0,
-            cluster: vec![0u32; (graph.num_nodes() / 2).max(1)],
+            cluster: vec![0u32; cluster_cap],
         }
     }
 }
@@ -207,11 +212,17 @@ pub fn pair_exchange<C: ContinuousReplica>(
         };
     }
 
+    let has_fields = graph.has_fields();
+    let min_cluster_cap = if has_fields {
+        num_nodes.max(1)
+    } else {
+        (num_nodes / 2).max(1)
+    };
     assert_eq!(rep_a.bits.len(), num_words);
     assert_eq!(rep_b.bits.len(), num_words);
     assert!(ws.xor_bits.len() >= num_words);
     assert!(ws.stamp.len() >= num_nodes);
-    assert!(ws.cluster.len() >= (num_nodes / 2).max(1));
+    assert!(ws.cluster.len() >= min_cluster_cap);
 
     let last_w = num_words - 1;
     let last_mask = graph.last_word_mask();
@@ -236,7 +247,7 @@ pub fn pair_exchange<C: ContinuousReplica>(
     }
 
     let mut global_flipped = false;
-    if d > num_nodes / 2 {
+    if !has_fields && d > num_nodes / 2 {
         global_flipped = true;
         for w in 0..num_words {
             rep_b.bits[w] = !rep_b.bits[w];
@@ -275,6 +286,7 @@ pub fn pair_exchange<C: ContinuousReplica>(
 
     match graph.adj() {
         Adjacency::UnitDeg4(adj4) => {
+            debug_assert!(!has_fields);
             assert_eq!(adj4.len(), num_nodes);
             for w in 0..num_words {
                 let mut rem = ws.xor_bits[w];
@@ -343,6 +355,8 @@ pub fn pair_exchange<C: ContinuousReplica>(
         } => {
             assert_eq!(offsets.len(), num_nodes + 1);
             assert_eq!(nbr_idx.len(), nbr_w.len());
+            let fields = graph.fields();
+            assert!(fields.is_empty() || fields.len() == num_nodes);
             for w in 0..num_words {
                 let mut rem = ws.xor_bits[w];
                 while rem != 0 {
@@ -364,6 +378,10 @@ pub fn pair_exchange<C: ContinuousReplica>(
                         let i = ws.cluster[head] as usize;
                         head += 1;
                         let si = (t.bits[i >> 6] >> (i & 63)) & 1;
+                        if !fields.is_empty() {
+                            let h_i = i64::from(fields[i]);
+                            delta += if si == 0 { h_i << 1 } else { -(h_i << 1) };
+                        }
                         let lo = offsets[i] as usize;
                         let hi = offsets[i + 1] as usize;
                         for e in lo..hi {
@@ -891,6 +909,109 @@ mod tests {
                 assert_eq!(reps_seq[i].bits, reps_csr[i].bits);
                 assert_eq!(reps_seq[i].cont, reps_csr[i].cont);
             }
+        }
+    }
+
+    #[test]
+    fn lemma1_exact_conservation_with_i32_weights_and_linear_fields() {
+        let mut rng = ChaCha8Rng::seed_from_u64(2026);
+        let n = 64usize;
+        let mut edges = Vec::new();
+        for u in 0..n {
+            for offset in [1usize, 8usize, 13usize] {
+                let v = (u + offset) % n;
+                if u < v {
+                    let w: i32 = rng.random_range(-5000..=5000);
+                    edges.push((u as u32, v as u32, w));
+                }
+            }
+        }
+        let fields: Vec<i32> = (0..n).map(|_| rng.random_range(-3000..=3000)).collect();
+        let g = Graph::from_edges_and_fields(n, edges, fields).unwrap();
+        assert!(g.has_fields());
+
+        let mut reps: Vec<RgcxReplica<S1Replica>> = (0..16)
+            .map(|_| {
+                let mut phases = Vec::with_capacity(n);
+                let mut bits = vec![0u64; g.num_words()];
+                for i in 0..n {
+                    let p: u16 = rng.random();
+                    phases.push(p);
+                    if p.wrapping_add(16384) < U16_HALF_TURN {
+                        bits[i >> 6] |= 1u64 << (i & 63);
+                    }
+                }
+                let cut = g.calculate_cut_bits(&bits);
+                RgcxReplica::new_for_graph(&g, bits, cut, S1Replica(phases))
+            })
+            .collect();
+
+        let mut ws = RgcxWorkspace::new(&g);
+        let mut saw_exchange = false;
+        let mut saw_large_disagreement = false;
+        for i in 0..8 {
+            let before_sum = reps[2 * i].cut + reps[2 * i + 1].cut;
+            let before_max = reps[2 * i].cut.max(reps[2 * i + 1].cut);
+            let (left, right) = reps.split_at_mut(2 * i + 1);
+            let ps = pair_exchange(&g, &mut ws, &mut left[2 * i], &mut right[0]);
+            assert!(!ps.global_flipped);
+            assert!(!left[2 * i].cont_flipped);
+            assert!(!right[0].cont_flipped);
+            if ps.disagreement_nodes > n / 2 {
+                saw_large_disagreement = true;
+            }
+            if ps.exchanged_clusters > 0 {
+                saw_exchange = true;
+            }
+
+            let obj_a = g.calculate_cut_bits(&left[2 * i].bits);
+            let obj_b = g.calculate_cut_bits(&right[0].bits);
+            assert_eq!(left[2 * i].cut, obj_a);
+            assert_eq!(right[0].cut, obj_b);
+            assert_eq!(obj_a + obj_b, before_sum);
+            assert!(obj_a.max(obj_b) >= before_max);
+            assert_eq!(obj_a.max(obj_b) - before_max, ps.cut_gain);
+
+            for rep in [&left[2 * i], &right[0]] {
+                for u in 0..n {
+                    let bit = ((rep.bits[u >> 6] >> (u & 63)) & 1) != 0;
+                    let phase_bit = rep.cont.0[u].wrapping_add(16384) < U16_HALF_TURN;
+                    assert_eq!(bit, phase_bit);
+                }
+            }
+        }
+        assert!(saw_exchange);
+
+        let mut comp_a = reps[0].clone();
+        let mut comp_b = reps[0].clone();
+        for w in 0..g.num_words() {
+            comp_b.bits[w] = (!comp_b.bits[w]) & g.last_word_mask();
+        }
+        for p in &mut comp_b.cont.0 {
+            *p ^= U16_HALF_TURN;
+        }
+        comp_b.cut = g.calculate_cut_bits(&comp_b.bits);
+        let sum_before = comp_a.cut + comp_b.cut;
+        let ps_comp = pair_exchange(&g, &mut ws, &mut comp_a, &mut comp_b);
+        assert!(!ps_comp.global_flipped);
+        assert_eq!(ps_comp.disagreement_nodes, n);
+        assert_eq!(comp_a.cut, g.calculate_cut_bits(&comp_a.bits));
+        assert_eq!(comp_b.cut, g.calculate_cut_bits(&comp_b.bits));
+        assert_eq!(comp_a.cut + comp_b.cut, sum_before);
+        let _ = saw_large_disagreement;
+
+        let mut reps_seq = reps.clone();
+        let mut reps_par = reps;
+        let mut eng_seq = RgcxEngine::new(&g, 16, false);
+        let mut eng_par = RgcxEngine::new(&g, 16, true);
+        let st_seq = eng_seq.run_pass(&g, &mut reps_seq, false, PairSchedule::Butterfly2);
+        let st_par = eng_par.run_pass(&g, &mut reps_par, true, PairSchedule::Butterfly2);
+        assert_eq!(st_seq, st_par);
+        for i in 0..16 {
+            assert_eq!(reps_seq[i].cut, g.calculate_cut_bits(&reps_seq[i].bits));
+            assert_eq!(reps_seq[i].cut, reps_par[i].cut);
+            assert_eq!(reps_seq[i].bits, reps_par[i].bits);
+            assert_eq!(reps_seq[i].cont, reps_par[i].cont);
         }
     }
 }
