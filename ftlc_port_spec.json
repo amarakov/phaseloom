@@ -1,0 +1,211 @@
+{
+  "schema": "phaseloom-ftlc-port-spec-v1",
+  "status": "recon_complete_compiler_not_installed",
+  "target_milestone": "v0.6-rysana-ftlc-compiler-port",
+  "compiler": {
+    "name": "FTLC (Faster Than Light Compiler)",
+    "vendor": "Rysana",
+    "repository": "github.com/rysana-os/ftlc",
+    "homepage": "rysana.com",
+    "category": "general_purpose_cpu_c23_cpp23_whole_program_compiler",
+    "is_fpga_or_asic_or_quantum_compiler": false,
+    "input_languages": [
+      "C23",
+      "C++23",
+      "subset_of_GNU_extensions"
+    ],
+    "compilation_model": {
+      "pipeline": "single_process_source_to_machine_code_at_link_time",
+      "header_handling": "single_pass_whole_program_conceptual_once_read",
+      "separate_assembler_or_linker": false,
+      "cli_flag_compatibility": "gcc_spelling_CC_ftlc_CXX_ftlc",
+      "opt_levels": [
+        "-O0 -g",
+        "-O3"
+      ],
+      "builtin_diff_tool": "ftlc --diff-opt",
+      "own_runtime_and_stdlib": true
+    },
+    "targets": [
+      {
+        "target": "x86-64-linux",
+        "artifact": "static_executable",
+        "maturity": "primary"
+      },
+      {
+        "target": "x86-64-windows",
+        "artifact": "native_executable",
+        "maturity": "experimental"
+      },
+      {
+        "target": "arm64-linux",
+        "artifact": "static_executable",
+        "maturity": "experimental"
+      },
+      {
+        "target": "arm64-macos",
+        "artifact": "native_executable_system_libs",
+        "maturity": "experimental"
+      },
+      {
+        "target": "wasm32-wasi",
+        "artifact": "wasi_module",
+        "maturity": "supported"
+      },
+      {
+        "target": "wasm64-wasi",
+        "artifact": "wasi_module",
+        "maturity": "supported"
+      }
+    ],
+    "host_platform_match": {
+      "arch": "arm64",
+      "os": "macos",
+      "cpu": "Apple M2",
+      "ftlc_target": "arm64-macos",
+      "ftlc_maturity_on_host": "experimental",
+      "installed_locally": false
+    },
+    "data_types_and_control_flow": {
+      "scalar_types": [
+        "uint16_t",
+        "int16_t",
+        "uint32_t",
+        "int32_t",
+        "uint64_t",
+        "int64_t",
+        "float",
+        "double"
+      ],
+      "long_double_on_arm64_macos_wasm": "equals_double",
+      "memory_model": "standard_cpu_flat_memory_heap_stack",
+      "branching_loops_indirect_gather": "fully_supported",
+      "threading": "builtin_pthread_and_standard_atomics",
+      "simd_notes": {
+        "x86_64": "any -mavx512* enables F, BW, DQ, VL simultaneously",
+        "arm64_neon": "unverified_open_issue_coverage_for_arm_neon_h_and_ext_vector_type",
+        "inline_asm": "partial_support_open_constraint_issues"
+      }
+    },
+    "hard_constraints": {
+      "prebuilt_libraries_allowed": false,
+      "forbidden_inputs": [
+        ".o",
+        ".a",
+        ".so",
+        ".dylib",
+        ".dll",
+        "-l<external>"
+      ],
+      "builtin_runtime_flags": [
+        "-lm",
+        "-lpthread"
+      ],
+      "shared_library_output": false,
+      "dlopen_behavior": "returns_null",
+      "openmp_supported": false,
+      "asan_supported": false,
+      "unknown_dash_f_flags": "hard_error",
+      "noop_flags": [
+        "-ffast-math",
+        "-fno-exceptions",
+        "-fno-rtti"
+      ]
+    },
+    "external_validation": {
+      "source": "Daniel Lemire benchmark post (Dec 26, 2026, lemire.me)",
+      "compile_speed_vs_gcc_16_2_single_core": "41x_faster_4.1s_vs_169s_across_13_libs",
+      "compile_speed_multi_core": "2.4s_across_13_libs",
+      "production_readiness": "not_yet_recommended_for_general_production",
+      "observed_codegen_issues": [
+        "legacy_sse_stalls_on_intel_x86_64_reported_and_patched"
+      ]
+    }
+  },
+  "integration_architecture": {
+    "direct_rust_ffi_possible": false,
+    "reason": "FTLC cannot emit .a static archives or .dylib/.so shared libraries for cargo linking",
+    "recommended_boundary": "standalone_c23_ftlc_solver_binary_with_file_or_pipe_ipc_to_rust_host",
+    "parallelism_replacement": "replace_rayon_with_lightweight_pthread_barrier_pool_no_openmp",
+    "repo_contract_compliance": {
+      "zero_comments": true,
+      "local_paths_forbidden": true,
+      "enforced_by": "tests/repo_contract.rs"
+    }
+  },
+  "kernel_port_map": [
+    {
+      "rust_module": "src/s1.rs",
+      "kernel": "s1_u16_u32_w8_checkerboard_kcolor_gs_and_bisector64_transpose8x8",
+      "disposition": "port_to_c23_standalone",
+      "priority": 1,
+      "notes": "Start with portable C23 W=8 loops; gate arm_neon.h intrinsics behind FTLC compile probe.",
+      "runtime_deps": [
+        "stdint.h",
+        "math.h"
+      ]
+    },
+    {
+      "rust_module": "src/msc.rs",
+      "kernel": "metropolis_msc_64way_checkerboard_transpose64x64_xoshiro256pp",
+      "disposition": "port_to_c23_standalone",
+      "priority": 2,
+      "notes": "Pure u64 bit-twiddling and PRNG; ideal first correctness and codegen-speed benchmark against Clang/GCC -O3.",
+      "runtime_deps": [
+        "stdint.h",
+        "math.h"
+      ]
+    },
+    {
+      "rust_module": "src/rgcx.rs",
+      "kernel": "butterfly2_all_rgcx_lemma1_pair_exchange_scratch_pool",
+      "disposition": "port_to_c23_standalone",
+      "priority": 3,
+      "notes": "Replace rayon parallel round execution with pthread worker pool (OpenMP unsupported).",
+      "runtime_deps": [
+        "stdint.h",
+        "pthread.h",
+        "stdlib.h"
+      ]
+    },
+    {
+      "rust_module": "src/s3.rs",
+      "kernel": "s3_f64_w2_w4_checkerboard_kcolor_gs_householder_jacobi4x4",
+      "disposition": "port_to_c23_standalone",
+      "priority": 4,
+      "notes": "Verify f64 NEON intrinsics and libm sin/cos throughput under FTLC.",
+      "runtime_deps": [
+        "stdint.h",
+        "math.h"
+      ]
+    },
+    {
+      "rust_module": "src/graph.rs",
+      "kernel": "gset_loader_csr_vertex_coloring_torus_generator",
+      "disposition": "port_minimal_subset_to_c23",
+      "priority": 5,
+      "notes": "Port minimal CSR/edge-list loader and generator for standalone FTLC binary input."
+    },
+    {
+      "rust_module": "src/torus_cert.rs",
+      "kernel": "fusion_blossom_0_2_12_dual_mwpm_64mib_stack_seam_warm_start",
+      "disposition": "keep_on_rust_host",
+      "priority": 0,
+      "notes": "Depends on fusion-blossom Rust crate with no C/Rust FFI linking path into FTLC; pass warm-start coordinates and upper bound U via IPC/file."
+    },
+    {
+      "rust_module": "src/solver.rs",
+      "kernel": "cli_json_sha256_trial_batch_orchestrator_and_auto_router",
+      "disposition": "keep_on_rust_host",
+      "priority": 0,
+      "notes": "Serves as reference oracle, certifier wrapper, and FTLC-vs-Rust differential verifier."
+    }
+  ],
+  "verification_plan": [
+    "install_or_build_ftlc_a64_macos_and_confirm_basic_c23_hello_and_pthread_link",
+    "smoke_test_arm_neon_h_intrinsics_used_by_s1_and_s3_with_ftlc_diff_opt",
+    "benchmark_ftlc_c23_vs_clang_O3_vs_rust_release_on_G72_G81_and_L40_tp2d",
+    "enforce_bitwise_or_1e-12_equivalence_against_rust_reference_kernels",
+    "keep_ftlc_sources_zero_comment_and_pass_tests_repo_contract"
+  ]
+}
