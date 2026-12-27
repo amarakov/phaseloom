@@ -378,11 +378,13 @@ fn run_s1_trial(
         (0x4000, 0xC000)
     };
 
+    let mut kw_injected = false;
     if cfg.warm_start_mwpm {
         if let Some(repair) = prepared.torus_repair.as_ref() {
             let rand_frac = cfg.warm_start_random_frac.clamp(0.0, 1.0);
             let n_warm = (((1.0 - rand_frac) * (r as f64)).round() as usize).min(r);
             if n_warm > 0 {
+                kw_injected = prepared.kw_seed_bits.is_some();
                 let ws_jitter_u16: i32 = if cfg.warm_start_jitter_deg > 0.0 {
                     ((cfg.warm_start_jitter_deg * (65536.0 / 360.0)).round() as i32).max(1)
                 } else {
@@ -485,36 +487,39 @@ fn run_s1_trial(
                 }
             }
         }
-    } else if let Some(kw_bits) = prepared.kw_seed_bits.as_deref() {
-        let [r0, r1, r2, r3, r4, r5, r6, r7] = &mut replicas[..8] else {
-            unreachable!()
-        };
-        let mut dst_slices = [
-            r0.cont.0.as_mut_slice(),
-            r1.cont.0.as_mut_slice(),
-            r2.cont.0.as_mut_slice(),
-            r3.cont.0.as_mut_slice(),
-            r4.cont.0.as_mut_slice(),
-            r5.cont.0.as_mut_slice(),
-            r6.cont.0.as_mut_slice(),
-            r7.cont.0.as_mut_slice(),
-        ];
-        batches[0].unpack_into(&mut dst_slices);
-        for (u, phase_slot) in replicas[0].cont.0.iter_mut().enumerate() {
-            let bit = (kw_bits[u >> 6] >> (u & 63)) & 1;
-            *phase_slot = if bit != 0 { pos_phase } else { neg_phase };
+    }
+    if !kw_injected {
+        if let Some(kw_bits) = prepared.kw_seed_bits.as_deref() {
+            let [r0, r1, r2, r3, r4, r5, r6, r7] = &mut replicas[..8] else {
+                unreachable!()
+            };
+            let mut dst_slices = [
+                r0.cont.0.as_mut_slice(),
+                r1.cont.0.as_mut_slice(),
+                r2.cont.0.as_mut_slice(),
+                r3.cont.0.as_mut_slice(),
+                r4.cont.0.as_mut_slice(),
+                r5.cont.0.as_mut_slice(),
+                r6.cont.0.as_mut_slice(),
+                r7.cont.0.as_mut_slice(),
+            ];
+            batches[0].unpack_into(&mut dst_slices);
+            for (u, phase_slot) in replicas[0].cont.0.iter_mut().enumerate() {
+                let bit = (kw_bits[u >> 6] >> (u & 63)) & 1;
+                *phase_slot = if bit != 0 { pos_phase } else { neg_phase };
+            }
+            let src: [&[u16]; 8] = [
+                replicas[0].cont.0.as_slice(),
+                replicas[1].cont.0.as_slice(),
+                replicas[2].cont.0.as_slice(),
+                replicas[3].cont.0.as_slice(),
+                replicas[4].cont.0.as_slice(),
+                replicas[5].cont.0.as_slice(),
+                replicas[6].cont.0.as_slice(),
+                replicas[7].cont.0.as_slice(),
+            ];
+            batches[0].pack_from(&src);
         }
-        let src: [&[u16]; 8] = [
-            replicas[0].cont.0.as_slice(),
-            replicas[1].cont.0.as_slice(),
-            replicas[2].cont.0.as_slice(),
-            replicas[3].cont.0.as_slice(),
-            replicas[4].cont.0.as_slice(),
-            replicas[5].cont.0.as_slice(),
-            replicas[6].cont.0.as_slice(),
-            replicas[7].cont.0.as_slice(),
-        ];
-        batches[0].pack_from(&src);
     }
 
     let mut engine = RgcxEngine::new(graph, r, parallel);
@@ -524,7 +529,11 @@ fn run_s1_trial(
     let mut first_hit: Option<FirstHit> = None;
     let (mut best_cut_overall, mut best_bits_overall) =
         if let Some(kw_bits) = prepared.kw_seed_bits.as_deref() {
-            (graph.calculate_cut_bits(kw_bits), kw_bits.to_vec())
+            let mut bits = kw_bits.to_vec();
+            if let Some(last) = bits.last_mut() {
+                *last &= graph.last_word_mask();
+            }
+            (graph.calculate_cut_bits(&bits), bits)
         } else {
             (i64::MIN, vec![0u64; graph.num_words()])
         };
@@ -779,6 +788,79 @@ fn run_s3_trial(
         })
         .collect();
 
+    if let Some(kw_bits) = prepared.kw_seed_bits.as_deref() {
+        match &mut batches {
+            S3Batches::W4(vec) => {
+                let [r0, r1, r2, r3] = &mut replicas[..4] else {
+                    unreachable!()
+                };
+                let mut dst = [
+                    r0.cont.0.as_mut_slice(),
+                    r1.cont.0.as_mut_slice(),
+                    r2.cont.0.as_mut_slice(),
+                    r3.cont.0.as_mut_slice(),
+                ];
+                vec[0].unpack_into(&mut dst);
+            }
+            S3Batches::W2(vec) => {
+                let [r0, r1] = &mut replicas[..2] else {
+                    unreachable!()
+                };
+                let mut dst = [r0.cont.0.as_mut_slice(), r1.cont.0.as_mut_slice()];
+                vec[0].unpack_into(&mut dst);
+            }
+        }
+        for (u, slot) in replicas[0].cont.0.iter_mut().enumerate() {
+            let bit = (kw_bits[u >> 6] >> (u & 63)) & 1;
+            *slot = if bit != 0 {
+                [1.0, 0.0, 0.0, 0.0]
+            } else {
+                [-1.0, 0.0, 0.0, 0.0]
+            };
+        }
+        if r >= 2 {
+            let jitter_rad = 5.0_f64.to_radians();
+            let cos_j = jitter_rad.cos();
+            let sin_j = jitter_rad.sin();
+            let mut wrng = ChaCha8Rng::seed_from_u64(
+                seed.wrapping_mul(0xD1B5_4A32_D192_ED03) ^ 0x4B57_5333_5345_4544,
+            );
+            for (u, slot) in replicas[1].cont.0.iter_mut().enumerate() {
+                let bit = (kw_bits[u >> 6] >> (u & 63)) & 1;
+                let sgn = if bit != 0 { 1.0 } else { -1.0 };
+                let x1 = wrng.random_range(-1.0_f64..1.0_f64);
+                let x2 = wrng.random_range(-1.0_f64..1.0_f64);
+                let x3 = wrng.random_range(-1.0_f64..1.0_f64);
+                let n2 = x1 * x1 + x2 * x2 + x3 * x3;
+                let (d1, d2, d3) = if n2 > 1e-18 {
+                    let inv = sin_j / n2.sqrt();
+                    (x1 * inv, x2 * inv, x3 * inv)
+                } else {
+                    (sin_j, 0.0, 0.0)
+                };
+                *slot = [sgn * cos_j, d1, d2, d3];
+            }
+        }
+        match &mut batches {
+            S3Batches::W4(vec) => {
+                let src = [
+                    replicas[0].cont.0.as_slice(),
+                    replicas[1].cont.0.as_slice(),
+                    replicas[2].cont.0.as_slice(),
+                    replicas[3].cont.0.as_slice(),
+                ];
+                vec[0].pack_from(&src);
+            }
+            S3Batches::W2(vec) => {
+                let src = [
+                    replicas[0].cont.0.as_slice(),
+                    replicas[1].cont.0.as_slice(),
+                ];
+                vec[0].pack_from(&src);
+            }
+        }
+    }
+
     let mut engine = RgcxEngine::new(graph, r, parallel);
     let align_cap = if parallel {
         rayon::current_num_threads().min(r).max(1)
@@ -791,8 +873,16 @@ fn run_s3_trial(
     let mut pass_stats = RgcxPassStats::default();
     let mut checkpoints = Vec::new();
     let mut first_hit: Option<FirstHit> = None;
-    let mut best_cut_overall = i64::MIN;
-    let mut best_bits_overall = vec![0u64; graph.num_words()];
+    let (mut best_cut_overall, mut best_bits_overall) =
+        if let Some(kw_bits) = prepared.kw_seed_bits.as_deref() {
+            let mut bits = kw_bits.to_vec();
+            if let Some(last) = bits.last_mut() {
+                *last &= graph.last_word_mask();
+            }
+            (graph.calculate_cut_bits(&bits), bits)
+        } else {
+            (i64::MIN, vec![0u64; graph.num_words()])
+        };
     let mut rgcx_calls = 0usize;
 
     let mut sweep = 0usize;
@@ -1053,6 +1143,14 @@ fn run_msc_trial(
         }
     }
 
+    if let Some(kw_bits) = prepared.kw_seed_bits.as_deref() {
+        let mut bits = kw_bits.to_vec();
+        if let Some(last) = bits.last_mut() {
+            *last &= last_mask;
+        }
+        replicas[0].bits = bits;
+    }
+
     let mut batches: Vec<MscBatchState> = (0..num_batches)
         .map(|b| {
             let mut st = MscBatchState::new(
@@ -1071,8 +1169,16 @@ fn run_msc_trial(
     let mut pass_stats = RgcxPassStats::default();
     let mut checkpoints = Vec::new();
     let mut first_hit: Option<FirstHit> = None;
-    let mut best_cut_overall = i64::MIN;
-    let mut best_bits_overall = vec![0u64; num_words];
+    let (mut best_cut_overall, mut best_bits_overall) =
+        if let Some(kw_bits) = prepared.kw_seed_bits.as_deref() {
+            let mut bits = kw_bits.to_vec();
+            if let Some(last) = bits.last_mut() {
+                *last &= last_mask;
+            }
+            (graph.calculate_cut_bits(&bits), bits)
+        } else {
+            (i64::MIN, vec![0u64; num_words])
+        };
     let mut rgcx_calls = 0usize;
 
     let mut sweep = 0usize;
@@ -1091,7 +1197,7 @@ fn run_msc_trial(
         };
         let sweep_start = sweep;
         sweep += step_len;
-        let do_quench = cfg.quench && (!cfg.no_rgcx || sweep >= total_sweeps);
+        let do_quench = cfg.quench && sweep >= total_sweeps;
 
         let t0 = Instant::now();
         if parallel && num_batches > 1 {
@@ -1291,6 +1397,36 @@ fn run_general_metropolis_trial(
         })
         .collect();
 
+    if cfg.warm_start_mwpm {
+        if let Some(repair) = prepared.torus_repair.as_ref() {
+            let rand_frac = cfg.warm_start_random_frac.clamp(0.0, 1.0);
+            let n_warm = (((1.0 - rand_frac) * (r as f64)).round() as usize).min(r);
+            for (idx, rep) in replicas.iter_mut().take(n_warm).enumerate() {
+                let (sx, sy) = warm_start_seam_coords(
+                    repair.width,
+                    repair.height,
+                    repair.winding,
+                    idx,
+                    n_warm,
+                );
+                let mut bits = project_mwpm_seam_spins(repair, sx, sy);
+                if let Some(last) = bits.last_mut() {
+                    *last &= last_mask;
+                }
+                rep.cut = graph.calculate_cut_bits(&bits);
+                rep.bits = bits;
+            }
+        }
+    }
+    if let Some(kw_bits) = prepared.kw_seed_bits.as_deref() {
+        let mut bits = kw_bits.to_vec();
+        if let Some(last) = bits.last_mut() {
+            *last &= last_mask;
+        }
+        replicas[0].cut = graph.calculate_cut_bits(&bits);
+        replicas[0].bits = bits;
+    }
+
     let mut rngs: Vec<FastXoshiro256Pp> = (0..r)
         .map(|idx| {
             FastXoshiro256Pp::seed_from_u64(
@@ -1306,8 +1442,16 @@ fn run_general_metropolis_trial(
     let mut pass_stats = RgcxPassStats::default();
     let mut checkpoints = Vec::new();
     let mut first_hit: Option<FirstHit> = None;
-    let mut best_cut_overall = i64::MIN;
-    let mut best_bits_overall = vec![0u64; num_words];
+    let (mut best_cut_overall, mut best_bits_overall) =
+        if let Some(kw_bits) = prepared.kw_seed_bits.as_deref() {
+            let mut bits = kw_bits.to_vec();
+            if let Some(last) = bits.last_mut() {
+                *last &= last_mask;
+            }
+            (graph.calculate_cut_bits(&bits), bits)
+        } else {
+            (i64::MIN, vec![0u64; num_words])
+        };
     let mut rgcx_calls = 0usize;
 
     let mut sweep = 0usize;
@@ -1325,7 +1469,7 @@ fn run_general_metropolis_trial(
         };
         let sweep_start = sweep;
         sweep += step_len;
-        let do_quench = cfg.quench && (!cfg.no_rgcx || sweep >= total_sweeps);
+        let do_quench = cfg.quench && sweep >= total_sweeps;
 
         let t0 = Instant::now();
         if parallel && r > 1 {
@@ -2667,6 +2811,229 @@ mod tests {
             for tr in &rep.trial_records {
                 assert_eq!(tr.rgcx_calls, 0);
                 assert_eq!(tr.rgcx_s, 0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn kw_seed_never_regresses_below_kw_best_cut_across_all_four_kernels() {
+        let find_non_certified_torus = |length: usize| -> (Graph, u64, i64, Vec<u64>) {
+            for seed in 1u64..=64 {
+                let (n, edges) = generate_torus_edges(TorusDim::D2, length, seed).unwrap();
+                let g = Graph::from_edges(n, edges).unwrap();
+                if let Some((dec, repair)) = certify_torus_graph(&g, 1, seed, true).unwrap() {
+                    if dec.first_witness.is_none() {
+                        let kw = solve_kw_from_repair(&g, &repair, 1).unwrap();
+                        if !kw.certified_optimal {
+                            return (g, seed, kw.best_cut, kw.best_bits);
+                        }
+                    }
+                }
+            }
+            panic!(
+                "failed to find non-certified L={} torus with kw_windows=1",
+                length
+            );
+        };
+
+        let (g_even, seed_even, kw_cut_even, kw_bits_even) = find_non_certified_torus(12);
+        let vc_even = VertexColoring::compute(&g_even);
+        let prof_even = GraphProfile::analyze(&g_even, &vc_even);
+
+        for (kernel, replicas, expected_exec) in [
+            (KernelKind::S1, 16usize, "s1"),
+            (KernelKind::S3, 8usize, "s3"),
+            (KernelKind::MetropolisMsc, 64usize, "metropolis-msc"),
+        ] {
+            let mut cfg = SolveConfig::auto_for(&prof_even, true);
+            cfg.kernel = kernel;
+            cfg.replicas = replicas;
+            cfg.sweeps = 8;
+            cfg.warmup_sweeps = 8;
+            cfg.interval = 8;
+            cfg.alpha_deg = 60.0;
+            cfg.temperature = 25.0;
+            cfg.temp_final = None;
+            cfg.quench = false;
+            cfg.no_rgcx = true;
+            cfg.warm_start_mwpm = false;
+            cfg.kw_windows = 1;
+
+            let rep = run_solve_batch(
+                g_even.clone(),
+                vc_even.clone(),
+                prof_even.clone(),
+                cfg.clone(),
+                BatchRunOptions {
+                    trials: 1,
+                    seed: seed_even,
+                    cores: 1,
+                    parallel_mode: ParallelMode::Inside,
+                    target_cut: None,
+                    stop_on_target: false,
+                    emit_spins: false,
+                },
+            )
+            .unwrap();
+            let cert = rep.certification.as_ref().unwrap();
+            assert!(!cert.certified_direct);
+            assert!(!cert.kw_certified);
+            assert_eq!(rep.executed_kernel, expected_exec);
+            assert_eq!(cert.kw_best_cut, Some(kw_cut_even));
+            assert!(
+                rep.best_cut >= kw_cut_even,
+                "kernel {} returned best_cut {} < kw_best_cut {}",
+                expected_exec,
+                rep.best_cut,
+                kw_cut_even
+            );
+
+            let prep = PreparedSolver::build(
+                g_even.clone(),
+                vc_even.clone(),
+                prof_even.clone(),
+                kernel,
+                None,
+            )
+            .unwrap()
+            .with_kw_seed(Some(kw_bits_even.clone()));
+            let seq = run_single_trial(&prep, &cfg, 0, seed_even, None, false, false);
+            let par = run_single_trial(&prep, &cfg, 0, seed_even, None, false, true);
+            assert_eq!(seq.best_cut, par.best_cut);
+            assert_eq!(seq.best_bits, par.best_bits);
+            assert_eq!(seq.state_fingerprint, par.state_fingerprint);
+            assert!(seq.best_cut >= kw_cut_even);
+        }
+
+        let (g_odd, seed_odd, kw_cut_odd, kw_bits_odd) = find_non_certified_torus(9);
+        let vc_odd = VertexColoring::compute(&g_odd);
+        let prof_odd = GraphProfile::analyze(&g_odd, &vc_odd);
+        let mut cfg_sa = SolveConfig::auto_for(&prof_odd, true);
+        cfg_sa.kernel = KernelKind::MetropolisMsc;
+        cfg_sa.replicas = 64;
+        cfg_sa.sweeps = 8;
+        cfg_sa.warmup_sweeps = 8;
+        cfg_sa.interval = 8;
+        cfg_sa.temperature = 25.0;
+        cfg_sa.temp_final = Some(10.0);
+        cfg_sa.quench = false;
+        cfg_sa.no_rgcx = true;
+        cfg_sa.warm_start_mwpm = false;
+        cfg_sa.kw_windows = 1;
+
+        let rep_sa = run_solve_batch(
+            g_odd.clone(),
+            vc_odd.clone(),
+            prof_odd.clone(),
+            cfg_sa.clone(),
+            BatchRunOptions {
+                trials: 1,
+                seed: seed_odd,
+                cores: 1,
+                parallel_mode: ParallelMode::Inside,
+                target_cut: None,
+                stop_on_target: false,
+                emit_spins: false,
+            },
+        )
+        .unwrap();
+        let cert_sa = rep_sa.certification.as_ref().unwrap();
+        assert!(!cert_sa.certified_direct);
+        assert!(!cert_sa.kw_certified);
+        assert_eq!(rep_sa.executed_kernel, "sa-csr-scalar");
+        assert_eq!(cert_sa.kw_best_cut, Some(kw_cut_odd));
+        assert!(
+            rep_sa.best_cut >= kw_cut_odd,
+            "kernel sa-csr-scalar returned best_cut {} < kw_best_cut {}",
+            rep_sa.best_cut,
+            kw_cut_odd
+        );
+
+        let prep_sa = PreparedSolver::build(
+            g_odd,
+            vc_odd,
+            prof_odd,
+            KernelKind::MetropolisMsc,
+            None,
+        )
+        .unwrap()
+        .with_kw_seed(Some(kw_bits_odd));
+        let seq_sa = run_single_trial(&prep_sa, &cfg_sa, 0, seed_odd, None, false, false);
+        let par_sa = run_single_trial(&prep_sa, &cfg_sa, 0, seed_odd, None, false, true);
+        assert_eq!(seq_sa.best_cut, par_sa.best_cut);
+        assert_eq!(seq_sa.best_bits, par_sa.best_bits);
+        assert_eq!(seq_sa.state_fingerprint, par_sa.state_fingerprint);
+        assert!(seq_sa.best_cut >= kw_cut_odd);
+    }
+
+    #[test]
+    fn sa_quench_defers_until_final_checkpoint_with_rgcx() {
+        let (n, edges) = generate_torus_edges(TorusDim::D2, 8, 71).unwrap();
+        let g_torus = Graph::from_edges(n, edges.clone()).unwrap();
+        let fields: Vec<i32> = (0..n).map(|i| ((i as i32 % 5) - 2) * 2).collect();
+        let g_field = Graph::from_edges_and_fields(n, edges, fields).unwrap();
+
+        for (g, expected_exec) in [
+            (g_torus, "sa-msc-64way"),
+            (g_field, "sa-csr-scalar"),
+        ] {
+            let vc = VertexColoring::compute(&g);
+            let prof = GraphProfile::analyze(&g, &vc);
+            let prep = PreparedSolver::build(
+                g.clone(),
+                vc,
+                prof,
+                KernelKind::MetropolisMsc,
+                None,
+            )
+            .unwrap();
+            let base_cfg = SolveConfig {
+                kernel: KernelKind::MetropolisMsc,
+                replicas: 64,
+                sweeps: 128,
+                warmup_sweeps: 32,
+                interval: 32,
+                alpha_deg: 1.5,
+                temperature: 6.0,
+                temp_final: Some(0.3),
+                quench: false,
+                no_rgcx: false,
+                s3_random_cuts: 4,
+                pair_schedule: PairSchedule::Butterfly2,
+                certify_torus: false,
+                certify_attempts: 1,
+                warm_start_mwpm: false,
+                warm_start_jitter_deg: 15.0,
+                warm_start_random_frac: 0.5,
+                kw_windows: 0,
+            };
+            assert_eq!(prep.executed_kernel_name(&base_cfg), expected_exec);
+            let mut quench_cfg = base_cfg.clone();
+            quench_cfg.quench = true;
+
+            let r_no_q = run_single_trial(&prep, &base_cfg, 0, 19, None, false, false);
+            let r_q = run_single_trial(&prep, &quench_cfg, 0, 19, None, false, false);
+            assert_eq!(r_no_q.checkpoints.len(), 4);
+            assert_eq!(r_q.checkpoints.len(), 4);
+            for c in 0..3 {
+                assert_eq!(r_no_q.checkpoints[c].sweep, r_q.checkpoints[c].sweep);
+                assert_eq!(
+                    r_no_q.checkpoints[c].best_cut_post_dynamics,
+                    r_q.checkpoints[c].best_cut_post_dynamics
+                );
+                assert_eq!(
+                    r_no_q.checkpoints[c].best_cut_post_rgcx,
+                    r_q.checkpoints[c].best_cut_post_rgcx
+                );
+            }
+            assert!(r_q.best_cut >= r_no_q.best_cut);
+            let base_e = g.ising_energy_from_objective(g.calculate_cut_bits(&r_q.best_bits));
+            let mut trial = r_q.best_bits.clone();
+            for u in 0..g.num_nodes() {
+                trial[u >> 6] ^= 1u64 << (u & 63);
+                let flipped_e = g.ising_energy_from_objective(g.calculate_cut_bits(&trial));
+                assert!(flipped_e >= base_e);
+                trial[u >> 6] ^= 1u64 << (u & 63);
             }
         }
     }

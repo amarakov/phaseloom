@@ -137,6 +137,14 @@ struct CertifyOutput {
     kw_window_records: Vec<KwWindowRecord>,
 }
 
+fn format_alpha_deg(alpha_deg: f64) -> String {
+    if alpha_deg.abs() >= 0.01 {
+        format!("{:.2}deg", alpha_deg)
+    } else {
+        format!("{:.3e}deg", alpha_deg)
+    }
+}
+
 fn run() -> Result<(), String> {
     let cli = Cli::parse();
     match cli.command {
@@ -255,7 +263,7 @@ fn run() -> Result<(), String> {
                     format!("T={:.3}{}", report.config.temperature, q)
                 }
             } else {
-                format!("alpha={:.2}deg", report.config.alpha_deg)
+                format!("alpha={}", format_alpha_deg(report.config.alpha_deg))
             };
             let sched_label = if report.config.no_rgcx {
                 "none"
@@ -545,5 +553,18 @@ fn main() -> ExitCode {
             eprintln!("error: {}", e);
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_alpha_deg;
+
+    #[test]
+    fn format_alpha_deg_uses_scientific_below_one_hundredth() {
+        assert_eq!(format_alpha_deg(1.5), "1.50deg");
+        assert_eq!(format_alpha_deg(0.01), "0.01deg");
+        assert_eq!(format_alpha_deg(1.2e-5), "1.200e-5deg");
+        assert_eq!(format_alpha_deg(0.002), "2.000e-3deg");
     }
 }

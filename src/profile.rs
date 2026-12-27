@@ -352,11 +352,46 @@ impl SolveConfig {
                         warm_start_random_frac: 0.50,
                         kw_windows: 0,
                     }
+                } else if profile.mean_degree >= 10.0 || profile.vertex_colors >= 8 {
+                    let mut alpha_deg = 1.5 / char_scale;
+                    if max_w > 0 {
+                        alpha_deg = alpha_deg.min(4.0 / (max_w as f64));
+                    }
+                    if max_h > 0 {
+                        alpha_deg = alpha_deg.min(30.0 / (max_h as f64));
+                    }
+                    Self {
+                        kernel: KernelKind::S1,
+                        replicas: 64,
+                        sweeps: 2048,
+                        warmup_sweeps: 256,
+                        interval: 64,
+                        alpha_deg,
+                        temperature: auto_temp,
+                        temp_final: None,
+                        quench: false,
+                        no_rgcx: false,
+                        s3_random_cuts: 4,
+                        pair_schedule: PairSchedule::Butterfly2,
+                        certify_torus: false,
+                        certify_attempts: 1,
+                        warm_start_mwpm: false,
+                        warm_start_jitter_deg: 15.0,
+                        warm_start_random_frac: 0.50,
+                        kw_windows: 0,
+                    }
                 } else {
                     let alpha_deg = if max_coeff <= 4 {
                         0.5
                     } else {
-                        2.0 / (max_coeff as f64)
+                        let mut a = 2.0 / char_scale;
+                        if max_w > 0 {
+                            a = a.min(4.0 / (max_w as f64));
+                        }
+                        if max_h > 0 {
+                            a = a.min(30.0 / (max_h as f64));
+                        }
+                        a
                     };
                     Self {
                         kernel: KernelKind::S3,
@@ -380,26 +415,36 @@ impl SolveConfig {
                     }
                 }
             }
-            TopologyClass::GeneralSparse => Self {
-                kernel: KernelKind::S1,
-                replicas: 64,
-                sweeps: 2048,
-                warmup_sweeps: 256,
-                interval: 64,
-                alpha_deg: 1.5,
-                temperature: auto_temp,
-                temp_final: None,
-                quench: false,
-                no_rgcx: false,
-                s3_random_cuts: 4,
-                pair_schedule: PairSchedule::Butterfly2,
-                certify_torus: false,
-                certify_attempts: 1,
-                warm_start_mwpm: false,
-                warm_start_jitter_deg: 15.0,
-                warm_start_random_frac: 0.50,
-                kw_windows: 0,
-            },
+            TopologyClass::GeneralSparse => {
+                let max_w = profile
+                    .weight_min
+                    .unsigned_abs()
+                    .max(profile.weight_max.unsigned_abs());
+                let mut alpha_deg = 1.5 / char_scale;
+                if max_w > 0 {
+                    alpha_deg = alpha_deg.min(4.0 / (max_w as f64));
+                }
+                Self {
+                    kernel: KernelKind::S1,
+                    replicas: 64,
+                    sweeps: 2048,
+                    warmup_sweeps: 256,
+                    interval: 64,
+                    alpha_deg,
+                    temperature: auto_temp,
+                    temp_final: None,
+                    quench: false,
+                    no_rgcx: false,
+                    s3_random_cuts: 4,
+                    pair_schedule: PairSchedule::Butterfly2,
+                    certify_torus: false,
+                    certify_attempts: 1,
+                    warm_start_mwpm: false,
+                    warm_start_jitter_deg: 15.0,
+                    warm_start_random_frac: 0.50,
+                    kw_windows: 0,
+                }
+            }
         }
     }
 
@@ -582,5 +627,73 @@ mod tests {
         let ct = SolveConfig::auto_for(&pt, true);
         assert!((pt.mean_abs_weight - 1.0).abs() < 1e-12);
         assert!((ct.temperature - 0.46).abs() < 1e-12);
+    }
+
+    #[test]
+    fn auto_alpha_scales_for_general_sparse_and_high_degree_field_ising() {
+        let mut edges_pm1 = Vec::new();
+        for i in 0..12u32 {
+            for j in (i + 1)..12u32 {
+                edges_pm1.push((i, j, if (i + j) % 2 == 0 { 1 } else { -1 }));
+            }
+        }
+        let g_pm1 = Graph::from_edges(12, edges_pm1).unwrap();
+        let vc_pm1 = VertexColoring::compute(&g_pm1);
+        let p_pm1 = GraphProfile::analyze(&g_pm1, &vc_pm1);
+        assert_eq!(p_pm1.topology, TopologyClass::GeneralSparse);
+        let c_pm1 = SolveConfig::auto_for(&p_pm1, false);
+        assert_eq!(c_pm1.kernel, KernelKind::S1);
+        assert!((c_pm1.alpha_deg - 1.5).abs() < 1e-12);
+
+        let mut edges_heavy = Vec::new();
+        for i in 0..12u32 {
+            for j in (i + 1)..12u32 {
+                let w = if i == 0 && j == 1 {
+                    200_000
+                } else if (i + j) % 2 == 0 {
+                    1_000
+                } else {
+                    -1_000
+                };
+                edges_heavy.push((i, j, w));
+            }
+        }
+        let g_heavy = Graph::from_edges(12, edges_heavy).unwrap();
+        let vc_heavy = VertexColoring::compute(&g_heavy);
+        let p_heavy = GraphProfile::analyze(&g_heavy, &vc_heavy);
+        assert_eq!(p_heavy.topology, TopologyClass::GeneralSparse);
+        let c_heavy = SolveConfig::auto_for(&p_heavy, false);
+        assert_eq!(c_heavy.kernel, KernelKind::S1);
+        assert!((c_heavy.alpha_deg - (4.0 / 200_000.0)).abs() < 1e-12);
+
+        let mut edges_velox = Vec::new();
+        for i in 0..16u32 {
+            for j in (i + 1)..16u32 {
+                let w = if (i + j) % 3 == 0 {
+                    250_000
+                } else if (i + j) % 3 == 1 {
+                    -125_000
+                } else {
+                    62_500
+                };
+                edges_velox.push((i, j, w));
+            }
+        }
+        let fields_velox: Vec<i32> = (0..16)
+            .map(|i| if i % 2 == 0 { 2_250_000 } else { -2_250_000 })
+            .collect();
+        let g_velox = Graph::from_edges_and_fields(16, edges_velox, fields_velox).unwrap();
+        let vc_velox = VertexColoring::compute(&g_velox);
+        let p_velox = GraphProfile::analyze(&g_velox, &vc_velox);
+        assert_eq!(p_velox.topology, TopologyClass::FieldIsing);
+        assert!(p_velox.mean_degree >= 10.0);
+        let c_velox = SolveConfig::auto_for(&p_velox, false);
+        assert_eq!(c_velox.kernel, KernelKind::S1);
+        assert_eq!(c_velox.replicas, 64);
+        assert_eq!(c_velox.sweeps, 2048);
+        let expected_velox_alpha = (1.5 / p_velox.mean_abs_weight)
+            .min(4.0 / 250_000.0)
+            .min(30.0 / 2_250_000.0);
+        assert!((c_velox.alpha_deg - expected_velox_alpha).abs() < 1e-12);
     }
 }
