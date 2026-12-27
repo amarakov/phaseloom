@@ -30,7 +30,7 @@
     },
     {
       "id": "v0.2-native-linear-field-h-i",
-      "status": "queued_immediately_after_v0.1",
+      "status": "implemented_ready_for_benchmark",
       "description": "native_linear_field_h_i_in_checkerboard_s1_s3_and_lemma1_exact_butterfly2_rgcx_without_ghost_hub",
       "target_regime": "np_hard_2d_ea_with_field_non_submodular_grid_mrfs_and_hardware_lattices",
       "excluded_traps": [
@@ -85,7 +85,7 @@
     },
     {
       "id": "v0.3-certified-kw-planar-window-hybrid",
-      "status": "queued",
+      "status": "implemented_ready_for_benchmark",
       "description": "1_torus_fusion_blossom_upper_bound_U_plus_2_to_4_shifted_Khoshbakht_Weigel_L_minus_2_planar_MWPM_windows",
       "target_regime": "2d_zero_field_tori_L_200_to_L_1000_250k_to_1M_spins",
       "expected_scaling": "O(N^1.2_to_N^1.67)_with_exact_U_certification",

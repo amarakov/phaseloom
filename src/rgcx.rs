@@ -372,7 +372,8 @@ pub fn pair_exchange<C: ContinuousReplica>(
                     ws.cluster[0] = start as u32;
                     let mut head = 0usize;
                     let mut tail = 1usize;
-                    let mut delta = 0i64;
+                    let mut delta_pair = 0i64;
+                    let mut delta_field = 0i64;
 
                     while head < tail {
                         let i = ws.cluster[head] as usize;
@@ -380,7 +381,7 @@ pub fn pair_exchange<C: ContinuousReplica>(
                         let si = (t.bits[i >> 6] >> (i & 63)) & 1;
                         if !fields.is_empty() {
                             let h_i = i64::from(fields[i]);
-                            delta += if si == 0 { h_i << 1 } else { -(h_i << 1) };
+                            delta_field += if si != 0 { h_i << 1 } else { -(h_i << 1) };
                         }
                         let lo = offsets[i] as usize;
                         let hi = offsets[i + 1] as usize;
@@ -397,10 +398,16 @@ pub fn pair_exchange<C: ContinuousReplica>(
                             } else {
                                 let sj = (t.bits[j >> 6] >> (j & 63)) & 1;
                                 let w_ij = i64::from(nbr_w[e]);
-                                delta += if si == sj { w_ij } else { -w_ij };
+                                delta_pair += if si == sj { w_ij } else { -w_ij };
                             }
                         }
                     }
+
+                    let delta = if fields.is_empty() {
+                        delta_pair
+                    } else {
+                        (delta_pair << 1) + delta_field
+                    };
 
                     num_clusters += 1;
                     if delta > 0 {
@@ -951,6 +958,8 @@ mod tests {
         let mut saw_large_disagreement = false;
         for i in 0..8 {
             let before_sum = reps[2 * i].cut + reps[2 * i + 1].cut;
+            let before_e_sum = g.ising_energy_from_objective(reps[2 * i].cut)
+                + g.ising_energy_from_objective(reps[2 * i + 1].cut);
             let before_max = reps[2 * i].cut.max(reps[2 * i + 1].cut);
             let (left, right) = reps.split_at_mut(2 * i + 1);
             let ps = pair_exchange(&g, &mut ws, &mut left[2 * i], &mut right[0]);
@@ -969,6 +978,10 @@ mod tests {
             assert_eq!(left[2 * i].cut, obj_a);
             assert_eq!(right[0].cut, obj_b);
             assert_eq!(obj_a + obj_b, before_sum);
+            assert_eq!(
+                g.ising_energy_from_objective(obj_a) + g.ising_energy_from_objective(obj_b),
+                before_e_sum
+            );
             assert!(obj_a.max(obj_b) >= before_max);
             assert_eq!(obj_a.max(obj_b) - before_max, ps.cut_gain);
 

@@ -633,7 +633,7 @@ impl<V: VecF64> S3State<V> {
                             if has_fields {
                                 let h = fields[ui];
                                 if h != 0 {
-                                    let f_coeff = V::splat(2.0 * (h as f64));
+                                    let f_coeff = V::splat(-(h as f64));
                                     accumulate_unit_tangent(
                                         &mut vel, &pi, &e0, f_coeff, one, zero, eps_sq,
                                     );
@@ -1119,15 +1119,15 @@ mod tests {
         st_pos.pack_from(&[&init, &init]);
         st_neg.pack_from(&[&init, &init]);
 
-        st_pos.step_sweeps(&s3_pos, 5, 5.0_f64.to_radians());
-        st_neg.step_sweeps(&s3_neg, 5, 5.0_f64.to_radians());
+        st_pos.step_sweeps(&s3_pos, 10, 5.0_f64.to_radians());
+        st_neg.step_sweeps(&s3_neg, 10, 5.0_f64.to_radians());
 
         let mut out_pos = vec![[0.0; 4]; 1];
         let mut out_neg = vec![[0.0; 4]; 1];
         st_pos.unpack_into(&mut [&mut out_pos]);
         st_neg.unpack_into(&mut [&mut out_neg]);
-        assert!(out_pos[0][0] > 0.5);
-        assert!(out_neg[0][0] < -0.5);
+        assert!(out_pos[0][0] < -0.5);
+        assert!(out_neg[0][0] > 0.5);
 
         let mut rep_pos = RgcxReplica::new(vec![0u64; 1], 0, S3ReplicaF64(out_pos.clone()));
         let mut rng = ChaCha8Rng::seed_from_u64(17);
@@ -1135,28 +1135,25 @@ mod tests {
         align_and_binarize_s3_emergent_plane(&g_pos, &mut rep_pos, 4, &mut rng, &mut scratch);
         assert_eq!(rep_pos.cont.0, out_pos);
         assert_eq!(rep_pos.cut, 1);
-        assert_eq!(rep_pos.bits[0] & 1, 1);
+        assert_eq!(g_pos.ising_energy_from_objective(rep_pos.cut), -1);
+        assert_eq!(rep_pos.bits[0] & 1, 0);
 
         let mut rep_neg = RgcxReplica::new(vec![0u64; 1], 0, S3ReplicaF64(out_neg.clone()));
         align_and_binarize_s3_emergent_plane(&g_neg, &mut rep_neg, 4, &mut rng, &mut scratch);
         assert_eq!(rep_neg.cont.0, out_neg);
         assert_eq!(rep_neg.cut, 1);
-        assert_eq!(rep_neg.bits[0] & 1, 0);
+        assert_eq!(g_neg.ising_energy_from_objective(rep_neg.cut), -1);
+        assert_eq!(rep_neg.bits[0] & 1, 1);
 
-        let g_tie = Graph::from_edges_and_fields(
-            3,
-            vec![(0, 1, 1), (0, 2, 1)],
-            vec![1, 0, 0],
-        )
-        .unwrap();
+        let g_tie = Graph::from_edges_and_fields(2, vec![(0, 1, 1)], vec![-1, 0]).unwrap();
         let s3_tie = S3ColorGraph::from_graph(&g_tie, &VertexColoring::compute(&g_tie));
         let p0 = [0.6_f64, 0.8, 0.0, 0.0];
         let e0 = [1.0_f64, 0.0, 0.0, 0.0];
-        let mut st_tie = S3StateF64::new(3, &[3, 4]);
-        let init_tie = [p0, e0, e0];
+        let mut st_tie = S3StateF64::new(2, &[3, 4]);
+        let init_tie = [p0, e0];
         st_tie.pack_from(&[&init_tie, &init_tie]);
         st_tie.step_sweeps(&s3_tie, 1, 10.0_f64.to_radians());
-        let mut out_tie = vec![[0.0; 4]; 3];
+        let mut out_tie = vec![[0.0; 4]; 2];
         st_tie.unpack_into(&mut [&mut out_tie]);
         for (&a, &b) in out_tie[0].iter().zip(p0.iter()) {
             assert!((a - b).abs() < 1e-12);

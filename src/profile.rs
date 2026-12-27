@@ -163,6 +163,8 @@ pub struct SolveConfig {
     pub warm_start_mwpm: bool,
     pub warm_start_jitter_deg: f64,
     pub warm_start_random_frac: f64,
+    #[serde(default)]
+    pub kw_windows: usize,
 }
 
 impl SolveConfig {
@@ -194,6 +196,7 @@ impl SolveConfig {
                         warm_start_mwpm: true,
                         warm_start_jitter_deg: 15.0,
                         warm_start_random_frac: 0.50,
+                        kw_windows: 0,
                     }
                 } else {
                     Self {
@@ -211,6 +214,7 @@ impl SolveConfig {
                         warm_start_mwpm: false,
                         warm_start_jitter_deg: 15.0,
                         warm_start_random_frac: 0.50,
+                        kw_windows: 0,
                     }
                 }
             }
@@ -239,6 +243,7 @@ impl SolveConfig {
                     warm_start_mwpm: false,
                     warm_start_jitter_deg: 15.0,
                     warm_start_random_frac: 0.50,
+                    kw_windows: 0,
                 }
             }
             TopologyClass::Bipartite3D => Self {
@@ -256,18 +261,18 @@ impl SolveConfig {
                 warm_start_mwpm: false,
                 warm_start_jitter_deg: 15.0,
                 warm_start_random_frac: 0.50,
+                kw_windows: 0,
             },
             TopologyClass::FieldIsing => {
                 let max_w = profile
                     .weight_min
                     .unsigned_abs()
                     .max(profile.weight_max.unsigned_abs());
-                let max_h2 = profile
+                let max_h = profile
                     .field_min
                     .unsigned_abs()
-                    .max(profile.field_max.unsigned_abs())
-                    .saturating_mul(2);
-                let max_coeff = max_w.max(max_h2).max(1);
+                    .max(profile.field_max.unsigned_abs());
+                let max_coeff = max_w.max(max_h).max(1);
                 if profile.unit_weights && max_coeff <= 4 {
                     Self {
                         kernel: KernelKind::S1,
@@ -284,6 +289,7 @@ impl SolveConfig {
                         warm_start_mwpm: false,
                         warm_start_jitter_deg: 15.0,
                         warm_start_random_frac: 0.50,
+                        kw_windows: 0,
                     }
                 } else {
                     let alpha_deg = if max_coeff <= 4 {
@@ -306,6 +312,7 @@ impl SolveConfig {
                         warm_start_mwpm: false,
                         warm_start_jitter_deg: 15.0,
                         warm_start_random_frac: 0.50,
+                        kw_windows: 0,
                     }
                 }
             }
@@ -324,6 +331,7 @@ impl SolveConfig {
                 warm_start_mwpm: false,
                 warm_start_jitter_deg: 15.0,
                 warm_start_random_frac: 0.50,
+                kw_windows: 0,
             },
         }
     }

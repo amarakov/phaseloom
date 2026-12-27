@@ -164,7 +164,7 @@ impl S1ColorGraph {
                         .field_min()
                         .unsigned_abs()
                         .max(graph.field_max().unsigned_abs());
-                    let small_coeffs = graph.weights_fit_i8() && max_abs_field <= 63;
+                    let small_coeffs = graph.weights_fit_i8() && max_abs_field <= 127;
                     S1ColorStorage::CsrFieldI32 {
                         colors: coloring.colors().to_vec(),
                         offsets: offsets.clone(),
@@ -471,10 +471,9 @@ fn color_step_csr_field_i32_w8(
         if has_fields {
             let h = i64::from(fields[i]);
             if h != 0 {
-                let two_h = h << 1;
                 for lane in 0..8 {
                     let diff = 0u16.wrapping_sub(pi[lane]);
-                    force[lane] += if (diff as i16) < 0 { -two_h } else { two_h };
+                    force[lane] += if (diff as i16) < 0 { h } else { -h };
                 }
             }
         }
@@ -1241,7 +1240,8 @@ mod tests {
             .unwrap();
         let obj_pos = st_pos.unpack_and_binarize_pinned_axis(&g_pos, &mut pp_arr, &mut bp_arr);
         assert_eq!(obj_pos, [1; 8]);
-        assert!(s1_pinned_bit_is_pos(p_pos[0][0]));
+        assert_eq!(g_pos.ising_energy_from_objective(obj_pos[0]), -1);
+        assert!(!s1_pinned_bit_is_pos(p_pos[0][0]));
 
         let mut p_neg = vec![vec![0u16; 1]; 8];
         let mut b_neg = vec![vec![0u64; 1]; 8];
@@ -1259,43 +1259,43 @@ mod tests {
             .unwrap();
         let obj_neg = st_neg.unpack_and_binarize_pinned_axis(&g_neg, &mut pn_arr, &mut bn_arr);
         assert_eq!(obj_neg, [1; 8]);
-        assert!(!s1_pinned_bit_is_pos(p_neg[0][0]));
+        assert_eq!(g_neg.ising_energy_from_objective(obj_neg[0]), -1);
+        assert!(s1_pinned_bit_is_pos(p_neg[0][0]));
 
-        let g_tie = Graph::from_edges_and_fields(
-            3,
-            vec![(0, 1, 1), (0, 2, 1)],
-            vec![1, 0, 0],
-        )
-        .unwrap();
+        let g_tie = Graph::from_edges_and_fields(2, vec![(0, 1, 1)], vec![-1, 0]).unwrap();
+        assert_eq!(g_tie.ising_energy_from_objective(g_tie.calculate_cut_bits(&[0b11])), 0);
+        assert_eq!(g_tie.ising_energy_from_objective(g_tie.calculate_cut_bits(&[0b10])), 0);
         let s1_tie = S1ColorGraph::from_graph(&g_tie, &VertexColoring::compute(&g_tie));
-        let init_tie = [5_000u16, 0u16, 0u16];
-        let mut st_tie = S1StateW8::new(3, &[1; 8]);
-        st_tie.pack_from(&[&init_tie[..]; 8]);
-        let before = st_tie.phases[0].0;
-        let step_u16 = rad_to_u16(alpha);
-        if let S1ColorStorage::CsrFieldI32 {
-            offsets,
-            nbr_idx,
-            nbr_w,
-            fields,
-            ..
-        } = &s1_tie.storage
-        {
-            color_step_csr_field_i32_w8(
-                &mut st_tie.phases,
-                &[0],
+        for p0_init in [5_000u16, 60_000u16] {
+            let init_tie = [p0_init, 0u16];
+            let mut st_tie = S1StateW8::new(2, &[1; 8]);
+            st_tie.pack_from(&[&init_tie[..]; 8]);
+            let before = st_tie.phases[0].0;
+            let step_u16 = rad_to_u16(alpha);
+            if let S1ColorStorage::CsrFieldI32 {
                 offsets,
                 nbr_idx,
                 nbr_w,
                 fields,
-                step_u16,
-                alpha * RAD_TO_U16,
-                true,
-            );
-        } else {
-            panic!("expected CsrFieldI32 storage for field graph");
+                ..
+            } = &s1_tie.storage
+            {
+                color_step_csr_field_i32_w8(
+                    &mut st_tie.phases,
+                    &[0],
+                    offsets,
+                    nbr_idx,
+                    nbr_w,
+                    fields,
+                    step_u16,
+                    alpha * RAD_TO_U16,
+                    true,
+                );
+            } else {
+                panic!("expected CsrFieldI32 storage for field graph");
+            }
+            assert_eq!(st_tie.phases[0].0, before);
         }
-        assert_eq!(st_tie.phases[0].0, before);
     }
 
     #[test]

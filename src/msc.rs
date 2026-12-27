@@ -929,17 +929,19 @@ impl GeneralMetropolisGraph {
                     let si = (bits[i >> 6] >> (i & 63)) & 1;
                     let lo = self.offsets[i] as usize;
                     let hi = self.offsets[i + 1] as usize;
-                    let mut g = 0i64;
+                    let mut g_pair = 0i64;
                     for e in lo..hi {
                         let j = self.nbr_idx[e] as usize;
                         let sj = (bits[j >> 6] >> (j & 63)) & 1;
                         let w = i64::from(self.nbr_w[e]);
-                        g += if si == sj { w } else { -w };
+                        g_pair += if si == sj { w } else { -w };
                     }
-                    if has_fields {
+                    let g = if has_fields {
                         let h = i64::from(self.fields[i]);
-                        g += if si == 0 { h << 1 } else { -(h << 1) };
-                    }
+                        (g_pair << 1) + if si != 0 { h << 1 } else { -(h << 1) }
+                    } else {
+                        g_pair
+                    };
                     let accept = if g >= 0 {
                         true
                     } else if temp > 0.0 && (g as f64) >= reject_cutoff {

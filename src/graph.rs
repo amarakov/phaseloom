@@ -366,7 +366,11 @@ impl Graph {
 
     #[inline]
     pub fn ising_energy_from_objective(&self, objective: i64) -> i64 {
-        self.total_edge_weight - 2 * objective
+        if self.fields.is_empty() {
+            self.total_edge_weight - 2 * objective
+        } else {
+            self.total_edge_weight - objective
+        }
     }
 
     pub fn calculate_cut_bits(&self, bits: &[u64]) -> i64 {
@@ -376,29 +380,32 @@ impl Graph {
             bits.len(),
             self.num_words
         );
-        let mut obj = 0i64;
+        let mut pair_cut = 0i64;
         for &(u, v, w) in &self.edges {
             let ui = u as usize;
             let vi = v as usize;
             let su = (bits[ui >> 6] >> (ui & 63)) & 1;
             let sv = (bits[vi >> 6] >> (vi & 63)) & 1;
             if su != sv {
-                obj += i64::from(w);
+                pair_cut += i64::from(w);
             }
         }
-        if !self.fields.is_empty() {
+        if self.fields.is_empty() {
+            pair_cut
+        } else {
+            let mut obj = pair_cut << 1;
             for (i, &h) in self.fields.iter().enumerate() {
                 if h != 0 {
                     let si = (bits[i >> 6] >> (i & 63)) & 1;
                     obj += if si != 0 {
-                        i64::from(h)
-                    } else {
                         -i64::from(h)
+                    } else {
+                        i64::from(h)
                     };
                 }
             }
+            obj
         }
-        obj
     }
 }
 
@@ -927,11 +934,14 @@ mod tests {
         assert_eq!(gf.field_at(2), 0);
         assert_eq!(gf.field_min(), -200);
         assert_eq!(gf.field_max(), 0);
-        assert_eq!(gf.calculate_cut_bits(&[0b001]), 1000 + 200);
-        assert_eq!(gf.calculate_cut_bits(&[0b010]), 1000 - 200);
-        assert_eq!(gf.calculate_cut_bits(&[0b000]), 200);
-        assert_eq!(gf.calculate_cut_bits(&[0b011]), -200);
-        assert_eq!(gf.ising_energy_from_objective(gf.calculate_cut_bits(&[0b001])), 1000 - 2 * 1200);
+        assert_eq!(gf.calculate_cut_bits(&[0b001]), 2 * 1000 - 200);
+        assert_eq!(gf.calculate_cut_bits(&[0b010]), 2 * 1000 + 200);
+        assert_eq!(gf.calculate_cut_bits(&[0b000]), -200);
+        assert_eq!(gf.calculate_cut_bits(&[0b011]), 200);
+        assert_eq!(gf.ising_energy_from_objective(gf.calculate_cut_bits(&[0b001])), -800);
+        assert_eq!(gf.ising_energy_from_objective(gf.calculate_cut_bits(&[0b010])), -1200);
+        assert_eq!(gf.ising_energy_from_objective(gf.calculate_cut_bits(&[0b000])), 1200);
+        assert_eq!(gf.ising_energy_from_objective(gf.calculate_cut_bits(&[0b011])), 800);
 
         let dup = "3 2\n1 2 1\n2 1 -1\n";
         assert!(load_gset_reader(Cursor::new(dup), "dup").is_err());
