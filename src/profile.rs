@@ -152,6 +152,8 @@ pub struct SolveConfig {
     pub warm_start_mwpm: bool,
     pub warm_start_jitter_deg: f64,
     pub warm_start_random_frac: f64,
+    #[serde(default)]
+    pub kw_windows: usize,
 }
 
 impl SolveConfig {
@@ -183,6 +185,7 @@ impl SolveConfig {
                         warm_start_mwpm: true,
                         warm_start_jitter_deg: 15.0,
                         warm_start_random_frac: 0.50,
+                        kw_windows: 0,
                     }
                 } else {
                     Self {
@@ -200,6 +203,7 @@ impl SolveConfig {
                         warm_start_mwpm: false,
                         warm_start_jitter_deg: 15.0,
                         warm_start_random_frac: 0.50,
+                        kw_windows: 0,
                     }
                 }
             }
@@ -218,6 +222,7 @@ impl SolveConfig {
                 warm_start_mwpm: false,
                 warm_start_jitter_deg: 15.0,
                 warm_start_random_frac: 0.50,
+                kw_windows: 0,
             },
             TopologyClass::Bipartite3D => Self {
                 kernel: KernelKind::S1,
@@ -234,6 +239,7 @@ impl SolveConfig {
                 warm_start_mwpm: false,
                 warm_start_jitter_deg: 15.0,
                 warm_start_random_frac: 0.50,
+                kw_windows: 0,
             },
             TopologyClass::GeneralSparse => Self {
                 kernel: KernelKind::S1,
@@ -250,6 +256,7 @@ impl SolveConfig {
                 warm_start_mwpm: false,
                 warm_start_jitter_deg: 15.0,
                 warm_start_random_frac: 0.50,
+                kw_windows: 0,
             },
         }
     }

@@ -1,5 +1,6 @@
 use clap::{Parser, Subcommand};
 use phaseloom::graph::{load_gset_file, write_torus_gset, TorusDim, VertexColoring};
+use phaseloom::kw_window::{solve_kw_from_repair, KwWindowRecord};
 use phaseloom::profile::{GraphProfile, KernelKind, ParallelMode, SolveConfig};
 use phaseloom::rgcx::PairSchedule;
 use phaseloom::solver::{run_solve_batch, BatchRunOptions};
@@ -55,6 +56,8 @@ struct SolveArgs {
     stop_on_target: bool,
     #[arg(long, help = "Certifier tie-break attempts on 2D signed torus")]
     certify_attempts: Option<usize>,
+    #[arg(long, default_value_t = 0, help = "Khoshbakht-Weigel (W-2)x(H-2) planar MWPM windows after torus certifier")]
+    kw_windows: usize,
     #[arg(long, help = "Write full JSON solve report to PATH")]
     json_out: Option<PathBuf>,
 }
@@ -80,6 +83,8 @@ enum Commands {
         attempts: usize,
         #[arg(long, default_value_t = 0, help = "Random seed for attempts > 0")]
         seed: u64,
+        #[arg(long, default_value_t = 0, help = "Khoshbakht-Weigel (W-2)x(H-2) planar MWPM windows after torus certifier")]
+        kw_windows: usize,
         #[arg(long, default_value_t = false, help = "Emit machine-readable JSON")]
         json: bool,
     },
@@ -114,6 +119,14 @@ struct CertifyOutput {
     first_feasible_try: Option<usize>,
     certified_direct: bool,
     winding: Option<[bool; 2]>,
+    kw_windows_requested: usize,
+    kw_windows_run: usize,
+    kw_time_s: f64,
+    kw_init_cut: Option<i64>,
+    kw_best_cut: Option<i64>,
+    certified_optimal: bool,
+    optimality_gap: Option<i64>,
+    kw_window_records: Vec<KwWindowRecord>,
 }
 
 fn run() -> Result<(), String> {
@@ -139,6 +152,7 @@ fn run() -> Result<(), String> {
                 target,
                 stop_on_target,
                 certify_attempts,
+                kw_windows,
                 json_out,
             } = *args;
             let graph = load_gset_file(&path)?;
@@ -186,6 +200,7 @@ fn run() -> Result<(), String> {
             if let Some(att) = certify_attempts {
                 cfg.certify_attempts = att;
             }
+            cfg.kw_windows = kw_windows;
             cfg.pair_schedule = PairSchedule::parse(&pair_schedule)?;
 
             let pmode = ParallelMode::parse(&parallel_mode)?;
@@ -226,9 +241,12 @@ fn run() -> Result<(), String> {
                     report.config.pair_schedule.as_str(),
                 );
                 println!(
-                    "cert=U:{} direct={} optimal={} gap={:?} cert_s={:.4} ws={} hits={}/{} best={} mean={:.2} mean_trial_s={:.4} batch_s={:.4}",
+                    "cert=U:{} direct={} kw={}/{} kw_s={:.4} optimal={} gap={:?} cert_s={:.4} ws={} hits={}/{} best={} mean={:.2} mean_trial_s={:.4} batch_s={:.4}",
                     cert.upper_bound.unwrap_or(0),
                     cert.certified_direct,
+                    cert.kw_windows_run,
+                    cert.kw_windows_requested,
+                    cert.kw_time_s,
                     cert.certified_optimal,
                     cert.optimality_gap,
                     cert.certify_time_s,
@@ -333,6 +351,7 @@ fn run() -> Result<(), String> {
             path,
             attempts,
             seed,
+            kw_windows,
             json,
         } => {
             let graph = load_gset_file(&path)?;
@@ -340,18 +359,54 @@ fn run() -> Result<(), String> {
             let res = certify_torus_graph(&graph, attempts, seed, true)?;
             let dt = t0.elapsed().as_secs_f64();
             let out = match res {
-                Some((dec, repair)) => CertifyOutput {
-                    supported_torus: true,
-                    certify_time_s: dt,
-                    width: Some(dec.width),
-                    height: Some(dec.height),
-                    odd_faces: Some(dec.odd_faces),
-                    upper_bound: Some(dec.upper_bound),
-                    attempts_run: dec.attempts.len(),
-                    first_feasible_try: dec.first_feasible_try,
-                    certified_direct: dec.first_witness.is_some(),
-                    winding: Some(repair.winding),
-                },
+                Some((dec, repair)) => {
+                    let direct = dec.first_witness.is_some();
+                    let u = dec.upper_bound;
+                    if !direct && kw_windows > 0 && dec.width >= 4 && dec.height >= 4 {
+                        let kw = solve_kw_from_repair(&graph, &repair, kw_windows)?;
+                        CertifyOutput {
+                            supported_torus: true,
+                            certify_time_s: dt,
+                            width: Some(dec.width),
+                            height: Some(dec.height),
+                            odd_faces: Some(dec.odd_faces),
+                            upper_bound: Some(u),
+                            attempts_run: dec.attempts.len(),
+                            first_feasible_try: dec.first_feasible_try,
+                            certified_direct: false,
+                            winding: Some(repair.winding),
+                            kw_windows_requested: kw_windows,
+                            kw_windows_run: kw.windows_run,
+                            kw_time_s: kw.elapsed_s,
+                            kw_init_cut: Some(kw.init_cut),
+                            kw_best_cut: Some(kw.best_cut),
+                            certified_optimal: kw.certified_optimal,
+                            optimality_gap: Some(u - kw.best_cut),
+                            kw_window_records: kw.window_records,
+                        }
+                    } else {
+                        CertifyOutput {
+                            supported_torus: true,
+                            certify_time_s: dt,
+                            width: Some(dec.width),
+                            height: Some(dec.height),
+                            odd_faces: Some(dec.odd_faces),
+                            upper_bound: Some(u),
+                            attempts_run: dec.attempts.len(),
+                            first_feasible_try: dec.first_feasible_try,
+                            certified_direct: direct,
+                            winding: Some(repair.winding),
+                            kw_windows_requested: kw_windows,
+                            kw_windows_run: 0,
+                            kw_time_s: 0.0,
+                            kw_init_cut: if direct { Some(u) } else { None },
+                            kw_best_cut: if direct { Some(u) } else { None },
+                            certified_optimal: direct,
+                            optimality_gap: if direct { Some(0) } else { None },
+                            kw_window_records: Vec::new(),
+                        }
+                    }
+                }
                 None => CertifyOutput {
                     supported_torus: false,
                     certify_time_s: dt,
@@ -363,6 +418,14 @@ fn run() -> Result<(), String> {
                     first_feasible_try: None,
                     certified_direct: false,
                     winding: None,
+                    kw_windows_requested: kw_windows,
+                    kw_windows_run: 0,
+                    kw_time_s: 0.0,
+                    kw_init_cut: None,
+                    kw_best_cut: None,
+                    certified_optimal: false,
+                    optimality_gap: None,
+                    kw_window_records: Vec::new(),
                 },
             };
             if json {
@@ -370,17 +433,39 @@ fn run() -> Result<(), String> {
                     .map_err(|e| format!("failed to serialize certify output: {}", e))?;
                 println!("{}", s);
             } else if out.supported_torus {
-                println!(
-                    "torus={}x{} odd_faces={} upper_bound={} direct={} winding={:?} attempts={} time_s={:.4}",
-                    out.width.unwrap_or(0),
-                    out.height.unwrap_or(0),
-                    out.odd_faces.unwrap_or(0),
-                    out.upper_bound.unwrap_or(0),
-                    out.certified_direct,
-                    out.winding.unwrap_or([false, false]),
-                    out.attempts_run,
-                    out.certify_time_s,
-                );
+                if kw_windows > 0 {
+                    println!(
+                        "torus={}x{} odd_faces={} upper_bound={} direct={} winding={:?} attempts={} cert_s={:.4} kw={}/{} kw_init={:?} kw_best={:?} optimal={} gap={:?} kw_s={:.4} total_s={:.4}",
+                        out.width.unwrap_or(0),
+                        out.height.unwrap_or(0),
+                        out.odd_faces.unwrap_or(0),
+                        out.upper_bound.unwrap_or(0),
+                        out.certified_direct,
+                        out.winding.unwrap_or([false, false]),
+                        out.attempts_run,
+                        out.certify_time_s,
+                        out.kw_windows_run,
+                        out.kw_windows_requested,
+                        out.kw_init_cut,
+                        out.kw_best_cut,
+                        out.certified_optimal,
+                        out.optimality_gap,
+                        out.kw_time_s,
+                        out.certify_time_s + out.kw_time_s,
+                    );
+                } else {
+                    println!(
+                        "torus={}x{} odd_faces={} upper_bound={} direct={} winding={:?} attempts={} time_s={:.4}",
+                        out.width.unwrap_or(0),
+                        out.height.unwrap_or(0),
+                        out.odd_faces.unwrap_or(0),
+                        out.upper_bound.unwrap_or(0),
+                        out.certified_direct,
+                        out.winding.unwrap_or([false, false]),
+                        out.attempts_run,
+                        out.certify_time_s,
+                    );
+                }
             } else {
                 println!("supported_torus=false time_s={:.4}", out.certify_time_s);
             }

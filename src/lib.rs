@@ -1,4 +1,5 @@
 pub mod graph;
+pub mod kw_window;
 pub mod msc;
 pub mod profile;
 pub mod rgcx;
