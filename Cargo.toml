@@ -3,6 +3,7 @@ name = "phaseloom"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.77"
+license = "MIT OR Apache-2.0"
 description = "Clean-room continuous-phase S1/S3 vertex Gauss-Seidel, Butterfly2 RGCX, 64-way MSC Metropolis, and fusion-blossom 2D torus certifier for MaxCut"
 
 [lib]

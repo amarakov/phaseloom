@@ -237,8 +237,8 @@ fn enforce_zero_comments_zero_local_paths_and_clean_room_boundary() {
     }
 
     assert!(!manifest_dir.join("LICENSE").exists());
-    assert!(!manifest_dir.join("LICENSE-MIT").exists());
-    assert!(!manifest_dir.join("LICENSE-APACHE").exists());
+    assert!(manifest_dir.join("LICENSE-MIT").exists());
+    assert!(manifest_dir.join("LICENSE-APACHE").exists());
 
     let forbidden_user_path = concat!("/", "Users/", "amarakov");
     let forbidden_tmp_path = concat!("/", "private/", "tmp");
