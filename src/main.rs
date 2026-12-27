@@ -38,8 +38,14 @@ struct SolveArgs {
     warmup: Option<usize>,
     #[arg(long, help = "Fixed step angle alpha in degrees")]
     alpha: Option<f64>,
-    #[arg(short = 'T', long, help = "Fixed temperature T for metropolis-msc")]
+    #[arg(short = 'T', long, help = "Physical Ising temperature T for Metropolis/SA")]
     temperature: Option<f64>,
+    #[arg(long, help = "Final physical Ising temperature for geometric SA cooling (requires < T)")]
+    temp_final: Option<f64>,
+    #[arg(long, default_value_t = false, help = "Run greedy T=0 single-spin-flip quench to local minimum on Metropolis/SA")]
+    quench: bool,
+    #[arg(long, default_value_t = false, help = "Disable RGCX crossover passes")]
+    no_rgcx: bool,
     #[arg(long, default_value = "butterfly2", help = "RGCX pair schedule: butterfly2 or all")]
     pair_schedule: String,
     #[arg(long, default_value_t = 1, help = "Number of independent trials")]
@@ -146,6 +152,9 @@ fn run() -> Result<(), String> {
                 warmup,
                 alpha,
                 temperature,
+                temp_final,
+                quench,
+                no_rgcx,
                 pair_schedule,
                 trials,
                 seed,
@@ -186,7 +195,14 @@ fn run() -> Result<(), String> {
                 cfg.replicas = r;
             }
             if let Some(k) = interval {
-                cfg.interval = k;
+                if k == 0 {
+                    cfg.no_rgcx = true;
+                } else {
+                    cfg.interval = k;
+                }
+            }
+            if no_rgcx {
+                cfg.no_rgcx = true;
             }
             if let Some(s) = sweeps {
                 cfg.sweeps = s;
@@ -199,6 +215,12 @@ fn run() -> Result<(), String> {
             }
             if let Some(t) = temperature {
                 cfg.temperature = t;
+            }
+            if let Some(tf) = temp_final {
+                cfg.temp_final = Some(tf);
+            }
+            if quench {
+                cfg.quench = true;
             }
             if let Some(att) = certify_attempts {
                 cfg.certify_attempts = att;
@@ -226,9 +248,19 @@ fn run() -> Result<(), String> {
             )?;
 
             let dyn_param = if report.config.kernel == KernelKind::MetropolisMsc {
-                format!("T={:.3}", report.config.temperature)
+                let q = if report.config.quench { "+quench" } else { "" };
+                if let Some(tf) = report.config.temp_final {
+                    format!("T={:.3}->{:.3}{}", report.config.temperature, tf, q)
+                } else {
+                    format!("T={:.3}{}", report.config.temperature, q)
+                }
             } else {
                 format!("alpha={:.2}deg", report.config.alpha_deg)
+            };
+            let sched_label = if report.config.no_rgcx {
+                "none"
+            } else {
+                report.config.pair_schedule.as_str()
             };
             if let Some(cert) = &report.certification {
                 println!(
@@ -237,12 +269,12 @@ fn run() -> Result<(), String> {
                     report.profile.num_nodes,
                     report.profile.num_edges,
                     report.profile.vertex_colors,
-                    report.config.kernel.as_str(),
+                    report.executed_kernel,
                     report.config.replicas,
                     report.config.interval,
                     report.config.warmup_sweeps,
                     dyn_param,
-                    report.config.pair_schedule.as_str(),
+                    sched_label,
                 );
                 println!(
                     "cert=U:{} direct={} kw={}/{} kw_s={:.4} optimal={} gap={:?} cert_s={:.4} ws={} hits={}/{} best={} ising_E={} mean={:.2} mean_trial_s={:.4} batch_s={:.4}",
@@ -270,12 +302,12 @@ fn run() -> Result<(), String> {
                     report.profile.num_nodes,
                     report.profile.num_edges,
                     report.profile.vertex_colors,
-                    report.config.kernel.as_str(),
+                    report.executed_kernel,
                     report.config.replicas,
                     report.config.interval,
                     report.config.warmup_sweeps,
                     dyn_param,
-                    report.config.pair_schedule.as_str(),
+                    sched_label,
                 );
                 println!(
                     "hits={}/{} best={} ising_E={} mean={:.2} min={} mean_trial_s={:.4} batch_s={:.4} split=dyn:{:.1}%/align:{:.1}%/rgcx:{:.1}%",

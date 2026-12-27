@@ -13,6 +13,10 @@ pub enum TopologyClass {
     GeneralSparse,
 }
 
+fn default_mean_abs_weight() -> f64 {
+    1.0
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GraphProfile {
     pub num_nodes: usize,
@@ -24,6 +28,8 @@ pub struct GraphProfile {
     pub vertex_colors: usize,
     pub weight_min: i32,
     pub weight_max: i32,
+    #[serde(default = "default_mean_abs_weight")]
+    pub mean_abs_weight: f64,
     pub unit_weights: bool,
     pub has_fields: bool,
     pub nonzero_fields: usize,
@@ -40,6 +46,29 @@ impl GraphProfile {
             (2.0 * m as f64) / (n as f64)
         } else {
             0.0
+        };
+        let mean_abs_weight = if m > 0 {
+            let sum_abs: u128 = graph
+                .edges()
+                .iter()
+                .map(|&(_, _, w)| u128::from(w.unsigned_abs()))
+                .sum();
+            let avg = (sum_abs as f64) / (m as f64);
+            if avg > 0.0 {
+                avg
+            } else {
+                1.0
+            }
+        } else if graph.nonzero_fields() > 0 {
+            let sum_abs: u128 = graph
+                .fields()
+                .iter()
+                .filter(|&&h| h != 0)
+                .map(|&h| u128::from(h.unsigned_abs()))
+                .sum();
+            (sum_abs as f64) / (graph.nonzero_fields() as f64)
+        } else {
+            1.0
         };
         let has_non_unit_weight = !graph.unit_weights()
             && (graph.weight_min().unsigned_abs() > 1 || graph.weight_max().unsigned_abs() > 1);
@@ -70,6 +99,7 @@ impl GraphProfile {
             vertex_colors: coloring.num_colors(),
             weight_min: graph.weight_min(),
             weight_max: graph.weight_max(),
+            mean_abs_weight,
             unit_weights: graph.unit_weights(),
             has_fields: graph.has_fields(),
             nonzero_fields: graph.nonzero_fields(),
@@ -156,6 +186,12 @@ pub struct SolveConfig {
     pub interval: usize,
     pub alpha_deg: f64,
     pub temperature: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temp_final: Option<f64>,
+    #[serde(default)]
+    pub quench: bool,
+    #[serde(default)]
+    pub no_rgcx: bool,
     pub s3_random_cuts: usize,
     pub pair_schedule: PairSchedule,
     pub certify_torus: bool,
@@ -168,7 +204,17 @@ pub struct SolveConfig {
 }
 
 impl SolveConfig {
+    pub fn is_sa_cooling(&self) -> bool {
+        matches!(self.temp_final, Some(tf) if tf > 0.0 && tf < self.temperature)
+    }
+
     pub fn auto_for(profile: &GraphProfile, certify_enabled: bool) -> Self {
+        let char_scale = if profile.mean_abs_weight.is_finite() && profile.mean_abs_weight > 0.0 {
+            profile.mean_abs_weight
+        } else {
+            1.0
+        };
+        let auto_temp = 0.46 * char_scale;
         match profile.topology {
             TopologyClass::SignedTorus2D { .. } => {
                 let n = profile.num_nodes;
@@ -188,7 +234,10 @@ impl SolveConfig {
                         warmup_sweeps: 64,
                         interval: 64,
                         alpha_deg: 3.5,
-                        temperature: 0.23,
+                        temperature: auto_temp,
+                        temp_final: None,
+                        quench: false,
+                        no_rgcx: false,
                         s3_random_cuts: 4,
                         pair_schedule: PairSchedule::Butterfly2,
                         certify_torus: true,
@@ -206,7 +255,10 @@ impl SolveConfig {
                         warmup_sweeps: if n <= 1_500 { 64 } else { 256 },
                         interval: 64,
                         alpha_deg: 1.5,
-                        temperature: 0.23,
+                        temperature: auto_temp,
+                        temp_final: None,
+                        quench: false,
+                        no_rgcx: false,
                         s3_random_cuts: 4,
                         pair_schedule: PairSchedule::Butterfly2,
                         certify_torus: false,
@@ -235,7 +287,10 @@ impl SolveConfig {
                     warmup_sweeps: 256,
                     interval: 128,
                     alpha_deg,
-                    temperature: 0.23,
+                    temperature: auto_temp,
+                    temp_final: None,
+                    quench: false,
+                    no_rgcx: false,
                     s3_random_cuts: 4,
                     pair_schedule: PairSchedule::Butterfly2,
                     certify_torus: false,
@@ -253,7 +308,10 @@ impl SolveConfig {
                 warmup_sweeps: 256,
                 interval: 128,
                 alpha_deg: 7.0,
-                temperature: 0.23,
+                temperature: auto_temp,
+                temp_final: None,
+                quench: false,
+                no_rgcx: false,
                 s3_random_cuts: 4,
                 pair_schedule: PairSchedule::Butterfly2,
                 certify_torus: false,
@@ -281,7 +339,10 @@ impl SolveConfig {
                         warmup_sweeps: 256,
                         interval: 64,
                         alpha_deg: 2.0,
-                        temperature: 0.23,
+                        temperature: auto_temp,
+                        temp_final: None,
+                        quench: false,
+                        no_rgcx: false,
                         s3_random_cuts: 4,
                         pair_schedule: PairSchedule::Butterfly2,
                         certify_torus: false,
@@ -304,7 +365,10 @@ impl SolveConfig {
                         warmup_sweeps: 256,
                         interval: 128,
                         alpha_deg,
-                        temperature: 0.23,
+                        temperature: auto_temp,
+                        temp_final: None,
+                        quench: false,
+                        no_rgcx: false,
                         s3_random_cuts: 4,
                         pair_schedule: PairSchedule::Butterfly2,
                         certify_torus: false,
@@ -323,7 +387,10 @@ impl SolveConfig {
                 warmup_sweeps: 256,
                 interval: 64,
                 alpha_deg: 1.5,
-                temperature: 0.23,
+                temperature: auto_temp,
+                temp_final: None,
+                quench: false,
+                no_rgcx: false,
                 s3_random_cuts: 4,
                 pair_schedule: PairSchedule::Butterfly2,
                 certify_torus: false,
@@ -357,6 +424,17 @@ impl SolveConfig {
                 "temperature must be finite and >= 0, got {}",
                 self.temperature
             ));
+        }
+        if let Some(tf) = self.temp_final {
+            if !tf.is_finite() || tf <= 0.0 {
+                return Err(format!("temp_final must be finite and > 0, got {}", tf));
+            }
+            if tf > self.temperature {
+                return Err(format!(
+                    "temp_final ({}) must be <= temperature ({})",
+                    tf, self.temperature
+                ));
+            }
         }
         if !self.warm_start_jitter_deg.is_finite() || self.warm_start_jitter_deg < 0.0 {
             return Err(format!(
@@ -471,5 +549,38 @@ mod tests {
         assert!(!cs.warm_start_mwpm);
         assert_eq!(cs.kernel, KernelKind::S3);
         assert!((cs.alpha_deg - 0.002).abs() < 1e-12);
+    }
+
+    #[test]
+    fn auto_temperature_scales_linearly_with_graph_weight_scale() {
+        let base_edges = [(0, 1, 1), (1, 2, -1), (2, 3, 1), (3, 0, -1)];
+        let base_fields = [1, -1, 0, 1];
+
+        let mut temps = Vec::new();
+        for scale in [1i32, 10i32, 10_000i32] {
+            let edges: Vec<(u32, u32, i32)> = base_edges
+                .iter()
+                .map(|&(u, v, w)| (u, v, w * scale))
+                .collect();
+            let fields: Vec<i32> = base_fields.iter().map(|&h| h * scale).collect();
+            let g = Graph::from_edges_and_fields(4, edges, fields).unwrap();
+            let vc = VertexColoring::compute(&g);
+            let prof = GraphProfile::analyze(&g, &vc);
+            assert!((prof.mean_abs_weight - (scale as f64)).abs() < 1e-12);
+            let cfg = SolveConfig::auto_for(&prof, false);
+            assert!((cfg.temperature - 0.46 * (scale as f64)).abs() < 1e-9);
+            assert!(cfg.validate().is_ok());
+            temps.push(cfg.temperature);
+        }
+        assert!((temps[1] / temps[0] - 10.0).abs() < 1e-12);
+        assert!((temps[2] / temps[0] - 10_000.0).abs() < 1e-12);
+
+        let (nt, et) = generate_torus_edges(TorusDim::D2, 8, 3).unwrap();
+        let gt = Graph::from_edges(nt, et).unwrap();
+        let vct = VertexColoring::compute(&gt);
+        let pt = GraphProfile::analyze(&gt, &vct);
+        let ct = SolveConfig::auto_for(&pt, true);
+        assert!((pt.mean_abs_weight - 1.0).abs() < 1e-12);
+        assert!((ct.temperature - 0.46).abs() < 1e-12);
     }
 }

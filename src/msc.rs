@@ -214,6 +214,54 @@ impl MscBipartiteGraph {
     pub fn odd_len(&self) -> usize {
         self.odd_len
     }
+
+    pub fn quench_single_bits(&self, graph: &Graph, bits: &mut [u64]) -> i64 {
+        let Adjacency::UnitDeg4(adj4) = graph.adj() else {
+            return 0;
+        };
+        let mut delta_cut = 0i64;
+        loop {
+            let mut flipped_any = false;
+            for (i, row) in adj4.iter().enumerate() {
+                let si = (bits[i >> 6] >> (i & 63)) & 1;
+                let mut g_pair = 0i64;
+                for &entry in row {
+                    let j = (entry & INDEX_MASK_U32) as usize;
+                    let sj = (bits[j >> 6] >> (j & 63)) & 1;
+                    let w = if (entry & SIGN_BIT_U32) != 0 {
+                        -1i64
+                    } else {
+                        1i64
+                    };
+                    g_pair += if si == sj { w } else { -w };
+                }
+                if g_pair > 0 {
+                    bits[i >> 6] ^= 1u64 << (i & 63);
+                    delta_cut += g_pair;
+                    flipped_any = true;
+                }
+            }
+            if !flipped_any {
+                break;
+            }
+        }
+        delta_cut
+    }
+}
+
+#[inline]
+pub fn geometric_schedule_temp(
+    t_init: f64,
+    t_final: f64,
+    sweep_idx: usize,
+    total_sweeps: usize,
+) -> f64 {
+    if total_sweeps <= 1 {
+        return t_final;
+    }
+    let denom = (total_sweeps - 1) as f64;
+    let frac = (sweep_idx.min(total_sweeps - 1) as f64) / denom;
+    t_init * (t_final / t_init).powf(frac)
 }
 
 #[inline(always)]
@@ -226,6 +274,15 @@ fn msc_deg4_accept_masks(d0: u64, d1: u64, d2: u64, d3: u64) -> (u64, u64, u64) 
     let is_neg2 = (c01 & s23) | (c23 & s01);
     let always_acc = !(is_neg2 | is_neg4);
     (always_acc, is_neg2, is_neg4)
+}
+
+#[inline(always)]
+fn msc_deg4_strict_improve_mask(d0: u64, d1: u64, d2: u64, d3: u64) -> u64 {
+    let s01 = d0 ^ d1;
+    let c01 = d0 & d1;
+    let s23 = d2 ^ d3;
+    let c23 = d2 & d3;
+    !(c01 | c23 | (s01 & s23))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -317,17 +374,17 @@ pub struct MscAcceptParams {
 impl MscAcceptParams {
     pub fn new(temp: f64) -> Self {
         let reject_cutoff = if temp > 0.0 { -20.0 * temp } else { 0.0 };
-        let calc = |abs_g: f64| -> MscBernoulliParam {
-            let g = -abs_g;
-            if temp <= 0.0 || g < reject_cutoff {
+        let calc = |abs_delta_e: f64| -> MscBernoulliParam {
+            let neg_delta_e = -abs_delta_e;
+            if temp <= 0.0 || neg_delta_e < reject_cutoff {
                 MscBernoulliParam::from_prob(0.0)
             } else {
-                MscBernoulliParam::from_prob((g / temp).exp())
+                MscBernoulliParam::from_prob((neg_delta_e / temp).exp())
             }
         };
         Self {
-            p2: calc(2.0),
-            p4: calc(4.0),
+            p2: calc(4.0),
+            p4: calc(8.0),
         }
     }
 }
@@ -554,6 +611,82 @@ fn msc_update_chunk_u32(
         }
         *s_slot = s_i ^ flip;
     }
+}
+
+#[inline]
+fn msc_quench_chunk_u16(
+    spin_chunk: &mut [u64],
+    nbr_chunk: &[MscNode4U16],
+    opp_spins: &[u64],
+) -> u64 {
+    assert_eq!(spin_chunk.len(), nbr_chunk.len());
+    debug_assert!(nbr_chunk
+        .iter()
+        .all(|nd| nd.nbr.iter().all(|&j| (j as usize) < opp_spins.len())));
+    let mut changed = 0u64;
+    for (s_slot, node) in spin_chunk.iter_mut().zip(nbr_chunk.iter()) {
+        let s_i = *s_slot;
+        let (s0, s1, s2, s3) = unsafe {
+            (
+                *opp_spins.get_unchecked(node.nbr[0] as usize),
+                *opp_spins.get_unchecked(node.nbr[1] as usize),
+                *opp_spins.get_unchecked(node.nbr[2] as usize),
+                *opp_spins.get_unchecked(node.nbr[3] as usize),
+            )
+        };
+        let w0 = node.sign[0] as i64 as u64;
+        let w1 = node.sign[1] as i64 as u64;
+        let w2 = node.sign[2] as i64 as u64;
+        let w3 = node.sign[3] as i64 as u64;
+
+        let d0 = (s_i ^ s0) ^ w0;
+        let d1 = (s_i ^ s1) ^ w1;
+        let d2 = (s_i ^ s2) ^ w2;
+        let d3 = (s_i ^ s3) ^ w3;
+
+        let flip = msc_deg4_strict_improve_mask(d0, d1, d2, d3);
+        *s_slot = s_i ^ flip;
+        changed |= flip;
+    }
+    changed
+}
+
+#[inline]
+fn msc_quench_chunk_u32(
+    spin_chunk: &mut [u64],
+    nbr_chunk: &[MscNode4U32],
+    opp_spins: &[u64],
+) -> u64 {
+    assert_eq!(spin_chunk.len(), nbr_chunk.len());
+    debug_assert!(nbr_chunk
+        .iter()
+        .all(|nd| nd.nbr.iter().all(|&j| (j as usize) < opp_spins.len())));
+    let mut changed = 0u64;
+    for (s_slot, node) in spin_chunk.iter_mut().zip(nbr_chunk.iter()) {
+        let s_i = *s_slot;
+        let (s0, s1, s2, s3) = unsafe {
+            (
+                *opp_spins.get_unchecked(node.nbr[0] as usize),
+                *opp_spins.get_unchecked(node.nbr[1] as usize),
+                *opp_spins.get_unchecked(node.nbr[2] as usize),
+                *opp_spins.get_unchecked(node.nbr[3] as usize),
+            )
+        };
+        let w0 = node.sign[0] as i64 as u64;
+        let w1 = node.sign[1] as i64 as u64;
+        let w2 = node.sign[2] as i64 as u64;
+        let w3 = node.sign[3] as i64 as u64;
+
+        let d0 = (s_i ^ s0) ^ w0;
+        let d1 = (s_i ^ s1) ^ w1;
+        let d2 = (s_i ^ s2) ^ w2;
+        let d3 = (s_i ^ s3) ^ w3;
+
+        let flip = msc_deg4_strict_improve_mask(d0, d1, d2, d3);
+        *s_slot = s_i ^ flip;
+        changed |= flip;
+    }
+    changed
 }
 
 pub struct MscBatchState {
@@ -856,6 +989,132 @@ impl MscBatchState {
             }
         }
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_sweeps_schedule(
+        &mut self,
+        graph: &MscBipartiteGraph,
+        t_init: f64,
+        t_final: f64,
+        start_sweep: usize,
+        total_sweeps: usize,
+        num_sweeps: usize,
+        parallel_sublattice: bool,
+    ) {
+        for k in 0..num_sweeps {
+            let temp = geometric_schedule_temp(t_init, t_final, start_sweep + k, total_sweeps);
+            let params = MscAcceptParams::new(temp);
+            self.run_sweeps(graph, &params, 1, parallel_sublattice);
+        }
+    }
+
+    pub fn quench(&mut self, graph: &MscBipartiteGraph, parallel_sublattice: bool) {
+        assert_eq!(self.even_spins.len(), graph.even_len);
+        assert_eq!(self.odd_spins.len(), graph.odd_len);
+        let even_chunk_len = graph.even_len.div_ceil(MSC_PAR_CHUNKS).max(1);
+        let odd_chunk_len = graph.odd_len.div_ceil(MSC_PAR_CHUNKS).max(1);
+        let par_even = parallel_sublattice && graph.even_len >= 512;
+        let par_odd = parallel_sublattice && graph.odd_len >= 512;
+
+        match &graph.storage {
+            MscStorage::Deg4U16 {
+                even_nbrs,
+                odd_nbrs,
+            } => loop {
+                let even_changed = {
+                    let opp = &self.odd_spins;
+                    if par_even {
+                        self.even_spins
+                            .par_chunks_mut(even_chunk_len)
+                            .zip(even_nbrs.par_chunks(even_chunk_len))
+                            .map(|(s_ch, n_ch)| msc_quench_chunk_u16(s_ch, n_ch, opp))
+                            .reduce(|| 0u64, |a, b| a | b)
+                    } else {
+                        let mut c = 0u64;
+                        for (s_ch, n_ch) in self
+                            .even_spins
+                            .chunks_mut(even_chunk_len)
+                            .zip(even_nbrs.chunks(even_chunk_len))
+                        {
+                            c |= msc_quench_chunk_u16(s_ch, n_ch, opp);
+                        }
+                        c
+                    }
+                };
+                let odd_changed = {
+                    let opp = &self.even_spins;
+                    if par_odd {
+                        self.odd_spins
+                            .par_chunks_mut(odd_chunk_len)
+                            .zip(odd_nbrs.par_chunks(odd_chunk_len))
+                            .map(|(s_ch, n_ch)| msc_quench_chunk_u16(s_ch, n_ch, opp))
+                            .reduce(|| 0u64, |a, b| a | b)
+                    } else {
+                        let mut c = 0u64;
+                        for (s_ch, n_ch) in self
+                            .odd_spins
+                            .chunks_mut(odd_chunk_len)
+                            .zip(odd_nbrs.chunks(odd_chunk_len))
+                        {
+                            c |= msc_quench_chunk_u16(s_ch, n_ch, opp);
+                        }
+                        c
+                    }
+                };
+                if (even_changed | odd_changed) == 0 {
+                    break;
+                }
+            },
+            MscStorage::Deg4U32 {
+                even_nbrs,
+                odd_nbrs,
+            } => loop {
+                let even_changed = {
+                    let opp = &self.odd_spins;
+                    if par_even {
+                        self.even_spins
+                            .par_chunks_mut(even_chunk_len)
+                            .zip(even_nbrs.par_chunks(even_chunk_len))
+                            .map(|(s_ch, n_ch)| msc_quench_chunk_u32(s_ch, n_ch, opp))
+                            .reduce(|| 0u64, |a, b| a | b)
+                    } else {
+                        let mut c = 0u64;
+                        for (s_ch, n_ch) in self
+                            .even_spins
+                            .chunks_mut(even_chunk_len)
+                            .zip(even_nbrs.chunks(even_chunk_len))
+                        {
+                            c |= msc_quench_chunk_u32(s_ch, n_ch, opp);
+                        }
+                        c
+                    }
+                };
+                let odd_changed = {
+                    let opp = &self.even_spins;
+                    if par_odd {
+                        self.odd_spins
+                            .par_chunks_mut(odd_chunk_len)
+                            .zip(odd_nbrs.par_chunks(odd_chunk_len))
+                            .map(|(s_ch, n_ch)| msc_quench_chunk_u32(s_ch, n_ch, opp))
+                            .reduce(|| 0u64, |a, b| a | b)
+                    } else {
+                        let mut c = 0u64;
+                        for (s_ch, n_ch) in self
+                            .odd_spins
+                            .chunks_mut(odd_chunk_len)
+                            .zip(odd_nbrs.chunks(odd_chunk_len))
+                        {
+                            c |= msc_quench_chunk_u32(s_ch, n_ch, opp);
+                        }
+                        c
+                    }
+                };
+                if (even_changed | odd_changed) == 0 {
+                    break;
+                }
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -913,14 +1172,15 @@ impl GeneralMetropolisGraph {
         rng: &mut FastXoshiro256Pp,
         temp: f64,
         num_sweeps: usize,
-    ) {
+    ) -> i64 {
         if num_sweeps == 0 || self.num_nodes == 0 {
-            return;
+            return 0;
         }
         let has_fields = !self.fields.is_empty();
         let reject_cutoff = if temp > 0.0 { -20.0 * temp } else { 0.0 };
         let inv_temp = if temp > 0.0 { 1.0 / temp } else { 0.0 };
         const U53_SCALE: f64 = 1.0 / ((1u64 << 53) as f64);
+        let mut delta_cut = 0i64;
 
         for _ in 0..num_sweeps {
             for color_verts in &self.colors {
@@ -936,16 +1196,17 @@ impl GeneralMetropolisGraph {
                         let w = i64::from(self.nbr_w[e]);
                         g_pair += if si == sj { w } else { -w };
                     }
-                    let g = if has_fields {
+                    let (neg_delta_e, delta_obj) = if has_fields {
                         let h = i64::from(self.fields[i]);
-                        (g_pair << 1) + if si != 0 { h << 1 } else { -(h << 1) }
+                        let g = (g_pair << 1) + if si != 0 { h << 1 } else { -(h << 1) };
+                        (g, g)
                     } else {
-                        g_pair
+                        (g_pair << 1, g_pair)
                     };
-                    let accept = if g >= 0 {
+                    let accept = if neg_delta_e >= 0 {
                         true
-                    } else if temp > 0.0 && (g as f64) >= reject_cutoff {
-                        let p = ((g as f64) * inv_temp).exp();
+                    } else if temp > 0.0 && (neg_delta_e as f64) >= reject_cutoff {
+                        let p = ((neg_delta_e as f64) * inv_temp).exp();
                         let u_f64 = ((rng.next_u64() >> 11) as f64) * U53_SCALE;
                         u_f64 < p
                     } else {
@@ -953,10 +1214,76 @@ impl GeneralMetropolisGraph {
                     };
                     if accept {
                         bits[i >> 6] ^= 1u64 << (i & 63);
+                        delta_cut += delta_obj;
                     }
                 }
             }
         }
+        delta_cut
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_sweeps_schedule_single(
+        &self,
+        bits: &mut [u64],
+        rng: &mut FastXoshiro256Pp,
+        t_init: f64,
+        t_final: f64,
+        start_sweep: usize,
+        total_sweeps: usize,
+        num_sweeps: usize,
+    ) -> i64 {
+        if num_sweeps == 0 || self.num_nodes == 0 {
+            return 0;
+        }
+        let mut delta_cut = 0i64;
+        for k in 0..num_sweeps {
+            let temp = geometric_schedule_temp(t_init, t_final, start_sweep + k, total_sweeps);
+            delta_cut += self.run_sweeps_single(bits, rng, temp, 1);
+        }
+        delta_cut
+    }
+
+    pub fn quench_single(&self, bits: &mut [u64]) -> i64 {
+        if self.num_nodes == 0 {
+            return 0;
+        }
+        let has_fields = !self.fields.is_empty();
+        let mut delta_cut = 0i64;
+        loop {
+            let mut flipped_any = false;
+            for color_verts in &self.colors {
+                for &u_u32 in color_verts {
+                    let i = u_u32 as usize;
+                    let si = (bits[i >> 6] >> (i & 63)) & 1;
+                    let lo = self.offsets[i] as usize;
+                    let hi = self.offsets[i + 1] as usize;
+                    let mut g_pair = 0i64;
+                    for e in lo..hi {
+                        let j = self.nbr_idx[e] as usize;
+                        let sj = (bits[j >> 6] >> (j & 63)) & 1;
+                        let w = i64::from(self.nbr_w[e]);
+                        g_pair += if si == sj { w } else { -w };
+                    }
+                    let (neg_delta_e, delta_obj) = if has_fields {
+                        let h = i64::from(self.fields[i]);
+                        let g = (g_pair << 1) + if si != 0 { h << 1 } else { -(h << 1) };
+                        (g, g)
+                    } else {
+                        (g_pair << 1, g_pair)
+                    };
+                    if neg_delta_e > 0 {
+                        bits[i >> 6] ^= 1u64 << (i & 63);
+                        delta_cut += delta_obj;
+                        flipped_any = true;
+                    }
+                }
+            }
+            if !flipped_any {
+                break;
+            }
+        }
+        delta_cut
     }
 }
 
@@ -977,6 +1304,8 @@ mod tests {
             assert_eq!(always, if cnt <= 2 { u64::MAX } else { 0 });
             assert_eq!(neg2, if cnt == 3 { u64::MAX } else { 0 });
             assert_eq!(neg4, if cnt == 4 { u64::MAX } else { 0 });
+            let strict_imp = msc_deg4_strict_improve_mask(d0, d1, d2, d3);
+            assert_eq!(strict_imp, if cnt <= 1 { u64::MAX } else { 0 });
         }
 
         let mut rng = FastXoshiro256Pp::seed_from_u64(42);
@@ -1019,15 +1348,16 @@ mod tests {
         let g = Graph::from_edges(n, edges).unwrap();
         let msc_g = MscBipartiteGraph::try_from_graph(&g).unwrap();
 
-        let temp = 1.0_f64;
+        let temp = 2.0_f64;
         let mut z = 0.0_f64;
         let mut num = 0.0_f64;
         for bits_u32 in 0u32..(1u32 << 16) {
             let bits = [bits_u32 as u64];
-            let cut = g.calculate_cut_bits(&bits) as f64;
-            let w = (cut / temp).exp();
+            let cut = g.calculate_cut_bits(&bits);
+            let e = g.ising_energy_from_objective(cut) as f64;
+            let w = (-e / temp).exp();
             z += w;
-            num += cut * w;
+            num += (cut as f64) * w;
         }
         let exact_mean_cut = num / z;
 
@@ -1113,5 +1443,158 @@ mod tests {
         }
         let emp_mean = sum_obj / (count as f64);
         assert!((emp_mean - exact_mean).abs() < 0.20);
+    }
+
+    #[test]
+    fn ising_temperature_continuity_between_zero_and_tiny_field_and_incremental_cut() {
+        let (n, edges) = generate_torus_edges(TorusDim::D2, 4, 29).unwrap();
+        let g0 = Graph::from_edges(n, edges.clone()).unwrap();
+        let vc0 = VertexColoring::compute(&g0);
+        let mg0 = GeneralMetropolisGraph::from_graph(&g0, &vc0);
+        let msc0 = MscBipartiteGraph::try_from_graph(&g0).unwrap();
+
+        let scale = 1000i32;
+        let scaled_edges: Vec<(u32, u32, i32)> = edges
+            .iter()
+            .map(|&(u, v, w)| (u, v, w * scale))
+            .collect();
+        let mut tiny_fields = vec![0i32; n];
+        tiny_fields[0] = 1;
+        let g_tiny = Graph::from_edges_and_fields(n, scaled_edges, tiny_fields).unwrap();
+        assert!(g_tiny.has_fields());
+        let vc_tiny = VertexColoring::compute(&g_tiny);
+        let mg_tiny = GeneralMetropolisGraph::from_graph(&g_tiny, &vc_tiny);
+
+        let temp_phys = 2.0_f64;
+        let temp_scaled = temp_phys * (scale as f64);
+
+        let mut z = 0.0_f64;
+        let mut e_num = 0.0_f64;
+        for bits_u32 in 0u32..(1u32 << 16) {
+            let bits = [bits_u32 as u64];
+            let e = g0.ising_energy_from_objective(g0.calculate_cut_bits(&bits)) as f64;
+            let w = (-e / temp_phys).exp();
+            z += w;
+            e_num += e * w;
+        }
+        let exact_mean_e = e_num / z;
+
+        let mut sum_e0 = 0.0_f64;
+        let mut sum_e_tiny = 0.0_f64;
+        let mut count = 0usize;
+        for r in 0..32usize {
+            let mut rng0 = FastXoshiro256Pp::seed_from_u64(8000 + r as u64);
+            let mut bits0 = [rng0.next_u64() & g0.last_word_mask()];
+            let mut cut0 = g0.calculate_cut_bits(&bits0);
+            cut0 += mg0.run_sweeps_single(&mut bits0, &mut rng0, temp_phys, 200);
+            assert_eq!(cut0, g0.calculate_cut_bits(&bits0));
+
+            let mut rng1 = FastXoshiro256Pp::seed_from_u64(8000 + r as u64);
+            let mut bits1 = [rng1.next_u64() & g_tiny.last_word_mask()];
+            let mut cut1 = g_tiny.calculate_cut_bits(&bits1);
+            cut1 += mg_tiny.run_sweeps_single(&mut bits1, &mut rng1, temp_scaled, 200);
+            assert_eq!(cut1, g_tiny.calculate_cut_bits(&bits1));
+
+            for _ in 0..300 {
+                cut0 += mg0.run_sweeps_single(&mut bits0, &mut rng0, temp_phys, 5);
+                cut1 += mg_tiny.run_sweeps_single(&mut bits1, &mut rng1, temp_scaled, 5);
+                sum_e0 += g0.ising_energy_from_objective(cut0) as f64;
+                sum_e_tiny += (g_tiny.ising_energy_from_objective(cut1) as f64) / (scale as f64);
+                count += 1;
+            }
+            assert_eq!(cut0, g0.calculate_cut_bits(&bits0));
+            assert_eq!(cut1, g_tiny.calculate_cut_bits(&bits1));
+        }
+
+        let mean_e0 = sum_e0 / (count as f64);
+        let mean_e_tiny = sum_e_tiny / (count as f64);
+        assert!((mean_e0 - exact_mean_e).abs() < 0.25);
+        assert!((mean_e_tiny - exact_mean_e).abs() < 0.25);
+        assert!((mean_e0 - mean_e_tiny).abs() < 0.30);
+
+        let replicas: Vec<RgcxReplica<()>> = (0..64)
+            .map(|i| {
+                let mut rng = FastXoshiro256Pp::seed_from_u64(9000 + i as u64);
+                let w = rng.next_u64() & g0.last_word_mask();
+                let cut = g0.calculate_cut_bits(&[w]);
+                RgcxReplica::new_for_graph(&g0, vec![w], cut, ())
+            })
+            .collect();
+        let mut batch = MscBatchState::new(&msc0, 777);
+        batch.pack_from_replicas(&msc0, g0.num_words(), &replicas);
+        let params = MscAcceptParams::new(temp_phys);
+        batch.run_sweeps(&msc0, &params, 200, false);
+        let mut sum_e_msc = 0.0_f64;
+        let mut cnt_msc = 0usize;
+        for _ in 0..300 {
+            batch.run_sweeps(&msc0, &params, 5, false);
+            for c in batch.evaluate_cuts(&msc0, false) {
+                sum_e_msc += g0.ising_energy_from_objective(c) as f64;
+                cnt_msc += 1;
+            }
+        }
+        let mean_e_msc = sum_e_msc / (cnt_msc as f64);
+        assert!((mean_e_msc - exact_mean_e).abs() < 0.25);
+        assert!((mean_e_msc - mean_e_tiny).abs() < 0.30);
+    }
+
+    #[test]
+    fn quench_reaches_strict_local_minimum_for_msc_and_general() {
+        let assert_local_min = |g: &Graph, bits: &[u64]| {
+            let base_e = g.ising_energy_from_objective(g.calculate_cut_bits(bits));
+            let mut trial = bits.to_vec();
+            for u in 0..g.num_nodes() {
+                trial[u >> 6] ^= 1u64 << (u & 63);
+                let flipped_e = g.ising_energy_from_objective(g.calculate_cut_bits(&trial));
+                assert!(
+                    flipped_e >= base_e,
+                    "vertex {} flip lowered Ising energy from {} to {}",
+                    u,
+                    base_e,
+                    flipped_e
+                );
+                trial[u >> 6] ^= 1u64 << (u & 63);
+            }
+        };
+
+        let (n, edges) = generate_torus_edges(TorusDim::D2, 6, 41).unwrap();
+        let g0 = Graph::from_edges(n, edges.clone()).unwrap();
+        let msc0 = MscBipartiteGraph::try_from_graph(&g0).unwrap();
+        let mut replicas: Vec<RgcxReplica<()>> = (0..64)
+            .map(|i| {
+                let mut rng = FastXoshiro256Pp::seed_from_u64(3000 + i as u64);
+                let w = rng.next_u64() & g0.last_word_mask();
+                let cut = g0.calculate_cut_bits(&[w]);
+                RgcxReplica::new_for_graph(&g0, vec![w], cut, ())
+            })
+            .collect();
+        let mut batch = MscBatchState::new(&msc0, 123);
+        batch.pack_from_replicas(&msc0, g0.num_words(), &replicas);
+        batch.quench(&msc0, false);
+        batch.unpack_to_replicas(&msc0, g0.num_words(), &mut replicas);
+        let cuts = batch.evaluate_cuts(&msc0, false);
+        for (idx, rep) in replicas.iter().enumerate() {
+            assert_eq!(cuts[idx], g0.calculate_cut_bits(&rep.bits));
+            assert_local_min(&g0, &rep.bits);
+        }
+
+        let mut single_bits = [0x0123_4567_89AB_CDEFu64 & g0.last_word_mask()];
+        let c_init = g0.calculate_cut_bits(&single_bits);
+        let dc = msc0.quench_single_bits(&g0, &mut single_bits);
+        assert_eq!(c_init + dc, g0.calculate_cut_bits(&single_bits));
+        assert_local_min(&g0, &single_bits);
+
+        let fields: Vec<i32> = (0..n).map(|i| ((i as i32 % 5) - 2) * 3).collect();
+        let gf = Graph::from_edges_and_fields(n, edges, fields).unwrap();
+        let vcf = VertexColoring::compute(&gf);
+        let mgf = GeneralMetropolisGraph::from_graph(&gf, &vcf);
+        let mut rng = FastXoshiro256Pp::seed_from_u64(777);
+        let mut bits = [rng.next_u64() & gf.last_word_mask()];
+        let c0 = gf.calculate_cut_bits(&bits);
+        let dc1 = mgf.run_sweeps_schedule_single(&mut bits, &mut rng, 10.0, 0.5, 0, 50, 50);
+        assert_eq!(c0 + dc1, gf.calculate_cut_bits(&bits));
+        let dc2 = mgf.quench_single(&mut bits);
+        assert_eq!(c0 + dc1 + dc2, gf.calculate_cut_bits(&bits));
+        assert_local_min(&gf, &bits);
     }
 }
