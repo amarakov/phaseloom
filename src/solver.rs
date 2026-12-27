@@ -139,6 +139,8 @@ pub struct TrialSummary {
     pub seed: u64,
     pub best_cut: i64,
     pub state_fingerprint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub best_spins: Option<String>,
     pub first_hit: Option<FirstHit>,
     pub sweeps_executed: usize,
     pub rgcx_calls: usize,
@@ -156,6 +158,7 @@ pub struct BatchRunOptions {
     pub parallel_mode: ParallelMode,
     pub target_cut: Option<i64>,
     pub stop_on_target: bool,
+    pub emit_spins: bool,
 }
 
 pub struct PreparedSolver {
@@ -239,6 +242,21 @@ pub fn estimate_trial_working_set_bytes(
         .saturating_add(cont_bytes)
         .saturating_add(ws_bytes)
         .max(1)
+}
+
+pub fn bits_to_spin_string(bits: &[u64], num_nodes: usize) -> String {
+    assert!(
+        bits.len() >= num_nodes.div_ceil(64),
+        "bits length {} < required words {}",
+        bits.len(),
+        num_nodes.div_ceil(64)
+    );
+    let mut out = String::with_capacity(num_nodes);
+    for u in 0..num_nodes {
+        let bit = (bits[u >> 6] >> (u & 63)) & 1;
+        out.push(if bit != 0 { '1' } else { '0' });
+    }
+    out
 }
 
 fn compute_state_fingerprint(best_cut: i64, cuts: &[i64], best_bits: &[u64]) -> String {
@@ -1629,6 +1647,11 @@ pub fn run_solve_batch(
             seed: r.seed,
             best_cut: r.best_cut,
             state_fingerprint: r.state_fingerprint.clone(),
+            best_spins: if opts.emit_spins {
+                Some(bits_to_spin_string(&r.best_bits, num_nodes))
+            } else {
+                None
+            },
             first_hit: r.first_hit,
             sweeps_executed: r.sweeps_executed,
             rgcx_calls: r.rgcx_calls,
@@ -1831,6 +1854,7 @@ mod tests {
                 parallel_mode: ParallelMode::Inside,
                 target_cut: Some(exact_opt_obj),
                 stop_on_target: true,
+                emit_spins: false,
             },
         )
         .unwrap();
@@ -1936,6 +1960,7 @@ mod tests {
                     parallel_mode: ParallelMode::Inside,
                     target_cut: None,
                     stop_on_target: false,
+                    emit_spins: false,
                 },
             )
             .unwrap();
@@ -2053,11 +2078,156 @@ mod tests {
                     parallel_mode: ParallelMode::Inside,
                     target_cut: None,
                     stop_on_target: false,
+                    emit_spins: false,
                 },
             )
             .unwrap();
             assert_eq!(batch.best_cut, tr.best_cut);
             assert_eq!(batch.best_ising_energy, expected_raw_e);
+        }
+    }
+
+    #[test]
+    fn emit_spins_matches_exact_energy_cut_and_preserves_fingerprint() {
+        let eval_spin_string = |g: &Graph, spin_str: &str| -> (i64, i64) {
+            assert_eq!(spin_str.len(), g.num_nodes());
+            let spins: Vec<i64> = spin_str
+                .bytes()
+                .map(|b| match b {
+                    b'1' => 1i64,
+                    b'0' => -1i64,
+                    other => panic!("unexpected spin char byte {}", other),
+                })
+                .collect();
+            let mut pair_cut = 0i64;
+            let mut ising_e = 0i64;
+            for &(u, v, w) in g.edges() {
+                let su = spins[u as usize];
+                let sv = spins[v as usize];
+                let wi = i64::from(w);
+                if su != sv {
+                    pair_cut += wi;
+                }
+                ising_e += wi * su * sv;
+            }
+            if !g.has_fields() {
+                (pair_cut, ising_e)
+            } else {
+                let mut field_sum = 0i64;
+                for (i, &h) in g.fields().iter().enumerate() {
+                    field_sum += i64::from(h) * spins[i];
+                }
+                (2 * pair_cut - field_sum, ising_e + field_sum)
+            }
+        };
+
+        let (n0, edges0) = generate_torus_edges(TorusDim::D2, 6, 99).unwrap();
+        let g_no_field = Graph::from_edges(n0, edges0.clone()).unwrap();
+
+        let fields1: Vec<i32> = (0..n0)
+            .map(|i| match i % 5 {
+                0 => 3,
+                1 => -2,
+                2 => 0,
+                3 => 4,
+                _ => -5,
+            })
+            .collect();
+        let weighted_edges1: Vec<(u32, u32, i32)> = edges0
+            .into_iter()
+            .enumerate()
+            .map(|(k, (u, v, w))| (u, v, w * (1 + (k as i32 % 3))))
+            .collect();
+        let g_with_field = Graph::from_edges_and_fields(n0, weighted_edges1, fields1).unwrap();
+
+        for g in [g_no_field, g_with_field] {
+            let vc = VertexColoring::compute(&g);
+            let prof = GraphProfile::analyze(&g, &vc);
+            let cfg = SolveConfig {
+                kernel: KernelKind::S1,
+                replicas: 16,
+                sweeps: 128,
+                warmup_sweeps: 64,
+                interval: 64,
+                alpha_deg: 2.5,
+                temperature: 0.9,
+                s3_random_cuts: 4,
+                pair_schedule: PairSchedule::Butterfly2,
+                certify_torus: false,
+                certify_attempts: 1,
+                warm_start_mwpm: false,
+                warm_start_jitter_deg: 15.0,
+                warm_start_random_frac: 0.5,
+                kw_windows: 0,
+            };
+
+            let rep_without = run_solve_batch(
+                g.clone(),
+                vc.clone(),
+                prof.clone(),
+                cfg.clone(),
+                BatchRunOptions {
+                    trials: 2,
+                    seed: 17,
+                    cores: 2,
+                    parallel_mode: ParallelMode::Inside,
+                    target_cut: None,
+                    stop_on_target: false,
+                    emit_spins: false,
+                },
+            )
+            .unwrap();
+
+            let rep_with = run_solve_batch(
+                g.clone(),
+                vc,
+                prof,
+                cfg,
+                BatchRunOptions {
+                    trials: 2,
+                    seed: 17,
+                    cores: 2,
+                    parallel_mode: ParallelMode::Inside,
+                    target_cut: None,
+                    stop_on_target: false,
+                    emit_spins: true,
+                },
+            )
+            .unwrap();
+
+            assert_eq!(rep_without.best_cut, rep_with.best_cut);
+            assert_eq!(rep_without.best_ising_energy, rep_with.best_ising_energy);
+            assert_eq!(rep_without.trial_records.len(), 2);
+            assert_eq!(rep_with.trial_records.len(), 2);
+
+            let json_without = serde_json::to_string(&rep_without).unwrap();
+            assert!(!json_without.contains("best_spins"));
+            let json_with = serde_json::to_string(&rep_with).unwrap();
+            assert!(json_with.contains("best_spins"));
+
+            let mut best_eval_cut = i64::MIN;
+            let mut best_eval_ising = i64::MAX;
+            for (tr0, tr1) in rep_without
+                .trial_records
+                .iter()
+                .zip(rep_with.trial_records.iter())
+            {
+                assert_eq!(tr0.best_cut, tr1.best_cut);
+                assert_eq!(tr0.state_fingerprint, tr1.state_fingerprint);
+                assert!(tr0.best_spins.is_none());
+                let spin_str = tr1.best_spins.as_ref().expect("best_spins present");
+                let (eval_cut, eval_ising) = eval_spin_string(&g, spin_str);
+                assert_eq!(eval_cut, tr1.best_cut);
+                assert_eq!(eval_ising, g.ising_energy_from_objective(tr1.best_cut));
+                if eval_cut > best_eval_cut {
+                    best_eval_cut = eval_cut;
+                }
+                if eval_ising < best_eval_ising {
+                    best_eval_ising = eval_ising;
+                }
+            }
+            assert_eq!(best_eval_cut, rep_with.best_cut);
+            assert_eq!(best_eval_ising, rep_with.best_ising_energy);
         }
     }
 }

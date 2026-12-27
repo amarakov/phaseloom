@@ -58,6 +58,8 @@ struct SolveArgs {
     certify_attempts: Option<usize>,
     #[arg(long, default_value_t = 0, help = "Khoshbakht-Weigel (W-2)x(H-2) planar MWPM windows after torus certifier")]
     kw_windows: usize,
+    #[arg(long, default_value_t = false, help = "Include per-trial best spin vector (0/1 string of length N) in JSON output")]
+    emit_spins: bool,
     #[arg(long, help = "Write full JSON solve report to PATH")]
     json_out: Option<PathBuf>,
 }
@@ -153,6 +155,7 @@ fn run() -> Result<(), String> {
                 stop_on_target,
                 certify_attempts,
                 kw_windows,
+                emit_spins,
                 json_out,
             } = *args;
             let graph = load_gset_file(&path)?;
@@ -218,6 +221,7 @@ fn run() -> Result<(), String> {
                     parallel_mode: pmode,
                     target_cut: target,
                     stop_on_target,
+                    emit_spins,
                 },
             )?;
 
