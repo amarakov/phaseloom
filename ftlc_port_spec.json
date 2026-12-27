@@ -188,10 +188,10 @@
     },
     {
       "rust_module": "src/torus_cert.rs",
-      "kernel": "fusion_blossom_0_2_12_dual_mwpm_64mib_stack_seam_warm_start",
+      "kernel": "warpblossom_m2_m3_dual_mwpm_seam_warm_start",
       "disposition": "keep_on_rust_host",
       "priority": 0,
-      "notes": "Depends on fusion-blossom Rust crate with no C/Rust FFI linking path into FTLC; pass warm-start coordinates and upper bound U via IPC/file."
+      "notes": "Depends on warpblossom Rust crate with no C/Rust FFI linking path into FTLC; pass warm-start coordinates and upper bound U via IPC/file."
     },
     {
       "rust_module": "src/solver.rs",

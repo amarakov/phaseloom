@@ -228,6 +228,7 @@ fn enforce_zero_comments_zero_local_paths_and_clean_room_boundary() {
         "spec.json",
         "applications.json",
         "roadmap.json",
+        "ftlc_port_spec.json",
         "README.md",
     ] {
         let p = manifest_dir.join(single);

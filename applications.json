@@ -7,7 +7,7 @@
     ],
     "alignment": "branchless_fused_8lane_bisector64",
     "cluster_exchange": "butterfly2_rgcx",
-    "certifier": "fusion_blossom_mwpm_2d_torus",
+    "certifier": "warpblossom_mwpm_2d_torus_and_planar",
     "warm_start": "hybrid_50_50_shifted_seam_mwpm",
     "baseline": "metropolis_msc_64way_checkerboard",
     "excluded_mechanisms": [

@@ -1,7 +1,7 @@
 {
   "schema": "phaseloom-spec-v1",
   "name": "phaseloom",
-  "version": "0.1.0",
+  "version": "0.4.0",
   "edition": "2021",
   "repo_contract": {
     "zero_comments": true,
@@ -20,15 +20,19 @@
   },
   "crate_layout": {
     "src/lib.rs": "public_module_exports",
-    "src/main.rs": "cli_entrypoint_solve_profile_certify_generate_torus",
+    "src/main.rs": "cli_entrypoint_solve_profile_certify_torus_cert_generate_torus",
     "src/graph.rs": "streaming_gset_loader_unit_deg4_csr_vertex_coloring_torus_generator",
     "src/s1.rs": "s1_u16_w8_neon_and_portable_vertex_gs_fused_bisector64_neon_8x8_transpose",
     "src/s3.rs": "s3_f64_w2_w4_neon_and_portable_vertex_gs_emergent_plane_householder",
     "src/msc.rs": "metropolis_msc_64way_checkerboard_binomial64_transpose64x64",
     "src/rgcx.rs": "lemma1_exact_pair_exchange_butterfly2_all_scratch_pool",
-    "src/torus_cert.rs": "fusion_blossom_0_2_12_dual_mwpm_64mib_stack_manhattan_seam_projection",
+    "src/torus_cert.rs": "warpblossom_m2_m3_dual_mwpm_manhattan_seam_projection",
+    "src/kw_window.rs": "khoshbakht_weigel_shifted_planar_mwpm_windows_with_warpblossom_m3_warm_start",
+    "src/bit_torus.rs": "bit_packed_pm1_2d_torus_warpblossom_m2_m3_certifier_and_pldc0001_bundle_writer",
+    "src/bin/verify_torus_cert.rs": "standalone_zero_trust_edmonds_dual_and_primal_cut_certificate_verifier",
     "src/profile.rs": "topology_classifier_and_auto_router_decision_table",
     "src/solver.rs": "trial_batch_orchestrator_4gib_ram_guard_unbiased_checkpoint_curve",
+    "tests/cert_bundle.rs": "end_to_end_zero_trust_certificate_bundle_and_tamper_rejection_tests",
     "tests/repo_contract.rs": "mechanical_zero_comment_zero_local_path_clean_room_validator"
   },
   "cli_subcommands": [
@@ -42,7 +46,11 @@
     },
     {
       "name": "certify",
-      "usage": "phaseloom certify <path> [--attempts N] [--seed N] [--json]"
+      "usage": "phaseloom certify <path> [--attempts N] [--seed N] [--kw-windows N] [--cores N] [--json]"
+    },
+    {
+      "name": "torus-cert",
+      "usage": "phaseloom torus-cert --width W --height H [--seed S] [--kw-windows N] [--cores N] [--emit-cert-bundle DIR] [--json-out PATH]"
     },
     {
       "name": "generate-torus",

@@ -140,6 +140,13 @@ fn parse_dual_cert(data: &[u8]) -> Result<ParsedDualCert, String> {
         return Err("invalid dimensions in dual_cert.bin".to_string());
     }
     let n = n_u64 as usize;
+    let rem_for_y = data.len() - pos;
+    if n.saturating_add(4) > rem_for_y {
+        return Err(format!(
+            "dual_cert.bin too short for {} node duals ({} bytes remaining)",
+            n, rem_for_y
+        ));
+    }
 
     let mut y_2x = Vec::with_capacity(n);
     for _ in 0..n {
@@ -151,6 +158,13 @@ fn parse_dual_cert(data: &[u8]) -> Result<ParsedDualCert, String> {
     }
 
     let num_blossoms = read_u32_le(data, &mut pos)? as usize;
+    let rem_blossom_bytes = data.len() - pos;
+    if num_blossoms > rem_blossom_bytes / 24 {
+        return Err(format!(
+            "blossom count {} exceeds remaining byte capacity ({} bytes)",
+            num_blossoms, rem_blossom_bytes
+        ));
+    }
     let mut blossoms = Vec::with_capacity(num_blossoms);
     for _ in 0..num_blossoms {
         let parent = read_u32_le(data, &mut pos)?;
@@ -163,6 +177,13 @@ fn parse_dual_cert(data: &[u8]) -> Result<ParsedDualCert, String> {
             return Err(format!(
                 "blossom has invalid member count {} (must be odd >= 3)",
                 member_count
+            ));
+        }
+        let rem_member_bytes = data.len() - pos;
+        if member_count > rem_member_bytes / 4 {
+            return Err(format!(
+                "blossom member count {} exceeds remaining byte capacity ({} bytes)",
+                member_count, rem_member_bytes
             ));
         }
         let mut members = Vec::with_capacity(member_count);
@@ -220,8 +241,18 @@ fn propagate_region(
     if seeds.is_empty() {
         return Ok(());
     }
+    let max_allowed_ex = (i64::from(width) + i64::from(height)) * 2;
     let mut max_ex = 0i32;
     for &(_, ex) in seeds {
+        if ex < 0 {
+            return Err(format!("negative moat excess {} in region {}", ex, r));
+        }
+        if i64::from(ex) > max_allowed_ex {
+            return Err(format!(
+                "moat excess {} exceeds upper bound {} in region {}",
+                ex, max_allowed_ex, r
+            ));
+        }
         if ex > max_ex {
             max_ex = ex;
         }
@@ -289,6 +320,12 @@ fn verify_edmonds_dual(
     let n = (width as usize) * (height as usize);
     let n_def = defects.len();
     let n_blossoms = cert.blossoms.len();
+    if n_def.saturating_add(n_blossoms) >= NONE_U32 as usize {
+        return Err(format!(
+            "total dual regions ({} + {}) exceeds u32 region index limit",
+            n_def, n_blossoms
+        ));
+    }
 
     for (v, &d_idx) in defect_idx.iter().enumerate() {
         if d_idx == NONE_U32 && cert.y_2x[v] != 0 {
