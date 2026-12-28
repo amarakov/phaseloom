@@ -1,5 +1,9 @@
 use clap::{Parser, Subcommand};
 use phaseloom::bit_torus::{write_cert_bundle, BitPackedTorus, CertBundleSha256};
+use phaseloom::factorized::{
+    format_binary_spins, solve_factorized, FactorizedIsing, FactorizedKernel, FactorizedRgcxStats,
+    FactorizedSolveConfig,
+};
 use phaseloom::graph::{load_gset_file, write_torus_gset, TorusDim, VertexColoring};
 use phaseloom::kw_window::{solve_kw_from_repair_with_warm, KwWindowRecord};
 use phaseloom::profile::{GraphProfile, KernelKind, ParallelMode, SolveConfig};
@@ -71,10 +75,50 @@ struct SolveArgs {
     json_out: Option<PathBuf>,
 }
 
+#[derive(clap::Args)]
+struct FactorizedArgs {
+    #[arg(help = "Path to PLF binary factorized instance file")]
+    path: PathBuf,
+    #[arg(long, default_value = "s1", help = "Kernel: s1, s3, or sa")]
+    kernel: String,
+    #[arg(short = 'R', long, default_value_t = 16, help = "Replica count R")]
+    replicas: usize,
+    #[arg(short = 's', long, default_value_t = 128, help = "Total sweeps per replica")]
+    sweeps: usize,
+    #[arg(long, default_value_t = 32, help = "Warmup sweeps before first Butterfly2 pass")]
+    warmup: usize,
+    #[arg(short = 'k', long, default_value_t = 32, help = "Sweeps between Butterfly2 passes")]
+    interval: usize,
+    #[arg(long, help = "Fixed step angle alpha in degrees for S1/S3")]
+    alpha: Option<f64>,
+    #[arg(short = 'T', long, help = "Initial temperature T for SA")]
+    temperature: Option<f64>,
+    #[arg(long, help = "Final temperature for geometric SA cooling")]
+    temp_final: Option<f64>,
+    #[arg(long, default_value_t = false, help = "Run exact 0-T greedy quench at end of solve")]
+    quench: bool,
+    #[arg(long, default_value_t = false, help = "Disable Butterfly2 cluster recombination")]
+    no_rgcx: bool,
+    #[arg(long, default_value = "butterfly2", help = "Pair schedule: butterfly2 or all")]
+    pair_schedule: String,
+    #[arg(long, help = "Optional wall-clock time limit in seconds")]
+    time_limit: Option<f64>,
+    #[arg(long, default_value_t = 1, help = "Base random seed")]
+    seed: u64,
+    #[arg(long, help = "CPU worker threads (default: logical cores)")]
+    cores: Option<usize>,
+    #[arg(long, default_value_t = false, help = "Include best binary vector (0/1 string of length N) in JSON output")]
+    emit_spins: bool,
+    #[arg(long, help = "Write full JSON solve report to PATH")]
+    json_out: Option<PathBuf>,
+}
+
 #[derive(Subcommand)]
 enum Commands {
     #[command(about = "Solve a GSET MaxCut instance using auto-routed or explicit kernel settings")]
     Solve(Box<SolveArgs>),
+    #[command(about = "Solve a matrix-free factorized binary inverse problem (0.5*||mu*A*x - b||^2 + reg + linear)")]
+    Factorized(Box<FactorizedArgs>),
     #[command(about = "Inspect graph topology and print auto-selected SolveConfig")]
     Profile {
         #[arg(help = "Path to GSET graph file")]
@@ -182,6 +226,40 @@ struct TorusCertOutput {
     bundle_dir: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     sha256: Option<CertBundleSha256>,
+}
+
+#[derive(Serialize)]
+struct FactorizedCliOutput {
+    kernel: FactorizedKernel,
+    replicas: usize,
+    sweeps_executed: usize,
+    rgcx_enabled: bool,
+    pair_schedule: PairSchedule,
+    quench: bool,
+    seed: u64,
+    cores: usize,
+    alpha_deg_used: f64,
+    temp_init_used: f64,
+    temp_final_used: f64,
+    num_vars: usize,
+    num_meas: usize,
+    nnz_a: usize,
+    num_reg_edges: usize,
+    best_energy: f64,
+    best_data_energy: f64,
+    best_reg_energy: f64,
+    best_linear_energy: f64,
+    best_rel_residual: f64,
+    load_s: f64,
+    wall_s: f64,
+    dynamics_s: f64,
+    rgcx_s: f64,
+    quench_s: f64,
+    rgcx_passes: usize,
+    rgcx_stats: FactorizedRgcxStats,
+    quench_flips: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    best_spins: Option<String>,
 }
 
 fn format_alpha_deg(alpha_deg: f64) -> String {
@@ -655,6 +733,123 @@ fn run() -> Result<(), String> {
                 }
                 let body = serde_json::to_string_pretty(&out)
                     .map_err(|e| format!("failed to serialize torus-cert output: {}", e))?;
+                fs::write(&out_path, body)
+                    .map_err(|e| format!("failed to write '{}': {}", out_path.display(), e))?;
+            }
+            Ok(())
+        }
+        Commands::Factorized(args) => {
+            let FactorizedArgs {
+                path,
+                kernel,
+                replicas,
+                sweeps,
+                warmup,
+                interval,
+                alpha,
+                temperature,
+                temp_final,
+                quench,
+                no_rgcx,
+                pair_schedule,
+                time_limit,
+                seed,
+                cores,
+                emit_spins,
+                json_out,
+            } = *args;
+            let k = FactorizedKernel::parse(&kernel)?;
+            let ps = PairSchedule::parse(&pair_schedule)?;
+            let n_cores = cores.unwrap_or_else(num_cpus::get).max(1);
+            let t_load = Instant::now();
+            let model = FactorizedIsing::load_plf_file(&path)?;
+            let load_s = t_load.elapsed().as_secs_f64();
+
+            let cfg = FactorizedSolveConfig {
+                kernel: k,
+                replicas,
+                sweeps,
+                warmup,
+                interval: if interval == 0 { 1 } else { interval },
+                alpha_deg: alpha,
+                temperature,
+                temp_final,
+                quench,
+                no_rgcx: no_rgcx || interval == 0,
+                pair_schedule: ps,
+                time_limit_s: time_limit,
+                seed,
+                cores: n_cores,
+            };
+            let res = solve_factorized(&model, &cfg)?;
+            let spins = if emit_spins {
+                Some(format_binary_spins(&res.best_x))
+            } else {
+                None
+            };
+            println!(
+                "factorized={} N={} M={} nnz={} reg_edges={} R={} sweeps={} rgcx={} quench={} best_E={:.6} data_E={:.6} reg_E={:.6} rel_res={:.5} wall_s={:.4} (dyn={:.4} rgcx={:.4} q={:.4}) exchanged={}/{}",
+                res.kernel.as_str(),
+                res.num_vars,
+                res.num_meas,
+                res.nnz_a,
+                res.num_reg_edges,
+                res.replicas,
+                res.sweeps_executed,
+                res.rgcx_enabled,
+                res.quench,
+                res.best_energy,
+                res.best_data_energy,
+                res.best_reg_energy,
+                res.best_rel_residual,
+                res.wall_s,
+                res.dynamics_s,
+                res.rgcx_s,
+                res.quench_s,
+                res.rgcx_stats.exchanged_clusters,
+                res.rgcx_stats.total_clusters,
+            );
+            if let Some(out_path) = json_out {
+                if let Some(parent) = out_path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        fs::create_dir_all(parent).map_err(|e| {
+                            format!("failed to create dir '{}': {}", parent.display(), e)
+                        })?;
+                    }
+                }
+                let out = FactorizedCliOutput {
+                    kernel: res.kernel,
+                    replicas: res.replicas,
+                    sweeps_executed: res.sweeps_executed,
+                    rgcx_enabled: res.rgcx_enabled,
+                    pair_schedule: res.pair_schedule,
+                    quench: res.quench,
+                    seed: res.seed,
+                    cores: res.cores,
+                    alpha_deg_used: res.alpha_deg_used,
+                    temp_init_used: res.temp_init_used,
+                    temp_final_used: res.temp_final_used,
+                    num_vars: res.num_vars,
+                    num_meas: res.num_meas,
+                    nnz_a: res.nnz_a,
+                    num_reg_edges: res.num_reg_edges,
+                    best_energy: res.best_energy,
+                    best_data_energy: res.best_data_energy,
+                    best_reg_energy: res.best_reg_energy,
+                    best_linear_energy: res.best_linear_energy,
+                    best_rel_residual: res.best_rel_residual,
+                    load_s,
+                    wall_s: res.wall_s,
+                    dynamics_s: res.dynamics_s,
+                    rgcx_s: res.rgcx_s,
+                    quench_s: res.quench_s,
+                    rgcx_passes: res.rgcx_passes,
+                    rgcx_stats: res.rgcx_stats,
+                    quench_flips: res.quench_flips,
+                    best_spins: spins,
+                };
+                let body = serde_json::to_string_pretty(&out)
+                    .map_err(|e| format!("failed to serialize factorized output: {}", e))?;
                 fs::write(&out_path, body)
                     .map_err(|e| format!("failed to write '{}': {}", out_path.display(), e))?;
             }

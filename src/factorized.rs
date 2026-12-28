@@ -1,0 +1,2221 @@
+use crate::rgcx::{build_butterfly_rounds, PairSchedule, ScratchPool};
+use rand::{Rng, SeedableRng};
+use rand_chacha::ChaCha8Rng;
+use rand_distr::{Distribution, StandardNormal, Uniform};
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use std::fs::File;
+use std::io::{BufReader, BufWriter, Read, Write};
+use std::path::Path;
+use std::time::Instant;
+
+pub const PLF_MAGIC: &[u8; 8] = b"PLFACT01";
+const REFRESH_PERIOD: usize = 16;
+const MAX_PLF_ELEMS: u64 = 1_000_000_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FactorizedKernel {
+    S1,
+    S3,
+    Sa,
+}
+
+impl FactorizedKernel {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.to_ascii_lowercase().as_str() {
+            "s1" => Ok(Self::S1),
+            "s3" => Ok(Self::S3),
+            "sa" | "metropolis" => Ok(Self::Sa),
+            other => Err(format!(
+                "invalid factorized kernel '{}': expected s1, s3, or sa",
+                other
+            )),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::S1 => "s1",
+            Self::S3 => "s3",
+            Self::Sa => "sa",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct FactorizedEnergyBreakdown {
+    pub total: f64,
+    pub data: f64,
+    pub reg: f64,
+    pub linear: f64,
+    pub rel_residual: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExplicitIsingQubo {
+    pub num_vars: usize,
+    pub edges: Vec<(u32, u32, f64)>,
+    pub fields: Vec<f64>,
+    pub const_offset: f64,
+}
+
+impl ExplicitIsingQubo {
+    pub fn eval_binary(&self, x: &[u8]) -> f64 {
+        assert_eq!(x.len(), self.num_vars);
+        let mut e = self.const_offset;
+        for &(u, v, w) in &self.edges {
+            let su = if x[u as usize] != 0 { 1.0 } else { -1.0 };
+            let sv = if x[v as usize] != 0 { 1.0 } else { -1.0 };
+            e += w * su * sv;
+        }
+        for (i, &h) in self.fields.iter().enumerate() {
+            let si = if x[i] != 0 { 1.0 } else { -1.0 };
+            e -= h * si;
+        }
+        e
+    }
+
+    pub fn local_field_s1(&self, u: &[[f64; 2]], i: usize) -> [f64; 2] {
+        assert_eq!(u.len(), self.num_vars);
+        assert!(i < self.num_vars);
+        let mut f = [self.fields[i], 0.0];
+        let target = i as u32;
+        for &(a, b, w) in &self.edges {
+            if a == target {
+                let nb = u[b as usize];
+                f[0] -= w * nb[0];
+                f[1] -= w * nb[1];
+            } else if b == target {
+                let nb = u[a as usize];
+                f[0] -= w * nb[0];
+                f[1] -= w * nb[1];
+            }
+        }
+        f
+    }
+
+    pub fn local_field_s3(&self, q: &[[f64; 4]], i: usize) -> [f64; 4] {
+        assert_eq!(q.len(), self.num_vars);
+        assert!(i < self.num_vars);
+        let mut f = [self.fields[i], 0.0, 0.0, 0.0];
+        let target = i as u32;
+        for &(a, b, w) in &self.edges {
+            if a == target {
+                let nb = q[b as usize];
+                for c in 0..4 {
+                    f[c] -= w * nb[c];
+                }
+            } else if b == target {
+                let nb = q[a as usize];
+                for c in 0..4 {
+                    f[c] -= w * nb[c];
+                }
+            }
+        }
+        f
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FactorizedIsing {
+    num_meas: usize,
+    num_vars: usize,
+    col_offsets: Vec<u32>,
+    row_idx: Vec<u32>,
+    values: Vec<f64>,
+    b: Vec<f64>,
+    b_norm: f64,
+    mu: f64,
+    col_norm_sq: Vec<f64>,
+    reg_edges: Vec<(u32, u32, f64)>,
+    reg_offsets: Vec<u32>,
+    reg_nbr: Vec<u32>,
+    reg_w: Vec<f64>,
+    linear: Vec<f64>,
+    ising_field: Vec<f64>,
+    ising_const: f64,
+    field_scale: f64,
+    energy_scale: f64,
+}
+
+impl FactorizedIsing {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        num_meas: usize,
+        num_vars: usize,
+        col_offsets: Vec<u32>,
+        row_idx: Vec<u32>,
+        values: Vec<f64>,
+        b: Vec<f64>,
+        mu: f64,
+        reg_edges_in: Vec<(u32, u32, f64)>,
+        linear_in: Vec<f64>,
+    ) -> Result<Self, String> {
+        if !mu.is_finite() {
+            return Err("mu must be finite".to_string());
+        }
+        if col_offsets.len() != num_vars + 1 {
+            return Err(format!(
+                "col_offsets length {} does not match num_vars + 1 ({})",
+                col_offsets.len(),
+                num_vars + 1
+            ));
+        }
+        if col_offsets[0] != 0 {
+            return Err("col_offsets[0] must be 0".to_string());
+        }
+        for w in col_offsets.windows(2) {
+            if w[0] > w[1] {
+                return Err("col_offsets must be non-decreasing".to_string());
+            }
+        }
+        let nnz = col_offsets[num_vars] as usize;
+        if row_idx.len() != nnz || values.len() != nnz {
+            return Err(format!(
+                "CSC lengths mismatch: col_offsets[N]={} row_idx={} values={}",
+                nnz,
+                row_idx.len(),
+                values.len()
+            ));
+        }
+        if b.len() != num_meas {
+            return Err(format!(
+                "b length {} does not match num_meas {}",
+                b.len(),
+                num_meas
+            ));
+        }
+        for (m, &bm) in b.iter().enumerate() {
+            if !bm.is_finite() {
+                return Err(format!("non-finite b[{}]", m));
+            }
+        }
+        for (k, (&r, &v)) in row_idx.iter().zip(values.iter()).enumerate() {
+            if (r as usize) >= num_meas {
+                return Err(format!(
+                    "row_idx[{}]={} out of range 0..{}",
+                    k, r, num_meas
+                ));
+            }
+            if !v.is_finite() {
+                return Err(format!("non-finite matrix entry at {}", k));
+            }
+        }
+
+        let linear = if linear_in.is_empty() {
+            vec![0.0; num_vars]
+        } else {
+            if linear_in.len() != num_vars {
+                return Err(format!(
+                    "linear length {} does not match num_vars {}",
+                    linear_in.len(),
+                    num_vars
+                ));
+            }
+            for (i, &ci) in linear_in.iter().enumerate() {
+                if !ci.is_finite() {
+                    return Err(format!("non-finite linear[{}]", i));
+                }
+            }
+            linear_in
+        };
+
+        let mut canon_edges: Vec<(u32, u32, f64)> = Vec::with_capacity(reg_edges_in.len());
+        for (u, v, w) in reg_edges_in {
+            if (u as usize) >= num_vars || (v as usize) >= num_vars {
+                return Err(format!(
+                    "regularizer edge ({}, {}) out of range 0..{}",
+                    u, v, num_vars
+                ));
+            }
+            if u == v {
+                return Err(format!("self-loop in regularizer on vertex {}", u));
+            }
+            if !w.is_finite() {
+                return Err(format!("non-finite regularizer weight on ({}, {})", u, v));
+            }
+            let (a, b_v) = if u < v { (u, v) } else { (v, u) };
+            canon_edges.push((a, b_v, w));
+        }
+        canon_edges.sort_unstable_by(|x, y| x.0.cmp(&y.0).then_with(|| x.1.cmp(&y.1)));
+
+        let mut reg_edges: Vec<(u32, u32, f64)> = Vec::with_capacity(canon_edges.len());
+        for (u, v, w) in canon_edges {
+            if let Some(last) = reg_edges.last_mut() {
+                if last.0 == u && last.1 == v {
+                    last.2 += w;
+                    continue;
+                }
+            }
+            reg_edges.push((u, v, w));
+        }
+        reg_edges.retain(|&(_, _, w)| w != 0.0);
+
+        let mut degrees = vec![0u32; num_vars];
+        for &(u, v, _) in &reg_edges {
+            degrees[u as usize] += 1;
+            degrees[v as usize] += 1;
+        }
+        let mut reg_offsets = vec![0u32; num_vars + 1];
+        for i in 0..num_vars {
+            reg_offsets[i + 1] = reg_offsets[i] + degrees[i];
+        }
+        let total_reg_half = reg_offsets[num_vars] as usize;
+        let mut cursor = reg_offsets[..num_vars].to_vec();
+        let mut reg_pairs = vec![(0u32, 0.0_f64); total_reg_half];
+        for &(u, v, w) in &reg_edges {
+            let pu = cursor[u as usize] as usize;
+            cursor[u as usize] += 1;
+            reg_pairs[pu] = (v, w);
+            let pv = cursor[v as usize] as usize;
+            cursor[v as usize] += 1;
+            reg_pairs[pv] = (u, w);
+        }
+        for i in 0..num_vars {
+            let lo = reg_offsets[i] as usize;
+            let hi = reg_offsets[i + 1] as usize;
+            reg_pairs[lo..hi].sort_unstable_by_key(|&(nbr, _)| nbr);
+        }
+        let mut reg_nbr = Vec::with_capacity(total_reg_half);
+        let mut reg_w = Vec::with_capacity(total_reg_half);
+        for (nbr, w) in reg_pairs {
+            reg_nbr.push(nbr);
+            reg_w.push(w);
+        }
+
+        let mut col_norm_sq = vec![0.0_f64; num_vars];
+        let mut a_ones = vec![0.0_f64; num_meas];
+        for i in 0..num_vars {
+            let lo = col_offsets[i] as usize;
+            let hi = col_offsets[i + 1] as usize;
+            let mut nsq = 0.0_f64;
+            for idx in lo..hi {
+                let m = row_idx[idx] as usize;
+                let a = values[idx];
+                nsq = a.mul_add(a, nsq);
+                a_ones[m] += a;
+            }
+            col_norm_sq[i] = nsq;
+        }
+
+        let mut g = vec![0.0_f64; num_meas];
+        let mut g_norm_sq = 0.0_f64;
+        let mut b_norm_sq = 0.0_f64;
+        for m in 0..num_meas {
+            let gm = (0.5 * mu).mul_add(a_ones[m], -b[m]);
+            g[m] = gm;
+            g_norm_sq = gm.mul_add(gm, g_norm_sq);
+            b_norm_sq = b[m].mul_add(b[m], b_norm_sq);
+        }
+        let b_norm = b_norm_sq.sqrt();
+
+        let mut ising_field = vec![0.0_f64; num_vars];
+        for i in 0..num_vars {
+            let lo = col_offsets[i] as usize;
+            let hi = col_offsets[i + 1] as usize;
+            let mut dot_g = 0.0_f64;
+            for idx in lo..hi {
+                let m = row_idx[idx] as usize;
+                dot_g = values[idx].mul_add(g[m], dot_g);
+            }
+            ising_field[i] = -0.5 * mu * dot_g - 0.5 * linear[i];
+        }
+
+        let mu_sq = mu * mu;
+        let sum_d: f64 = col_norm_sq.iter().sum();
+        let sum_reg_w: f64 = reg_edges.iter().map(|&(_, _, w)| w).sum();
+        let sum_lin: f64 = linear.iter().sum();
+        let ising_const =
+            0.5 * g_norm_sq + 0.125 * mu_sq * sum_d + 0.5 * sum_reg_w + 0.5 * sum_lin;
+
+        let mut field_mags: Vec<f64> = Vec::with_capacity(num_vars);
+        let mut diag_energies: Vec<f64> = Vec::with_capacity(num_vars);
+        for i in 0..num_vars {
+            let rlo = reg_offsets[i] as usize;
+            let rhi = reg_offsets[i + 1] as usize;
+            let mut reg_abs = 0.0_f64;
+            for &w in &reg_w[rlo..rhi] {
+                reg_abs += w.abs();
+            }
+            let fm = 0.25 * mu_sq * col_norm_sq[i] + 0.5 * reg_abs + ising_field[i].abs();
+            if fm > 0.0 {
+                field_mags.push(fm);
+            }
+            let de = 0.5 * mu_sq * col_norm_sq[i];
+            if de > 0.0 {
+                diag_energies.push(de);
+            }
+        }
+        let field_scale = median_positive(&mut field_mags).unwrap_or(1.0);
+        let energy_scale = if let Some(m) = median_positive(&mut diag_energies) {
+            m
+        } else {
+            field_scale
+        };
+
+        Ok(Self {
+            num_meas,
+            num_vars,
+            col_offsets,
+            row_idx,
+            values,
+            b,
+            b_norm,
+            mu,
+            col_norm_sq,
+            reg_edges,
+            reg_offsets,
+            reg_nbr,
+            reg_w,
+            linear,
+            ising_field,
+            ising_const,
+            field_scale,
+            energy_scale,
+        })
+    }
+
+    #[inline]
+    pub fn num_meas(&self) -> usize {
+        self.num_meas
+    }
+
+    #[inline]
+    pub fn num_vars(&self) -> usize {
+        self.num_vars
+    }
+
+    #[inline]
+    pub fn nnz(&self) -> usize {
+        self.values.len()
+    }
+
+    #[inline]
+    pub fn num_reg_edges(&self) -> usize {
+        self.reg_edges.len()
+    }
+
+    #[inline]
+    pub fn mu(&self) -> f64 {
+        self.mu
+    }
+
+    #[inline]
+    pub fn col_offsets(&self) -> &[u32] {
+        &self.col_offsets
+    }
+
+    #[inline]
+    pub fn row_idx(&self) -> &[u32] {
+        &self.row_idx
+    }
+
+    #[inline]
+    pub fn values(&self) -> &[f64] {
+        &self.values
+    }
+
+    #[inline]
+    pub fn b(&self) -> &[f64] {
+        &self.b
+    }
+
+    #[inline]
+    pub fn col_norm_sq(&self) -> &[f64] {
+        &self.col_norm_sq
+    }
+
+    #[inline]
+    pub fn reg_edges(&self) -> &[(u32, u32, f64)] {
+        &self.reg_edges
+    }
+
+    #[inline]
+    pub fn linear(&self) -> &[f64] {
+        &self.linear
+    }
+
+    #[inline]
+    pub fn ising_field(&self) -> &[f64] {
+        &self.ising_field
+    }
+
+    #[inline]
+    pub fn ising_const(&self) -> f64 {
+        self.ising_const
+    }
+
+    #[inline]
+    pub fn field_scale(&self) -> f64 {
+        self.field_scale
+    }
+
+    #[inline]
+    pub fn energy_scale(&self) -> f64 {
+        self.energy_scale
+    }
+
+    pub fn compute_scalar_residual(&self, x: &[u8]) -> Vec<f64> {
+        assert_eq!(x.len(), self.num_vars);
+        let mut res = Vec::with_capacity(self.num_meas);
+        for &bm in &self.b {
+            res.push(-bm);
+        }
+        let mu = self.mu;
+        for (i, &xi) in x.iter().enumerate() {
+            if xi != 0 {
+                let lo = self.col_offsets[i] as usize;
+                let hi = self.col_offsets[i + 1] as usize;
+                for idx in lo..hi {
+                    let m = self.row_idx[idx] as usize;
+                    res[m] = mu.mul_add(self.values[idx], res[m]);
+                }
+            }
+        }
+        res
+    }
+
+    pub fn refresh_scalar_residual(&self, x: &[u8], res: &mut [f64]) {
+        assert_eq!(x.len(), self.num_vars);
+        assert_eq!(res.len(), self.num_meas);
+        for (slot, &bm) in res.iter_mut().zip(self.b.iter()) {
+            *slot = -bm;
+        }
+        let mu = self.mu;
+        for (i, &xi) in x.iter().enumerate() {
+            if xi != 0 {
+                let lo = self.col_offsets[i] as usize;
+                let hi = self.col_offsets[i + 1] as usize;
+                for idx in lo..hi {
+                    let m = self.row_idx[idx] as usize;
+                    res[m] = mu.mul_add(self.values[idx], res[m]);
+                }
+            }
+        }
+    }
+
+    pub fn eval_binary_from_residual(&self, x: &[u8], res: &[f64]) -> FactorizedEnergyBreakdown {
+        assert_eq!(x.len(), self.num_vars);
+        assert_eq!(res.len(), self.num_meas);
+        let mut res_sq = 0.0_f64;
+        for &r in res {
+            res_sq = r.mul_add(r, res_sq);
+        }
+        let data = 0.5 * res_sq;
+        let mut reg = 0.0_f64;
+        for &(u, v, w) in &self.reg_edges {
+            if (x[u as usize] != 0) != (x[v as usize] != 0) {
+                reg += w;
+            }
+        }
+        let mut lin = 0.0_f64;
+        for (i, &ci) in self.linear.iter().enumerate() {
+            if x[i] != 0 {
+                lin += ci;
+            }
+        }
+        let rel_residual = if self.b_norm > 1e-15 {
+            res_sq.sqrt() / self.b_norm
+        } else {
+            res_sq.sqrt()
+        };
+        FactorizedEnergyBreakdown {
+            total: data + reg + lin,
+            data,
+            reg,
+            linear: lin,
+            rel_residual,
+        }
+    }
+
+    pub fn eval_binary(&self, x: &[u8]) -> f64 {
+        let res = self.compute_scalar_residual(x);
+        self.eval_binary_from_residual(x, &res).total
+    }
+
+    pub fn eval_binary_breakdown(&self, x: &[u8]) -> FactorizedEnergyBreakdown {
+        let res = self.compute_scalar_residual(x);
+        self.eval_binary_from_residual(x, &res)
+    }
+
+    #[inline]
+    pub fn single_flip_delta(&self, x: &[u8], res: &[f64], i: usize) -> f64 {
+        let xi = x[i] != 0;
+        let dx = if xi { -1.0 } else { 1.0 };
+        let lo = self.col_offsets[i] as usize;
+        let hi = self.col_offsets[i + 1] as usize;
+        let mut dot_ra = 0.0_f64;
+        for idx in lo..hi {
+            let m = self.row_idx[idx] as usize;
+            dot_ra = self.values[idx].mul_add(res[m], dot_ra);
+        }
+        let mu = self.mu;
+        let d_data = dx * mu * dot_ra + 0.5 * mu * mu * self.col_norm_sq[i];
+        let rlo = self.reg_offsets[i] as usize;
+        let rhi = self.reg_offsets[i + 1] as usize;
+        let mut d_reg = 0.0_f64;
+        for e in rlo..rhi {
+            let j = self.reg_nbr[e] as usize;
+            let w = self.reg_w[e];
+            if (x[j] != 0) == xi {
+                d_reg += w;
+            } else {
+                d_reg -= w;
+            }
+        }
+        d_data + d_reg + self.linear[i] * dx
+    }
+
+    #[inline]
+    pub fn apply_single_flip(&self, x: &mut [u8], res: &mut [f64], i: usize) {
+        let xi = x[i] != 0;
+        let mu_dx = if xi { -self.mu } else { self.mu };
+        x[i] = u8::from(!xi);
+        let lo = self.col_offsets[i] as usize;
+        let hi = self.col_offsets[i + 1] as usize;
+        for idx in lo..hi {
+            let m = self.row_idx[idx] as usize;
+            res[m] = mu_dx.mul_add(self.values[idx], res[m]);
+        }
+    }
+
+    pub fn quench_binary(
+        &self,
+        x: &mut [u8],
+        res: &mut [f64],
+        max_passes: usize,
+    ) -> (f64, usize) {
+        assert_eq!(x.len(), self.num_vars);
+        assert_eq!(res.len(), self.num_meas);
+        let mut total_flips = 0usize;
+        for _ in 0..max_passes {
+            let mut pass_flips = 0usize;
+            for i in 0..self.num_vars {
+                let de = self.single_flip_delta(x, res, i);
+                if de < -1e-12 {
+                    self.apply_single_flip(x, res, i);
+                    pass_flips += 1;
+                }
+            }
+            total_flips += pass_flips;
+            if pass_flips == 0 {
+                break;
+            }
+        }
+        self.refresh_scalar_residual(x, res);
+        let energy = self.eval_binary_from_residual(x, res).total;
+        (energy, total_flips)
+    }
+
+    pub fn compute_ray_residual_s1(&self, u: &[[f64; 2]]) -> Vec<[f64; 2]> {
+        assert_eq!(u.len(), self.num_vars);
+        let mut ray_res = vec![[0.0_f64; 2]; self.num_meas];
+        self.refresh_ray_residual_s1(u, &mut ray_res);
+        ray_res
+    }
+
+    pub fn refresh_ray_residual_s1(&self, u: &[[f64; 2]], ray_res: &mut [[f64; 2]]) {
+        assert_eq!(u.len(), self.num_vars);
+        assert_eq!(ray_res.len(), self.num_meas);
+        ray_res.fill([0.0; 2]);
+        for (i, ui) in u.iter().enumerate() {
+            let lo = self.col_offsets[i] as usize;
+            let hi = self.col_offsets[i + 1] as usize;
+            let u0 = ui[0];
+            let u1 = ui[1];
+            for idx in lo..hi {
+                let m = self.row_idx[idx] as usize;
+                let a = self.values[idx];
+                ray_res[m][0] = a.mul_add(u0, ray_res[m][0]);
+                ray_res[m][1] = a.mul_add(u1, ray_res[m][1]);
+            }
+        }
+    }
+
+    #[inline]
+    pub fn local_field_s1(
+        &self,
+        u: &[[f64; 2]],
+        ray_res: &[[f64; 2]],
+        i: usize,
+    ) -> [f64; 2] {
+        let lo = self.col_offsets[i] as usize;
+        let hi = self.col_offsets[i + 1] as usize;
+        let mut dot0 = 0.0_f64;
+        let mut dot1 = 0.0_f64;
+        for idx in lo..hi {
+            let m = self.row_idx[idx] as usize;
+            let a = self.values[idx];
+            let rm = ray_res[m];
+            dot0 = a.mul_add(rm[0], dot0);
+            dot1 = a.mul_add(rm[1], dot1);
+        }
+        let coeff = -0.25 * self.mu * self.mu;
+        let di = self.col_norm_sq[i];
+        let ui = u[i];
+        let mut f0 = coeff * (dot0 - di * ui[0]) + self.ising_field[i];
+        let mut f1 = coeff * (dot1 - di * ui[1]);
+        let rlo = self.reg_offsets[i] as usize;
+        let rhi = self.reg_offsets[i + 1] as usize;
+        for e in rlo..rhi {
+            let j = self.reg_nbr[e] as usize;
+            let w_half = 0.5 * self.reg_w[e];
+            let uj = u[j];
+            f0 = w_half.mul_add(uj[0], f0);
+            f1 = w_half.mul_add(uj[1], f1);
+        }
+        [f0, f1]
+    }
+
+    pub fn compute_ray_residual_s3(&self, q: &[[f64; 4]]) -> Vec<[f64; 4]> {
+        assert_eq!(q.len(), self.num_vars);
+        let mut ray_res = vec![[0.0_f64; 4]; self.num_meas];
+        self.refresh_ray_residual_s3(q, &mut ray_res);
+        ray_res
+    }
+
+    pub fn refresh_ray_residual_s3(&self, q: &[[f64; 4]], ray_res: &mut [[f64; 4]]) {
+        assert_eq!(q.len(), self.num_vars);
+        assert_eq!(ray_res.len(), self.num_meas);
+        ray_res.fill([0.0; 4]);
+        for (i, qi) in q.iter().enumerate() {
+            let lo = self.col_offsets[i] as usize;
+            let hi = self.col_offsets[i + 1] as usize;
+            let q0 = qi[0];
+            let q1 = qi[1];
+            let q2 = qi[2];
+            let q3 = qi[3];
+            for idx in lo..hi {
+                let m = self.row_idx[idx] as usize;
+                let a = self.values[idx];
+                let rm = &mut ray_res[m];
+                rm[0] = a.mul_add(q0, rm[0]);
+                rm[1] = a.mul_add(q1, rm[1]);
+                rm[2] = a.mul_add(q2, rm[2]);
+                rm[3] = a.mul_add(q3, rm[3]);
+            }
+        }
+    }
+
+    #[inline]
+    pub fn local_field_s3(
+        &self,
+        q: &[[f64; 4]],
+        ray_res: &[[f64; 4]],
+        i: usize,
+    ) -> [f64; 4] {
+        let lo = self.col_offsets[i] as usize;
+        let hi = self.col_offsets[i + 1] as usize;
+        let mut d0 = 0.0_f64;
+        let mut d1 = 0.0_f64;
+        let mut d2 = 0.0_f64;
+        let mut d3 = 0.0_f64;
+        for idx in lo..hi {
+            let m = self.row_idx[idx] as usize;
+            let a = self.values[idx];
+            let rm = ray_res[m];
+            d0 = a.mul_add(rm[0], d0);
+            d1 = a.mul_add(rm[1], d1);
+            d2 = a.mul_add(rm[2], d2);
+            d3 = a.mul_add(rm[3], d3);
+        }
+        let coeff = -0.25 * self.mu * self.mu;
+        let di = self.col_norm_sq[i];
+        let qi = q[i];
+        let mut f0 = coeff * (d0 - di * qi[0]) + self.ising_field[i];
+        let mut f1 = coeff * (d1 - di * qi[1]);
+        let mut f2 = coeff * (d2 - di * qi[2]);
+        let mut f3 = coeff * (d3 - di * qi[3]);
+        let rlo = self.reg_offsets[i] as usize;
+        let rhi = self.reg_offsets[i + 1] as usize;
+        for e in rlo..rhi {
+            let j = self.reg_nbr[e] as usize;
+            let w_half = 0.5 * self.reg_w[e];
+            let qj = q[j];
+            f0 = w_half.mul_add(qj[0], f0);
+            f1 = w_half.mul_add(qj[1], f1);
+            f2 = w_half.mul_add(qj[2], f2);
+            f3 = w_half.mul_add(qj[3], f3);
+        }
+        [f0, f1, f2, f3]
+    }
+
+    pub fn eval_cluster_delta(
+        &self,
+        x: &[u8],
+        res: &[f64],
+        cluster: &[u32],
+        ws: &mut ButterflyWorkspace,
+    ) -> f64 {
+        assert_eq!(x.len(), self.num_vars);
+        assert_eq!(res.len(), self.num_meas);
+        ws.next_member_stamp();
+        let m_stamp = ws.cur_member_stamp;
+        for &v in cluster {
+            ws.member_stamp[v as usize] = m_stamp;
+        }
+        let (de, _, _) = self.eval_cluster_delta_stamped(x, res, cluster, ws, m_stamp);
+        de
+    }
+
+    fn eval_cluster_delta_stamped(
+        &self,
+        x: &[u8],
+        res: &[f64],
+        cluster: &[u32],
+        ws: &mut ButterflyWorkspace,
+        member_stamp: u32,
+    ) -> (f64, f64, f64) {
+        ws.next_ray_stamp();
+        let r_stamp = ws.cur_ray_stamp;
+        ws.touched_rays.clear();
+
+        let mu = self.mu;
+        let mut d_reg = 0.0_f64;
+        let mut d_lin = 0.0_f64;
+
+        for &v in cluster {
+            let i = v as usize;
+            let xi = x[i] != 0;
+            let dx = if xi { -1.0 } else { 1.0 };
+            d_lin += self.linear[i] * dx;
+            let mu_dx = mu * dx;
+
+            let lo = self.col_offsets[i] as usize;
+            let hi = self.col_offsets[i + 1] as usize;
+            for idx in lo..hi {
+                let m = self.row_idx[idx] as usize;
+                let term = mu_dx * self.values[idx];
+                if ws.ray_stamp[m] != r_stamp {
+                    ws.ray_stamp[m] = r_stamp;
+                    ws.delta_r[m] = term;
+                    ws.touched_rays.push(m as u32);
+                } else {
+                    ws.delta_r[m] += term;
+                }
+            }
+
+            let rlo = self.reg_offsets[i] as usize;
+            let rhi = self.reg_offsets[i + 1] as usize;
+            for e in rlo..rhi {
+                let j = self.reg_nbr[e] as usize;
+                if ws.member_stamp[j] == member_stamp {
+                    continue;
+                }
+                let w = self.reg_w[e];
+                if (x[j] != 0) == xi {
+                    d_reg += w;
+                } else {
+                    d_reg -= w;
+                }
+            }
+        }
+
+        let mut d_data = 0.0_f64;
+        for &m_u32 in &ws.touched_rays {
+            let m = m_u32 as usize;
+            let dr = ws.delta_r[m];
+            d_data = dr.mul_add(res[m] + 0.5 * dr, d_data);
+        }
+        (d_data + d_reg + d_lin, d_reg, d_lin)
+    }
+
+    pub fn to_explicit_ising_qubo(&self) -> ExplicitIsingQubo {
+        let n = self.num_vars;
+        let mut row_entries: Vec<Vec<(u32, f64)>> = vec![Vec::new(); self.num_meas];
+        for col in 0..n {
+            let lo = self.col_offsets[col] as usize;
+            let hi = self.col_offsets[col + 1] as usize;
+            for idx in lo..hi {
+                row_entries[self.row_idx[idx] as usize].push((col as u32, self.values[idx]));
+            }
+        }
+
+        let mut raw_pairs: Vec<(u32, u32, f64)> = Vec::new();
+        let scale = 0.25 * self.mu * self.mu;
+        for entries in &row_entries {
+            let k = entries.len();
+            for p in 0..k {
+                let (u, au) = entries[p];
+                for &(v, av) in entries.iter().take(k).skip(p + 1) {
+                    let (a, b) = if u < v { (u, v) } else { (v, u) };
+                    raw_pairs.push((a, b, scale * au * av));
+                }
+            }
+        }
+        for &(u, v, w) in &self.reg_edges {
+            raw_pairs.push((u, v, -0.5 * w));
+        }
+        raw_pairs.sort_unstable_by(|x, y| x.0.cmp(&y.0).then_with(|| x.1.cmp(&y.1)));
+
+        let mut edges: Vec<(u32, u32, f64)> = Vec::new();
+        for (u, v, w) in raw_pairs {
+            if let Some(last) = edges.last_mut() {
+                if last.0 == u && last.1 == v {
+                    last.2 += w;
+                    continue;
+                }
+            }
+            edges.push((u, v, w));
+        }
+        edges.retain(|&(_, _, w)| w.abs() > 0.0);
+
+        ExplicitIsingQubo {
+            num_vars: n,
+            edges,
+            fields: self.ising_field.clone(),
+            const_offset: self.ising_const,
+        }
+    }
+
+    pub fn write_plf_file(&self, path: &Path) -> Result<(), String> {
+        let file = File::create(path)
+            .map_err(|e| format!("failed to create '{}': {}", path.display(), e))?;
+        let mut w = BufWriter::new(file);
+        let has_linear = self.linear.iter().any(|&c| c != 0.0);
+        w.write_all(PLF_MAGIC)
+            .map_err(|e| format!("failed to write header magic: {}", e))?;
+        w.write_all(&(self.num_meas as u64).to_le_bytes())
+            .map_err(|e| format!("write error: {}", e))?;
+        w.write_all(&(self.num_vars as u64).to_le_bytes())
+            .map_err(|e| format!("write error: {}", e))?;
+        w.write_all(&(self.values.len() as u64).to_le_bytes())
+            .map_err(|e| format!("write error: {}", e))?;
+        w.write_all(&(self.reg_edges.len() as u64).to_le_bytes())
+            .map_err(|e| format!("write error: {}", e))?;
+        w.write_all(&(u64::from(has_linear)).to_le_bytes())
+            .map_err(|e| format!("write error: {}", e))?;
+        w.write_all(&self.mu.to_le_bytes())
+            .map_err(|e| format!("write error: {}", e))?;
+
+        write_u32_slice(&mut w, &self.col_offsets)?;
+        write_u32_slice(&mut w, &self.row_idx)?;
+        write_f64_slice(&mut w, &self.values)?;
+        write_f64_slice(&mut w, &self.b)?;
+
+        let reg_u: Vec<u32> = self.reg_edges.iter().map(|e| e.0).collect();
+        let reg_v: Vec<u32> = self.reg_edges.iter().map(|e| e.1).collect();
+        let reg_w: Vec<f64> = self.reg_edges.iter().map(|e| e.2).collect();
+        write_u32_slice(&mut w, &reg_u)?;
+        write_u32_slice(&mut w, &reg_v)?;
+        write_f64_slice(&mut w, &reg_w)?;
+
+        if has_linear {
+            write_f64_slice(&mut w, &self.linear)?;
+        }
+        w.flush()
+            .map_err(|e| format!("failed to flush '{}': {}", path.display(), e))?;
+        Ok(())
+    }
+
+    pub fn load_plf_file(path: &Path) -> Result<Self, String> {
+        let file = File::open(path)
+            .map_err(|e| format!("failed to open '{}': {}", path.display(), e))?;
+        let mut r = BufReader::new(file);
+        let mut magic = [0u8; 8];
+        r.read_exact(&mut magic)
+            .map_err(|e| format!("failed to read PLF magic from '{}': {}", path.display(), e))?;
+        if &magic != PLF_MAGIC {
+            return Err(format!("invalid PLF magic in '{}'", path.display()));
+        }
+        let num_meas_u64 = read_u64_le(&mut r)?;
+        let num_vars_u64 = read_u64_le(&mut r)?;
+        let nnz_u64 = read_u64_le(&mut r)?;
+        let num_reg_u64 = read_u64_le(&mut r)?;
+        let has_linear_u64 = read_u64_le(&mut r)?;
+        let mu = read_f64_le(&mut r)?;
+
+        if num_meas_u64 > MAX_PLF_ELEMS
+            || num_vars_u64 > MAX_PLF_ELEMS
+            || nnz_u64 > MAX_PLF_ELEMS
+            || num_reg_u64 > MAX_PLF_ELEMS
+        {
+            return Err("PLF header dimensions exceed safety bound".to_string());
+        }
+        if has_linear_u64 > 1 {
+            return Err(format!(
+                "invalid PLF has_linear flag: {}",
+                has_linear_u64
+            ));
+        }
+
+        let num_meas = num_meas_u64 as usize;
+        let num_vars = num_vars_u64 as usize;
+        let nnz = nnz_u64 as usize;
+        let num_reg = num_reg_u64 as usize;
+
+        let col_offsets = read_u32_vec(&mut r, num_vars + 1)?;
+        let row_idx = read_u32_vec(&mut r, nnz)?;
+        let values = read_f64_vec(&mut r, nnz)?;
+        let b = read_f64_vec(&mut r, num_meas)?;
+        let reg_u = read_u32_vec(&mut r, num_reg)?;
+        let reg_v = read_u32_vec(&mut r, num_reg)?;
+        let reg_w = read_f64_vec(&mut r, num_reg)?;
+
+        let mut reg_edges = Vec::with_capacity(num_reg);
+        for k in 0..num_reg {
+            reg_edges.push((reg_u[k], reg_v[k], reg_w[k]));
+        }
+        let linear = if has_linear_u64 == 1 {
+            read_f64_vec(&mut r, num_vars)?
+        } else {
+            Vec::new()
+        };
+
+        Self::new(
+            num_meas,
+            num_vars,
+            col_offsets,
+            row_idx,
+            values,
+            b,
+            mu,
+            reg_edges,
+            linear,
+        )
+    }
+}
+
+fn median_positive(vals: &mut [f64]) -> Option<f64> {
+    if vals.is_empty() {
+        return None;
+    }
+    vals.sort_unstable_by(|a, b| a.total_cmp(b));
+    let mid = vals.len() / 2;
+    let m = if vals.len() % 2 == 1 {
+        vals[mid]
+    } else {
+        0.5 * (vals[mid - 1] + vals[mid])
+    };
+    if m.is_finite() && m > 0.0 {
+        Some(m)
+    } else {
+        None
+    }
+}
+
+fn write_u32_slice(w: &mut impl Write, data: &[u32]) -> Result<(), String> {
+    let mut buf = Vec::with_capacity(data.len().min(65536) * 4);
+    for chunk in data.chunks(65536) {
+        buf.clear();
+        for &v in chunk {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        w.write_all(&buf)
+            .map_err(|e| format!("failed to write u32 payload: {}", e))?;
+    }
+    Ok(())
+}
+
+fn write_f64_slice(w: &mut impl Write, data: &[f64]) -> Result<(), String> {
+    let mut buf = Vec::with_capacity(data.len().min(65536) * 8);
+    for chunk in data.chunks(65536) {
+        buf.clear();
+        for &v in chunk {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        w.write_all(&buf)
+            .map_err(|e| format!("failed to write f64 payload: {}", e))?;
+    }
+    Ok(())
+}
+
+fn read_u64_le(r: &mut impl Read) -> Result<u64, String> {
+    let mut b = [0u8; 8];
+    r.read_exact(&mut b)
+        .map_err(|e| format!("failed to read u64: {}", e))?;
+    Ok(u64::from_le_bytes(b))
+}
+
+fn read_f64_le(r: &mut impl Read) -> Result<f64, String> {
+    let mut b = [0u8; 8];
+    r.read_exact(&mut b)
+        .map_err(|e| format!("failed to read f64: {}", e))?;
+    Ok(f64::from_le_bytes(b))
+}
+
+fn read_u32_vec(r: &mut impl Read, count: usize) -> Result<Vec<u32>, String> {
+    let mut raw = vec![0u8; count * 4];
+    r.read_exact(&mut raw)
+        .map_err(|e| format!("failed to read u32 vector of len {}: {}", count, e))?;
+    let mut out = Vec::with_capacity(count);
+    for chunk in raw.chunks_exact(4) {
+        out.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+    }
+    Ok(out)
+}
+
+fn read_f64_vec(r: &mut impl Read, count: usize) -> Result<Vec<f64>, String> {
+    let mut raw = vec![0u8; count * 8];
+    r.read_exact(&mut raw)
+        .map_err(|e| format!("failed to read f64 vector of len {}: {}", count, e))?;
+    let mut out = Vec::with_capacity(count);
+    for chunk in raw.chunks_exact(8) {
+        out.push(f64::from_le_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ]));
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Clone)]
+pub struct ButterflyWorkspace {
+    disagree: Vec<u8>,
+    visit_stamp: Vec<u32>,
+    cur_visit_stamp: u32,
+    member_stamp: Vec<u32>,
+    cur_member_stamp: u32,
+    ray_stamp: Vec<u32>,
+    cur_ray_stamp: u32,
+    delta_r: Vec<f64>,
+    touched_rays: Vec<u32>,
+    cluster: Vec<u32>,
+}
+
+impl ButterflyWorkspace {
+    pub fn new(model: &FactorizedIsing) -> Self {
+        Self {
+            disagree: vec![0u8; model.num_vars],
+            visit_stamp: vec![0u32; model.num_vars],
+            cur_visit_stamp: 0,
+            member_stamp: vec![0u32; model.num_vars],
+            cur_member_stamp: 0,
+            ray_stamp: vec![0u32; model.num_meas],
+            cur_ray_stamp: 0,
+            delta_r: vec![0.0_f64; model.num_meas],
+            touched_rays: Vec::with_capacity(model.num_meas.min(4096)),
+            cluster: Vec::with_capacity(model.num_vars.min(4096)),
+        }
+    }
+
+    #[inline]
+    fn next_visit_stamp(&mut self) {
+        self.cur_visit_stamp = self.cur_visit_stamp.wrapping_add(1);
+        if self.cur_visit_stamp == 0 {
+            self.visit_stamp.fill(0);
+            self.cur_visit_stamp = 1;
+        }
+    }
+
+    #[inline]
+    fn next_member_stamp(&mut self) {
+        self.cur_member_stamp = self.cur_member_stamp.wrapping_add(1);
+        if self.cur_member_stamp == 0 {
+            self.member_stamp.fill(0);
+            self.cur_member_stamp = 1;
+        }
+    }
+
+    #[inline]
+    fn next_ray_stamp(&mut self) {
+        self.cur_ray_stamp = self.cur_ray_stamp.wrapping_add(1);
+        if self.cur_ray_stamp == 0 {
+            self.ray_stamp.fill(0);
+            self.cur_ray_stamp = 1;
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct FactorizedRgcxStats {
+    pub total_pairs: usize,
+    pub skipped_identical_pairs: usize,
+    pub total_clusters: usize,
+    pub exchanged_clusters: usize,
+    pub total_energy_gain: f64,
+}
+
+impl FactorizedRgcxStats {
+    #[inline]
+    pub fn merge(&mut self, other: Self) {
+        self.total_pairs += other.total_pairs;
+        self.skipped_identical_pairs += other.skipped_identical_pairs;
+        self.total_clusters += other.total_clusters;
+        self.exchanged_clusters += other.exchanged_clusters;
+        self.total_energy_gain += other.total_energy_gain;
+    }
+}
+
+#[derive(Debug, Clone)]
+enum ContState {
+    None,
+    S1 {
+        u: Vec<[f64; 2]>,
+        ray_res: Vec<[f64; 2]>,
+        dirty: bool,
+    },
+    S3 {
+        q: Vec<[f64; 4]>,
+        ray_res: Vec<[f64; 4]>,
+        dirty: bool,
+    },
+}
+
+impl ContState {
+    fn swap_cluster(&mut self, other: &mut Self, cluster: &[u32]) {
+        match (self, other) {
+            (
+                ContState::S1 {
+                    u: ua,
+                    dirty: da,
+                    ..
+                },
+                ContState::S1 {
+                    u: ub,
+                    dirty: db,
+                    ..
+                },
+            ) => {
+                for &v in cluster {
+                    let idx = v as usize;
+                    std::mem::swap(&mut ua[idx], &mut ub[idx]);
+                }
+                *da = true;
+                *db = true;
+            }
+            (
+                ContState::S3 {
+                    q: qa,
+                    dirty: da,
+                    ..
+                },
+                ContState::S3 {
+                    q: qb,
+                    dirty: db,
+                    ..
+                },
+            ) => {
+                for &v in cluster {
+                    let idx = v as usize;
+                    std::mem::swap(&mut qa[idx], &mut qb[idx]);
+                }
+                *da = true;
+                *db = true;
+            }
+            _ => {}
+        }
+    }
+}
+
+struct FactorizedReplica {
+    x: Vec<u8>,
+    res: Vec<f64>,
+    energy: f64,
+    best_x: Vec<u8>,
+    best_energy: f64,
+    order: Vec<u32>,
+    rng: ChaCha8Rng,
+    cont: ContState,
+    sweep_idx: usize,
+}
+
+impl FactorizedReplica {
+    fn new(model: &FactorizedIsing, kernel: FactorizedKernel, seed: u64) -> Self {
+        let n = model.num_vars;
+        let mut rng = ChaCha8Rng::seed_from_u64(seed);
+        let order: Vec<u32> = (0..n as u32).collect();
+        let (x, cont) = match kernel {
+            FactorizedKernel::S1 => {
+                let dist = Uniform::new(0.0_f64, 2.0 * std::f64::consts::PI)
+                    .expect("valid uniform range");
+                let mut u = Vec::with_capacity(n);
+                let mut x = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let ang = dist.sample(&mut rng);
+                    let (s, c) = ang.sin_cos();
+                    u.push([c, s]);
+                    x.push(u8::from(c >= 0.0));
+                }
+                let ray_res = model.compute_ray_residual_s1(&u);
+                (
+                    x,
+                    ContState::S1 {
+                        u,
+                        ray_res,
+                        dirty: false,
+                    },
+                )
+            }
+            FactorizedKernel::S3 => {
+                let mut q = Vec::with_capacity(n);
+                let mut x = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let v = random_unit_4d(&mut rng);
+                    x.push(u8::from(v[0] >= 0.0));
+                    q.push(v);
+                }
+                let ray_res = model.compute_ray_residual_s3(&q);
+                (
+                    x,
+                    ContState::S3 {
+                        q,
+                        ray_res,
+                        dirty: false,
+                    },
+                )
+            }
+            FactorizedKernel::Sa => {
+                let mut x = Vec::with_capacity(n);
+                for _ in 0..n {
+                    x.push(u8::from(rng.random::<bool>()));
+                }
+                (x, ContState::None)
+            }
+        };
+        let res = model.compute_scalar_residual(&x);
+        let energy = model.eval_binary_from_residual(&x, &res).total;
+        let best_x = x.clone();
+        Self {
+            x,
+            res,
+            energy,
+            best_x,
+            best_energy: energy,
+            order,
+            rng,
+            cont,
+            sweep_idx: 0,
+        }
+    }
+
+    fn shuffle_order(&mut self) {
+        let n = self.order.len();
+        for i in (1..n).rev() {
+            let j = self.rng.random_range(0..=i);
+            self.order.swap(i, j);
+        }
+    }
+
+    fn step_s1_sweeps(&mut self, model: &FactorizedIsing, num_sweeps: usize, alpha_rad: f64) {
+        if let ContState::S1 {
+            u,
+            ray_res,
+            dirty,
+        } = &mut self.cont
+        {
+            if *dirty {
+                model.refresh_ray_residual_s1(u, ray_res);
+                *dirty = false;
+            }
+            let alpha_eff = alpha_rad / model.field_scale.max(1e-15);
+            let n = model.num_vars;
+            for step_pos in 0..num_sweeps {
+                let len = self.order.len();
+                for i in (1..len).rev() {
+                    let j = self.rng.random_range(0..=i);
+                    self.order.swap(i, j);
+                }
+                for &idx_u32 in &self.order {
+                    let i = idx_u32 as usize;
+                    let old_u = u[i];
+                    let f = model.local_field_s1(u, ray_res, i);
+                    let f_dot_u = f[0].mul_add(old_u[0], f[1] * old_u[1]);
+                    let tau = old_u[0].mul_add(f[1], -old_u[1] * f[0]);
+                    let abs_tau = tau.abs();
+                    if abs_tau <= 1e-15 {
+                        continue;
+                    }
+                    let phi = abs_tau.atan2(f_dot_u);
+                    let desired = alpha_eff * abs_tau;
+                    let new_u = if desired >= phi - 1e-12 {
+                        let fnrm = f[0].hypot(f[1]);
+                        if fnrm > 1e-15 {
+                            [f[0] / fnrm, f[1] / fnrm]
+                        } else {
+                            continue;
+                        }
+                    } else {
+                        let dtheta = if tau > 0.0 { desired } else { -desired };
+                        let (st, ct) = dtheta.sin_cos();
+                        let nu0 = old_u[0].mul_add(ct, -old_u[1] * st);
+                        let nu1 = old_u[0].mul_add(st, old_u[1] * ct);
+                        let inv = 1.0 / nu0.hypot(nu1).max(1e-15);
+                        [nu0 * inv, nu1 * inv]
+                    };
+                    let du0 = new_u[0] - old_u[0];
+                    let du1 = new_u[1] - old_u[1];
+                    u[i] = new_u;
+                    let lo = model.col_offsets[i] as usize;
+                    let hi = model.col_offsets[i + 1] as usize;
+                    for k in lo..hi {
+                        let m = model.row_idx[k] as usize;
+                        let a = model.values[k];
+                        ray_res[m][0] = a.mul_add(du0, ray_res[m][0]);
+                        ray_res[m][1] = a.mul_add(du1, ray_res[m][1]);
+                    }
+                }
+                self.sweep_idx += 1;
+                if self.sweep_idx % REFRESH_PERIOD == 0 || step_pos + 1 == num_sweeps {
+                    for slot in u.iter_mut() {
+                        let inv = 1.0 / slot[0].hypot(slot[1]).max(1e-15);
+                        slot[0] *= inv;
+                        slot[1] *= inv;
+                    }
+                    model.refresh_ray_residual_s1(u, ray_res);
+                }
+            }
+            for (xi, ui) in self.x.iter_mut().zip(u.iter()).take(n) {
+                *xi = u8::from(ui[0] >= 0.0);
+            }
+            model.refresh_scalar_residual(&self.x, &mut self.res);
+            self.energy = model.eval_binary_from_residual(&self.x, &self.res).total;
+            if self.energy < self.best_energy {
+                self.best_energy = self.energy;
+                self.best_x.clone_from(&self.x);
+            }
+        }
+    }
+
+    fn step_s3_sweeps(&mut self, model: &FactorizedIsing, num_sweeps: usize, alpha_rad: f64) {
+        if let ContState::S3 {
+            q,
+            ray_res,
+            dirty,
+        } = &mut self.cont
+        {
+            if *dirty {
+                model.refresh_ray_residual_s3(q, ray_res);
+                *dirty = false;
+            }
+            let alpha_eff = alpha_rad / model.field_scale.max(1e-15);
+            let n = model.num_vars;
+            for step_pos in 0..num_sweeps {
+                let len = self.order.len();
+                for i in (1..len).rev() {
+                    let j = self.rng.random_range(0..=i);
+                    self.order.swap(i, j);
+                }
+                for &idx_u32 in &self.order {
+                    let i = idx_u32 as usize;
+                    let old_q = q[i];
+                    let f = model.local_field_s3(q, ray_res, i);
+                    let f_dot_q = f[0] * old_q[0]
+                        + f[1] * old_q[1]
+                        + f[2] * old_q[2]
+                        + f[3] * old_q[3];
+                    let t0 = f[0] - f_dot_q * old_q[0];
+                    let t1 = f[1] - f_dot_q * old_q[1];
+                    let t2 = f[2] - f_dot_q * old_q[2];
+                    let t3 = f[3] - f_dot_q * old_q[3];
+                    let t_nsq = t0 * t0 + t1 * t1 + t2 * t2 + t3 * t3;
+                    if t_nsq <= 1e-30 {
+                        continue;
+                    }
+                    let t_norm = t_nsq.sqrt();
+                    let phi = t_norm.atan2(f_dot_q);
+                    let desired = alpha_eff * t_norm;
+                    let new_q = if desired >= phi - 1e-12 {
+                        let f_norm = (f_dot_q * f_dot_q + t_nsq).sqrt();
+                        if f_norm > 1e-15 {
+                            let inv = 1.0 / f_norm;
+                            [f[0] * inv, f[1] * inv, f[2] * inv, f[3] * inv]
+                        } else {
+                            continue;
+                        }
+                    } else {
+                        let (st, ct) = desired.sin_cos();
+                        let scale = st / t_norm;
+                        let n0 = ct.mul_add(old_q[0], scale * t0);
+                        let n1 = ct.mul_add(old_q[1], scale * t1);
+                        let n2 = ct.mul_add(old_q[2], scale * t2);
+                        let n3 = ct.mul_add(old_q[3], scale * t3);
+                        let inv = 1.0 / (n0 * n0 + n1 * n1 + n2 * n2 + n3 * n3).sqrt().max(1e-15);
+                        [n0 * inv, n1 * inv, n2 * inv, n3 * inv]
+                    };
+                    let dq0 = new_q[0] - old_q[0];
+                    let dq1 = new_q[1] - old_q[1];
+                    let dq2 = new_q[2] - old_q[2];
+                    let dq3 = new_q[3] - old_q[3];
+                    q[i] = new_q;
+                    let lo = model.col_offsets[i] as usize;
+                    let hi = model.col_offsets[i + 1] as usize;
+                    for k in lo..hi {
+                        let m = model.row_idx[k] as usize;
+                        let a = model.values[k];
+                        let rm = &mut ray_res[m];
+                        rm[0] = a.mul_add(dq0, rm[0]);
+                        rm[1] = a.mul_add(dq1, rm[1]);
+                        rm[2] = a.mul_add(dq2, rm[2]);
+                        rm[3] = a.mul_add(dq3, rm[3]);
+                    }
+                }
+                self.sweep_idx += 1;
+                if self.sweep_idx % REFRESH_PERIOD == 0 || step_pos + 1 == num_sweeps {
+                    for slot in q.iter_mut() {
+                        let inv = 1.0
+                            / (slot[0] * slot[0]
+                                + slot[1] * slot[1]
+                                + slot[2] * slot[2]
+                                + slot[3] * slot[3])
+                            .sqrt()
+                            .max(1e-15);
+                        slot[0] *= inv;
+                        slot[1] *= inv;
+                        slot[2] *= inv;
+                        slot[3] *= inv;
+                    }
+                    model.refresh_ray_residual_s3(q, ray_res);
+                }
+            }
+            for (xi, qi) in self.x.iter_mut().zip(q.iter()).take(n) {
+                *xi = u8::from(qi[0] >= 0.0);
+            }
+            model.refresh_scalar_residual(&self.x, &mut self.res);
+            self.energy = model.eval_binary_from_residual(&self.x, &self.res).total;
+            if self.energy < self.best_energy {
+                self.best_energy = self.energy;
+                self.best_x.clone_from(&self.x);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step_sa_sweeps(
+        &mut self,
+        model: &FactorizedIsing,
+        num_sweeps: usize,
+        start_sweep: usize,
+        total_sweeps: usize,
+        t_init: f64,
+        t_final: f64,
+        time_frac_override: Option<f64>,
+    ) {
+        let denom = total_sweeps.saturating_sub(1).max(1) as f64;
+        let ratio = (t_final / t_init.max(1e-15)).clamp(1e-12, 1.0);
+        for local_sw in 0..num_sweeps {
+            let frac = match time_frac_override {
+                Some(tf) => tf.clamp(0.0, 1.0),
+                None => ((start_sweep + local_sw) as f64 / denom).clamp(0.0, 1.0),
+            };
+            let temp = (t_init * ratio.powf(frac)).max(1e-12);
+            let inv_t = 1.0 / temp;
+            self.shuffle_order();
+            let mut cur_e = self.energy;
+            for k in 0..self.order.len() {
+                let i = self.order[k] as usize;
+                let de = model.single_flip_delta(&self.x, &self.res, i);
+                let accept = if de <= 0.0 {
+                    true
+                } else {
+                    let u: f64 = self.rng.random();
+                    u < (-de * inv_t).exp()
+                };
+                if accept {
+                    model.apply_single_flip(&mut self.x, &mut self.res, i);
+                    cur_e += de;
+                }
+            }
+            self.sweep_idx += 1;
+            if self.sweep_idx % REFRESH_PERIOD == 0 || local_sw + 1 == num_sweeps {
+                model.refresh_scalar_residual(&self.x, &mut self.res);
+                cur_e = model.eval_binary_from_residual(&self.x, &self.res).total;
+            }
+            self.energy = cur_e;
+            if cur_e < self.best_energy {
+                self.best_energy = cur_e;
+                self.best_x.clone_from(&self.x);
+            }
+        }
+    }
+}
+
+fn random_unit_4d(rng: &mut ChaCha8Rng) -> [f64; 4] {
+    loop {
+        let x0: f64 = StandardNormal.sample(rng);
+        let x1: f64 = StandardNormal.sample(rng);
+        let x2: f64 = StandardNormal.sample(rng);
+        let x3: f64 = StandardNormal.sample(rng);
+        let n2 = x0 * x0 + x1 * x1 + x2 * x2 + x3 * x3;
+        if n2 > 1e-24 && n2.is_finite() {
+            let inv = 1.0 / n2.sqrt();
+            return [x0 * inv, x1 * inv, x2 * inv, x3 * inv];
+        }
+    }
+}
+
+fn pair_recombine_factorized(
+    model: &FactorizedIsing,
+    ws: &mut ButterflyWorkspace,
+    rep_a: &mut FactorizedReplica,
+    rep_b: &mut FactorizedReplica,
+) -> FactorizedRgcxStats {
+    let n = model.num_vars;
+    let mut d_count = 0usize;
+    for i in 0..n {
+        let diff = u8::from(rep_a.x[i] != rep_b.x[i]);
+        ws.disagree[i] = diff;
+        d_count += diff as usize;
+    }
+    if d_count == 0 {
+        return FactorizedRgcxStats {
+            total_pairs: 1,
+            skipped_identical_pairs: 1,
+            ..Default::default()
+        };
+    }
+
+    let (t, u) = if rep_a.energy <= rep_b.energy {
+        (rep_a, rep_b)
+    } else {
+        (rep_b, rep_a)
+    };
+
+    ws.next_visit_stamp();
+    let v_stamp = ws.cur_visit_stamp;
+
+    let mut num_clusters = 0usize;
+    let mut exchanged_clusters = 0usize;
+    let mut energy_gain = 0.0_f64;
+
+    for start in 0..n {
+        if ws.disagree[start] == 0 || ws.visit_stamp[start] == v_stamp {
+            continue;
+        }
+        ws.next_member_stamp();
+        let m_stamp = ws.cur_member_stamp;
+        ws.visit_stamp[start] = v_stamp;
+        ws.member_stamp[start] = m_stamp;
+        ws.cluster.clear();
+        ws.cluster.push(start as u32);
+        let mut head = 0usize;
+        while head < ws.cluster.len() {
+            let i = ws.cluster[head] as usize;
+            head += 1;
+            let rlo = model.reg_offsets[i] as usize;
+            let rhi = model.reg_offsets[i + 1] as usize;
+            for e in rlo..rhi {
+                let j = model.reg_nbr[e] as usize;
+                if ws.disagree[j] != 0 && ws.visit_stamp[j] != v_stamp {
+                    ws.visit_stamp[j] = v_stamp;
+                    ws.member_stamp[j] = m_stamp;
+                    ws.cluster.push(j as u32);
+                }
+            }
+        }
+
+        num_clusters += 1;
+        if ws.cluster.len() == d_count {
+            continue;
+        }
+
+        let (de_t, d_reg_t, d_lin_t) = {
+            let cluster_len = ws.cluster.len();
+            ws.next_ray_stamp();
+            let r_stamp = ws.cur_ray_stamp;
+            ws.touched_rays.clear();
+
+            let mu = model.mu;
+            let mut d_reg = 0.0_f64;
+            let mut d_lin = 0.0_f64;
+
+            for c_idx in 0..cluster_len {
+                let i = ws.cluster[c_idx] as usize;
+                let xi = t.x[i] != 0;
+                let dx = if xi { -1.0 } else { 1.0 };
+                d_lin += model.linear[i] * dx;
+                let mu_dx = mu * dx;
+
+                let lo = model.col_offsets[i] as usize;
+                let hi = model.col_offsets[i + 1] as usize;
+                for idx in lo..hi {
+                    let m = model.row_idx[idx] as usize;
+                    let term = mu_dx * model.values[idx];
+                    if ws.ray_stamp[m] != r_stamp {
+                        ws.ray_stamp[m] = r_stamp;
+                        ws.delta_r[m] = term;
+                        ws.touched_rays.push(m as u32);
+                    } else {
+                        ws.delta_r[m] += term;
+                    }
+                }
+
+                let rlo = model.reg_offsets[i] as usize;
+                let rhi = model.reg_offsets[i + 1] as usize;
+                for e in rlo..rhi {
+                    let j = model.reg_nbr[e] as usize;
+                    if ws.member_stamp[j] == m_stamp {
+                        continue;
+                    }
+                    let w = model.reg_w[e];
+                    if (t.x[j] != 0) == xi {
+                        d_reg += w;
+                    } else {
+                        d_reg -= w;
+                    }
+                }
+            }
+
+            let mut d_data = 0.0_f64;
+            for &m_u32 in &ws.touched_rays {
+                let m = m_u32 as usize;
+                let dr = ws.delta_r[m];
+                d_data = dr.mul_add(t.res[m] + 0.5 * dr, d_data);
+            }
+            (d_data + d_reg + d_lin, d_reg, d_lin)
+        };
+
+        if de_t < -1e-12 {
+            exchanged_clusters += 1;
+            energy_gain += -de_t;
+
+            let mut d_data_u = 0.0_f64;
+            for &m_u32 in &ws.touched_rays {
+                let m = m_u32 as usize;
+                let dr = ws.delta_r[m];
+                t.res[m] += dr;
+                let neg_dr = -dr;
+                d_data_u = neg_dr.mul_add(u.res[m] + 0.5 * neg_dr, d_data_u);
+                u.res[m] += neg_dr;
+            }
+            for &v in &ws.cluster {
+                let i = v as usize;
+                std::mem::swap(&mut t.x[i], &mut u.x[i]);
+            }
+            t.cont.swap_cluster(&mut u.cont, &ws.cluster);
+            t.energy += de_t;
+            u.energy += d_data_u - d_reg_t - d_lin_t;
+        }
+    }
+
+    if exchanged_clusters > 0 {
+        if t.energy < t.best_energy {
+            t.best_energy = t.energy;
+            t.best_x.clone_from(&t.x);
+        }
+        if u.energy < u.best_energy {
+            u.best_energy = u.energy;
+            u.best_x.clone_from(&u.x);
+        }
+    }
+
+    FactorizedRgcxStats {
+        total_pairs: 1,
+        skipped_identical_pairs: 0,
+        total_clusters: num_clusters,
+        exchanged_clusters,
+        total_energy_gain: energy_gain,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn butterfly2_recombine_binary_pair(
+    model: &FactorizedIsing,
+    ws: &mut ButterflyWorkspace,
+    x_a: &mut [u8],
+    res_a: &mut [f64],
+    e_a: &mut f64,
+    x_b: &mut [u8],
+    res_b: &mut [f64],
+    e_b: &mut f64,
+) -> FactorizedRgcxStats {
+    let mut ra = FactorizedReplica {
+        x: x_a.to_vec(),
+        res: res_a.to_vec(),
+        energy: *e_a,
+        best_x: x_a.to_vec(),
+        best_energy: *e_a,
+        order: Vec::new(),
+        rng: ChaCha8Rng::seed_from_u64(0),
+        cont: ContState::None,
+        sweep_idx: 0,
+    };
+    let mut rb = FactorizedReplica {
+        x: x_b.to_vec(),
+        res: res_b.to_vec(),
+        energy: *e_b,
+        best_x: x_b.to_vec(),
+        best_energy: *e_b,
+        order: Vec::new(),
+        rng: ChaCha8Rng::seed_from_u64(0),
+        cont: ContState::None,
+        sweep_idx: 0,
+    };
+    let stats = pair_recombine_factorized(model, ws, &mut ra, &mut rb);
+    x_a.copy_from_slice(&ra.x);
+    res_a.copy_from_slice(&ra.res);
+    *e_a = ra.energy;
+    x_b.copy_from_slice(&rb.x);
+    res_b.copy_from_slice(&rb.res);
+    *e_b = rb.energy;
+    stats
+}
+
+fn run_rgcx_pass(
+    model: &FactorizedIsing,
+    replicas: &mut Vec<FactorizedReplica>,
+    ws_pool: &ScratchPool<ButterflyWorkspace>,
+    schedule: PairSchedule,
+    parallel: bool,
+) -> FactorizedRgcxStats {
+    let r = replicas.len();
+    if r < 2 {
+        return FactorizedRgcxStats::default();
+    }
+    match schedule {
+        PairSchedule::Butterfly2 => {
+            let rounds_down = build_butterfly_rounds(r, true);
+            let order_down = sorted_order_by_energy(replicas);
+            let mut stats =
+                run_disjoint_rounds(model, replicas, ws_pool, &order_down, &rounds_down, parallel);
+            let rounds_up = build_butterfly_rounds(r, false);
+            let order_up = sorted_order_by_energy(replicas);
+            let stats2 =
+                run_disjoint_rounds(model, replicas, ws_pool, &order_up, &rounds_up, parallel);
+            stats.merge(stats2);
+            stats
+        }
+        PairSchedule::All => {
+            let order = sorted_order_by_energy(replicas);
+            let mut rounds = Vec::new();
+            let max_diag = 2 * r - 3;
+            for diag in 1..=max_diag {
+                let p_min = diag.saturating_sub(r - 1);
+                let p_max = ((diag - 1) / 2).min(r - 2);
+                if p_min > p_max {
+                    continue;
+                }
+                let mut round = Vec::with_capacity(p_max - p_min + 1);
+                for p in p_min..=p_max {
+                    round.push((p, diag - p));
+                }
+                rounds.push(round);
+            }
+            run_disjoint_rounds(model, replicas, ws_pool, &order, &rounds, parallel)
+        }
+    }
+}
+
+fn sorted_order_by_energy(replicas: &[FactorizedReplica]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..replicas.len()).collect();
+    order.sort_unstable_by(|&a, &b| {
+        replicas[a]
+            .energy
+            .total_cmp(&replicas[b].energy)
+            .then_with(|| a.cmp(&b))
+    });
+    order
+}
+
+fn run_disjoint_rounds(
+    model: &FactorizedIsing,
+    replicas: &mut Vec<FactorizedReplica>,
+    ws_pool: &ScratchPool<ButterflyWorkspace>,
+    order: &[usize],
+    rounds: &[Vec<(usize, usize)>],
+    parallel: bool,
+) -> FactorizedRgcxStats {
+    let mut stats = FactorizedRgcxStats::default();
+    let mut slots: Vec<Option<FactorizedReplica>> = replicas.drain(..).map(Some).collect();
+    let mut active_pairs: Vec<(
+        usize,
+        usize,
+        FactorizedReplica,
+        FactorizedReplica,
+        FactorizedRgcxStats,
+    )> = Vec::with_capacity(slots.len() / 2);
+
+    for round in rounds {
+        if round.is_empty() {
+            continue;
+        }
+        if !parallel || round.len() == 1 {
+            let mut ws = ws_pool.checkout(|| ButterflyWorkspace::new(model));
+            for &(p, q) in round {
+                let ia = order[p];
+                let ib = order[q];
+                let mut ra = slots[ia].take().expect("disjoint slot a");
+                let mut rb = slots[ib].take().expect("disjoint slot b");
+                let ps = pair_recombine_factorized(model, &mut ws, &mut ra, &mut rb);
+                stats.merge(ps);
+                slots[ia] = Some(ra);
+                slots[ib] = Some(rb);
+            }
+        } else {
+            active_pairs.clear();
+            for &(p, q) in round {
+                let ia = order[p];
+                let ib = order[q];
+                let ra = slots[ia].take().expect("disjoint slot a");
+                let rb = slots[ib].take().expect("disjoint slot b");
+                active_pairs.push((ia, ib, ra, rb, FactorizedRgcxStats::default()));
+            }
+            active_pairs.par_iter_mut().for_each_init(
+                || ws_pool.checkout(|| ButterflyWorkspace::new(model)),
+                |ws, (_, _, ra, rb, ps)| {
+                    *ps = pair_recombine_factorized(model, ws, ra, rb);
+                },
+            );
+            for (ia, ib, ra, rb, ps) in active_pairs.drain(..) {
+                stats.merge(ps);
+                slots[ia] = Some(ra);
+                slots[ib] = Some(rb);
+            }
+        }
+    }
+
+    replicas.extend(slots.into_iter().map(|s| s.expect("slot restored")));
+    stats
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FactorizedSolveConfig {
+    pub kernel: FactorizedKernel,
+    pub replicas: usize,
+    pub sweeps: usize,
+    pub warmup: usize,
+    pub interval: usize,
+    pub alpha_deg: Option<f64>,
+    pub temperature: Option<f64>,
+    pub temp_final: Option<f64>,
+    pub quench: bool,
+    pub no_rgcx: bool,
+    pub pair_schedule: PairSchedule,
+    pub time_limit_s: Option<f64>,
+    pub seed: u64,
+    pub cores: usize,
+}
+
+impl Default for FactorizedSolveConfig {
+    fn default() -> Self {
+        Self {
+            kernel: FactorizedKernel::S1,
+            replicas: 16,
+            sweeps: 128,
+            warmup: 32,
+            interval: 32,
+            alpha_deg: None,
+            temperature: None,
+            temp_final: None,
+            quench: false,
+            no_rgcx: false,
+            pair_schedule: PairSchedule::Butterfly2,
+            time_limit_s: None,
+            seed: 1,
+            cores: 1,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FactorizedSolveResult {
+    pub kernel: FactorizedKernel,
+    pub replicas: usize,
+    pub sweeps_executed: usize,
+    pub rgcx_enabled: bool,
+    pub pair_schedule: PairSchedule,
+    pub quench: bool,
+    pub seed: u64,
+    pub cores: usize,
+    pub alpha_deg_used: f64,
+    pub temp_init_used: f64,
+    pub temp_final_used: f64,
+    pub num_vars: usize,
+    pub num_meas: usize,
+    pub nnz_a: usize,
+    pub num_reg_edges: usize,
+    pub best_energy: f64,
+    pub best_data_energy: f64,
+    pub best_reg_energy: f64,
+    pub best_linear_energy: f64,
+    pub best_rel_residual: f64,
+    pub wall_s: f64,
+    pub dynamics_s: f64,
+    pub rgcx_s: f64,
+    pub quench_s: f64,
+    pub rgcx_passes: usize,
+    pub rgcx_stats: FactorizedRgcxStats,
+    pub quench_flips: usize,
+    #[serde(skip_serializing)]
+    pub best_x: Vec<u8>,
+}
+
+pub fn solve_factorized(
+    model: &FactorizedIsing,
+    cfg: &FactorizedSolveConfig,
+) -> Result<FactorizedSolveResult, String> {
+    if cfg.replicas == 0 {
+        return Err("replicas must be >= 1".to_string());
+    }
+    let effective_cores = cfg.cores.max(1).min(cfg.replicas.max(1));
+    let alpha_deg = cfg.alpha_deg.unwrap_or(45.0);
+    if !alpha_deg.is_finite() || alpha_deg <= 0.0 {
+        return Err("alpha must be finite and > 0".to_string());
+    }
+    let alpha_rad = alpha_deg.to_radians();
+
+    let t_init = cfg
+        .temperature
+        .unwrap_or_else(|| 2.0 * model.energy_scale.max(1e-12));
+    let t_final = cfg
+        .temp_final
+        .unwrap_or_else(|| (0.005 * model.energy_scale.max(1e-12)).min(t_init));
+    if !t_init.is_finite() || t_init <= 0.0 || !t_final.is_finite() || t_final <= 0.0 {
+        return Err("temperatures must be finite and > 0".to_string());
+    }
+    let t_final = t_final.min(t_init);
+
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(effective_cores)
+        .build()
+        .map_err(|e| format!("failed to build rayon thread pool: {}", e))?;
+
+    let t_start = Instant::now();
+    let parallel = effective_cores > 1 && cfg.replicas > 1;
+    let rgcx_enabled = !cfg.no_rgcx && cfg.replicas >= 2;
+
+    let (
+        best_x,
+        sweeps_executed,
+        dynamics_s,
+        rgcx_s,
+        quench_s,
+        rgcx_passes,
+        rgcx_stats,
+        quench_flips,
+    ) = pool.install(|| {
+        let seeds: Vec<u64> = (0..cfg.replicas)
+            .map(|r| {
+                cfg.seed
+                    .wrapping_add((r as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+            })
+            .collect();
+
+        let mut replicas: Vec<FactorizedReplica> = if parallel {
+            seeds
+                .par_iter()
+                .map(|&s| FactorizedReplica::new(model, cfg.kernel, s))
+                .collect()
+        } else {
+            seeds
+                .iter()
+                .map(|&s| FactorizedReplica::new(model, cfg.kernel, s))
+                .collect()
+        };
+
+        let num_ws = if parallel {
+            effective_cores.min((cfg.replicas / 2).max(1)).max(1)
+        } else {
+            1
+        };
+        let ws_pool = ScratchPool::new(
+            (0..num_ws)
+                .map(|_| ButterflyWorkspace::new(model))
+                .collect(),
+        );
+
+        let mut best_energy = f64::INFINITY;
+        let mut best_x = vec![0u8; model.num_vars];
+        for rep in &replicas {
+            if rep.best_energy < best_energy {
+                best_energy = rep.best_energy;
+                best_x.clone_from(&rep.best_x);
+            }
+        }
+
+        let mut sweep = 0usize;
+        let mut first_chunk = true;
+        let mut dynamics_s = 0.0_f64;
+        let mut rgcx_s = 0.0_f64;
+        let mut rgcx_passes = 0usize;
+        let mut rgcx_stats = FactorizedRgcxStats::default();
+        let interval = cfg.interval.max(1);
+        let warmup = cfg.warmup;
+
+        while sweep < cfg.sweeps {
+            if let Some(limit) = cfg.time_limit_s {
+                if sweep > 0 && t_start.elapsed().as_secs_f64() >= limit {
+                    break;
+                }
+            }
+            let remaining = cfg.sweeps - sweep;
+            let step_len = if first_chunk {
+                first_chunk = false;
+                if rgcx_enabled {
+                    warmup.max(interval).min(remaining)
+                } else if cfg.time_limit_s.is_some() {
+                    interval.min(remaining)
+                } else {
+                    remaining
+                }
+            } else {
+                interval.min(remaining)
+            };
+
+            let time_frac_override = cfg.time_limit_s.map(|limit| {
+                let elapsed = t_start.elapsed().as_secs_f64();
+                (elapsed / limit.max(1e-6)).clamp(0.0, 1.0)
+            });
+
+            let t_dyn = Instant::now();
+            match cfg.kernel {
+                FactorizedKernel::S1 => {
+                    if parallel {
+                        replicas
+                            .par_iter_mut()
+                            .for_each(|rep| rep.step_s1_sweeps(model, step_len, alpha_rad));
+                    } else {
+                        for rep in &mut replicas {
+                            rep.step_s1_sweeps(model, step_len, alpha_rad);
+                        }
+                    }
+                }
+                FactorizedKernel::S3 => {
+                    if parallel {
+                        replicas
+                            .par_iter_mut()
+                            .for_each(|rep| rep.step_s3_sweeps(model, step_len, alpha_rad));
+                    } else {
+                        for rep in &mut replicas {
+                            rep.step_s3_sweeps(model, step_len, alpha_rad);
+                        }
+                    }
+                }
+                FactorizedKernel::Sa => {
+                    if parallel {
+                        replicas.par_iter_mut().for_each(|rep| {
+                            rep.step_sa_sweeps(
+                                model,
+                                step_len,
+                                sweep,
+                                cfg.sweeps,
+                                t_init,
+                                t_final,
+                                time_frac_override,
+                            );
+                        });
+                    } else {
+                        for rep in &mut replicas {
+                            rep.step_sa_sweeps(
+                                model,
+                                step_len,
+                                sweep,
+                                cfg.sweeps,
+                                t_init,
+                                t_final,
+                                time_frac_override,
+                            );
+                        }
+                    }
+                }
+            }
+            dynamics_s += t_dyn.elapsed().as_secs_f64();
+            sweep += step_len;
+
+            for rep in &replicas {
+                if rep.best_energy < best_energy {
+                    best_energy = rep.best_energy;
+                    best_x.clone_from(&rep.best_x);
+                }
+            }
+
+            if rgcx_enabled {
+                let t_r = Instant::now();
+                let pass_st =
+                    run_rgcx_pass(model, &mut replicas, &ws_pool, cfg.pair_schedule, parallel);
+                rgcx_s += t_r.elapsed().as_secs_f64();
+                rgcx_passes += 1;
+                rgcx_stats.merge(pass_st);
+
+                for rep in &replicas {
+                    if rep.best_energy < best_energy {
+                        best_energy = rep.best_energy;
+                        best_x.clone_from(&rep.best_x);
+                    }
+                }
+            }
+        }
+
+        let mut quench_s = 0.0_f64;
+        let mut quench_flips = 0usize;
+        if cfg.quench {
+            let t_q = Instant::now();
+            let q_results: Vec<(f64, usize, Vec<u8>)> = if parallel {
+                replicas
+                    .par_iter_mut()
+                    .map(|rep| {
+                        let mut xq = rep.x.clone();
+                        let mut rq = model.compute_scalar_residual(&xq);
+                        let (eq, flips) = model.quench_binary(&mut xq, &mut rq, 16);
+                        (eq, flips, xq)
+                    })
+                    .collect()
+            } else {
+                replicas
+                    .iter_mut()
+                    .map(|rep| {
+                        let mut xq = rep.x.clone();
+                        let mut rq = model.compute_scalar_residual(&xq);
+                        let (eq, flips) = model.quench_binary(&mut xq, &mut rq, 16);
+                        (eq, flips, xq)
+                    })
+                    .collect()
+            };
+            for (eq, flips, xq) in q_results {
+                quench_flips += flips;
+                if eq < best_energy {
+                    best_energy = eq;
+                    best_x = xq;
+                }
+            }
+            let mut best_res = model.compute_scalar_residual(&best_x);
+            let (eq_b, flips_b) = model.quench_binary(&mut best_x, &mut best_res, 16);
+            quench_flips += flips_b;
+            let _ = eq_b;
+            quench_s = t_q.elapsed().as_secs_f64();
+        }
+
+        (
+            best_x,
+            sweep,
+            dynamics_s,
+            rgcx_s,
+            quench_s,
+            rgcx_passes,
+            rgcx_stats,
+            quench_flips,
+        )
+    });
+
+    let wall_s = t_start.elapsed().as_secs_f64();
+    let breakdown = model.eval_binary_breakdown(&best_x);
+
+    Ok(FactorizedSolveResult {
+        kernel: cfg.kernel,
+        replicas: cfg.replicas,
+        sweeps_executed,
+        rgcx_enabled,
+        pair_schedule: cfg.pair_schedule,
+        quench: cfg.quench,
+        seed: cfg.seed,
+        cores: effective_cores,
+        alpha_deg_used: alpha_deg,
+        temp_init_used: t_init,
+        temp_final_used: t_final,
+        num_vars: model.num_vars,
+        num_meas: model.num_meas,
+        nnz_a: model.values.len(),
+        num_reg_edges: model.reg_edges.len(),
+        best_energy: breakdown.total,
+        best_data_energy: breakdown.data,
+        best_reg_energy: breakdown.reg,
+        best_linear_energy: breakdown.linear,
+        best_rel_residual: breakdown.rel_residual,
+        wall_s,
+        dynamics_s,
+        rgcx_s,
+        quench_s,
+        rgcx_passes,
+        rgcx_stats,
+        quench_flips,
+        best_x,
+    })
+}
+
+pub fn format_binary_spins(x: &[u8]) -> String {
+    let mut s = String::with_capacity(x.len());
+    for &b in x {
+        s.push(if b != 0 { '1' } else { '0' });
+    }
+    s
+}
