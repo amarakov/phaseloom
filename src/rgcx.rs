@@ -833,8 +833,7 @@ impl<C: ContinuousReplica> RgcxEngine<C> {
             let ws = &mut self.workspaces[0];
             for p in 0..(r - 1) {
                 let idx_a = self.order[p];
-                for q in (p + 1)..r {
-                    let idx_b = self.order[q];
+                for &idx_b in &self.order[(p + 1)..r] {
                     let ps = if idx_a < idx_b {
                         let (left, right) = replicas.split_at_mut(idx_b);
                         pair_exchange(graph, ws, &mut left[idx_a], &mut right[0])
@@ -1074,8 +1073,8 @@ mod tests {
 
         let mut comp_a = reps[0].clone();
         let mut comp_b = reps[0].clone();
-        for w in 0..g.num_words() {
-            comp_b.bits[w] = (!comp_b.bits[w]) & g.last_word_mask();
+        for word in comp_b.bits.iter_mut().take(g.num_words()) {
+            *word = (!*word) & g.last_word_mask();
         }
         for p in &mut comp_b.cont.0 {
             *p ^= U16_HALF_TURN;

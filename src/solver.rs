@@ -1987,8 +1987,8 @@ pub fn build_checkpoint_curve(results: &[TrialResult]) -> Vec<CheckpointSummary>
     let total_trials = results.len().max(1) as f64;
 
     if let Some(rt) = ref_trial {
-        for c in 0..max_ckpts {
-            let sweep = rt.checkpoints[c].sweep;
+        for (c, ref_ck) in rt.checkpoints.iter().enumerate().take(max_ckpts) {
+            let sweep = ref_ck.sweep;
             let mut el_sum = 0.0_f64;
             let mut dyn_sum = 0.0_f64;
             let mut rgcx_sum = 0.0_f64;
