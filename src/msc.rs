@@ -1151,13 +1151,24 @@ impl GeneralMetropolisGraph {
                 nbr_w,
             } => (offsets.clone(), nbr_idx.clone(), nbr_w.clone()),
         };
+        let fields = graph.fields().to_vec();
+        assert_eq!(offsets.len(), n + 1);
+        assert_eq!(nbr_idx.len(), nbr_w.len());
+        assert_eq!(offsets[n] as usize, nbr_idx.len());
+        assert!(offsets.windows(2).all(|w| w[0] <= w[1]));
+        assert!(nbr_idx.iter().all(|&v| (v as usize) < n));
+        assert!(coloring
+            .colors()
+            .iter()
+            .all(|verts| verts.iter().all(|&u| (u as usize) < n)));
+        assert!(fields.is_empty() || fields.len() == n);
         Self {
             num_nodes: n,
             colors: coloring.colors().to_vec(),
             offsets,
             nbr_idx,
             nbr_w,
-            fields: graph.fields().to_vec(),
+            fields,
         }
     }
 
@@ -1166,7 +1177,225 @@ impl GeneralMetropolisGraph {
         self.num_nodes
     }
 
+    pub fn init_local_fields(&self, bits: &[u64], h_eff: &mut Vec<i64>) {
+        let n = self.num_nodes;
+        assert!(bits.len() >= n.div_ceil(64));
+        h_eff.resize(n, 0);
+        if n == 0 {
+            return;
+        }
+        let has_fields = !self.fields.is_empty();
+        unsafe {
+            for i in 0..n {
+                let mut acc = if has_fields {
+                    i64::from(*self.fields.get_unchecked(i))
+                } else {
+                    0i64
+                };
+                let lo = *self.offsets.get_unchecked(i) as usize;
+                let hi = *self.offsets.get_unchecked(i + 1) as usize;
+                for e in lo..hi {
+                    let j = *self.nbr_idx.get_unchecked(e) as usize;
+                    let sj = (*bits.get_unchecked(j >> 6) >> (j & 63)) & 1;
+                    let w = i64::from(*self.nbr_w.get_unchecked(e));
+                    acc += if sj != 0 { w } else { -w };
+                }
+                *h_eff.get_unchecked_mut(i) = acc;
+            }
+        }
+    }
+
+    pub fn run_sweeps_with_fields(
+        &self,
+        bits: &mut [u64],
+        h_eff: &mut [i64],
+        rng: &mut FastXoshiro256Pp,
+        temp: f64,
+        num_sweeps: usize,
+    ) -> i64 {
+        if num_sweeps == 0 || self.num_nodes == 0 {
+            return 0;
+        }
+        assert_eq!(h_eff.len(), self.num_nodes);
+        assert!(bits.len() >= self.num_nodes.div_ceil(64));
+        let has_fields = !self.fields.is_empty();
+        let reject_cutoff = if temp > 0.0 { -20.0 * temp } else { 0.0 };
+        let inv_temp = if temp > 0.0 { 1.0 / temp } else { 0.0 };
+        const U53_SCALE: f64 = 1.0 / ((1u64 << 53) as f64);
+        let mut delta_cut = 0i64;
+
+        unsafe {
+            for _ in 0..num_sweeps {
+                for color_verts in &self.colors {
+                    for &u_u32 in color_verts {
+                        let i = u_u32 as usize;
+                        let word_idx = i >> 6;
+                        let bit_shift = i & 63;
+                        let si = (*bits.get_unchecked(word_idx) >> bit_shift) & 1;
+                        let h_i = *h_eff.get_unchecked(i);
+                        let signed_h = if si != 0 { h_i } else { -h_i };
+                        let neg_delta_e = signed_h << 1;
+                        let accept = if neg_delta_e >= 0 {
+                            true
+                        } else if temp > 0.0 && (neg_delta_e as f64) >= reject_cutoff {
+                            let p = ((neg_delta_e as f64) * inv_temp).exp();
+                            let u_f64 = ((rng.next_u64() >> 11) as f64) * U53_SCALE;
+                            u_f64 < p
+                        } else {
+                            false
+                        };
+                        if accept {
+                            *bits.get_unchecked_mut(word_idx) ^= 1u64 << bit_shift;
+                            delta_cut += if has_fields { neg_delta_e } else { signed_h };
+                            let lo = *self.offsets.get_unchecked(i) as usize;
+                            let hi = *self.offsets.get_unchecked(i + 1) as usize;
+                            if si != 0 {
+                                for e in lo..hi {
+                                    let j = *self.nbr_idx.get_unchecked(e) as usize;
+                                    let w2 = i64::from(*self.nbr_w.get_unchecked(e)) << 1;
+                                    *h_eff.get_unchecked_mut(j) -= w2;
+                                }
+                            } else {
+                                for e in lo..hi {
+                                    let j = *self.nbr_idx.get_unchecked(e) as usize;
+                                    let w2 = i64::from(*self.nbr_w.get_unchecked(e)) << 1;
+                                    *h_eff.get_unchecked_mut(j) += w2;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        delta_cut
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_sweeps_schedule_with_fields(
+        &self,
+        bits: &mut [u64],
+        h_eff: &mut [i64],
+        rng: &mut FastXoshiro256Pp,
+        t_init: f64,
+        t_final: f64,
+        start_sweep: usize,
+        total_sweeps: usize,
+        num_sweeps: usize,
+    ) -> i64 {
+        if num_sweeps == 0 || self.num_nodes == 0 {
+            return 0;
+        }
+        let mut delta_cut = 0i64;
+        for k in 0..num_sweeps {
+            let temp = geometric_schedule_temp(t_init, t_final, start_sweep + k, total_sweeps);
+            delta_cut += self.run_sweeps_with_fields(bits, h_eff, rng, temp, 1);
+        }
+        delta_cut
+    }
+
+    pub fn quench_with_fields(&self, bits: &mut [u64], h_eff: &mut [i64]) -> i64 {
+        if self.num_nodes == 0 {
+            return 0;
+        }
+        assert_eq!(h_eff.len(), self.num_nodes);
+        assert!(bits.len() >= self.num_nodes.div_ceil(64));
+        let has_fields = !self.fields.is_empty();
+        let mut delta_cut = 0i64;
+        unsafe {
+            loop {
+                let mut flipped_any = false;
+                for color_verts in &self.colors {
+                    for &u_u32 in color_verts {
+                        let i = u_u32 as usize;
+                        let word_idx = i >> 6;
+                        let bit_shift = i & 63;
+                        let si = (*bits.get_unchecked(word_idx) >> bit_shift) & 1;
+                        let h_i = *h_eff.get_unchecked(i);
+                        let signed_h = if si != 0 { h_i } else { -h_i };
+                        let neg_delta_e = signed_h << 1;
+                        if neg_delta_e > 0 {
+                            *bits.get_unchecked_mut(word_idx) ^= 1u64 << bit_shift;
+                            delta_cut += if has_fields { neg_delta_e } else { signed_h };
+                            let lo = *self.offsets.get_unchecked(i) as usize;
+                            let hi = *self.offsets.get_unchecked(i + 1) as usize;
+                            if si != 0 {
+                                for e in lo..hi {
+                                    let j = *self.nbr_idx.get_unchecked(e) as usize;
+                                    let w2 = i64::from(*self.nbr_w.get_unchecked(e)) << 1;
+                                    *h_eff.get_unchecked_mut(j) -= w2;
+                                }
+                            } else {
+                                for e in lo..hi {
+                                    let j = *self.nbr_idx.get_unchecked(e) as usize;
+                                    let w2 = i64::from(*self.nbr_w.get_unchecked(e)) << 1;
+                                    *h_eff.get_unchecked_mut(j) += w2;
+                                }
+                            }
+                            flipped_any = true;
+                        }
+                    }
+                }
+                if !flipped_any {
+                    break;
+                }
+            }
+        }
+        delta_cut
+    }
+
     pub fn run_sweeps_single(
+        &self,
+        bits: &mut [u64],
+        rng: &mut FastXoshiro256Pp,
+        temp: f64,
+        num_sweeps: usize,
+    ) -> i64 {
+        if num_sweeps == 0 || self.num_nodes == 0 {
+            return 0;
+        }
+        let mut h_eff = Vec::with_capacity(self.num_nodes);
+        self.init_local_fields(bits, &mut h_eff);
+        self.run_sweeps_with_fields(bits, &mut h_eff, rng, temp, num_sweeps)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_sweeps_schedule_single(
+        &self,
+        bits: &mut [u64],
+        rng: &mut FastXoshiro256Pp,
+        t_init: f64,
+        t_final: f64,
+        start_sweep: usize,
+        total_sweeps: usize,
+        num_sweeps: usize,
+    ) -> i64 {
+        if num_sweeps == 0 || self.num_nodes == 0 {
+            return 0;
+        }
+        let mut h_eff = Vec::with_capacity(self.num_nodes);
+        self.init_local_fields(bits, &mut h_eff);
+        self.run_sweeps_schedule_with_fields(
+            bits,
+            &mut h_eff,
+            rng,
+            t_init,
+            t_final,
+            start_sweep,
+            total_sweeps,
+            num_sweeps,
+        )
+    }
+
+    pub fn quench_single(&self, bits: &mut [u64]) -> i64 {
+        if self.num_nodes == 0 {
+            return 0;
+        }
+        let mut h_eff = Vec::with_capacity(self.num_nodes);
+        self.init_local_fields(bits, &mut h_eff);
+        self.quench_with_fields(bits, &mut h_eff)
+    }
+
+    pub fn run_sweeps_single_full_recompute(
         &self,
         bits: &mut [u64],
         rng: &mut FastXoshiro256Pp,
@@ -1222,29 +1451,7 @@ impl GeneralMetropolisGraph {
         delta_cut
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn run_sweeps_schedule_single(
-        &self,
-        bits: &mut [u64],
-        rng: &mut FastXoshiro256Pp,
-        t_init: f64,
-        t_final: f64,
-        start_sweep: usize,
-        total_sweeps: usize,
-        num_sweeps: usize,
-    ) -> i64 {
-        if num_sweeps == 0 || self.num_nodes == 0 {
-            return 0;
-        }
-        let mut delta_cut = 0i64;
-        for k in 0..num_sweeps {
-            let temp = geometric_schedule_temp(t_init, t_final, start_sweep + k, total_sweeps);
-            delta_cut += self.run_sweeps_single(bits, rng, temp, 1);
-        }
-        delta_cut
-    }
-
-    pub fn quench_single(&self, bits: &mut [u64]) -> i64 {
+    pub fn quench_single_full_recompute(&self, bits: &mut [u64]) -> i64 {
         if self.num_nodes == 0 {
             return 0;
         }

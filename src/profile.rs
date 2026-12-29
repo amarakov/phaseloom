@@ -1,4 +1,4 @@
-use crate::graph::{Graph, VertexColoring};
+use crate::graph::{Graph, VertexColoring, RCM_MIN_NODES};
 use crate::rgcx::PairSchedule;
 use crate::torus_cert::detect_signed_torus_dimensions;
 use serde::{Deserialize, Serialize};
@@ -177,6 +177,10 @@ impl ParallelMode {
     }
 }
 
+fn default_enable_rcm_reorder() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SolveConfig {
     pub kernel: KernelKind,
@@ -201,6 +205,8 @@ pub struct SolveConfig {
     pub warm_start_random_frac: f64,
     #[serde(default)]
     pub kw_windows: usize,
+    #[serde(default = "default_enable_rcm_reorder")]
+    pub enable_rcm_reorder: bool,
 }
 
 impl SolveConfig {
@@ -215,6 +221,7 @@ impl SolveConfig {
             1.0
         };
         let auto_temp = 0.46 * char_scale;
+        let enable_rcm_reorder = profile.num_nodes >= RCM_MIN_NODES;
         match profile.topology {
             TopologyClass::SignedTorus2D { .. } => {
                 let n = profile.num_nodes;
@@ -246,6 +253,7 @@ impl SolveConfig {
                         warm_start_jitter_deg: 15.0,
                         warm_start_random_frac: 0.50,
                         kw_windows: 0,
+                        enable_rcm_reorder,
                     }
                 } else {
                     Self {
@@ -267,6 +275,7 @@ impl SolveConfig {
                         warm_start_jitter_deg: 15.0,
                         warm_start_random_frac: 0.50,
                         kw_windows: 0,
+                        enable_rcm_reorder,
                     }
                 }
             }
@@ -299,6 +308,7 @@ impl SolveConfig {
                     warm_start_jitter_deg: 15.0,
                     warm_start_random_frac: 0.50,
                     kw_windows: 0,
+                    enable_rcm_reorder,
                 }
             }
             TopologyClass::Bipartite3D => Self {
@@ -320,6 +330,7 @@ impl SolveConfig {
                 warm_start_jitter_deg: 15.0,
                 warm_start_random_frac: 0.50,
                 kw_windows: 0,
+                enable_rcm_reorder,
             },
             TopologyClass::FieldIsing => {
                 let max_w = profile
@@ -351,6 +362,7 @@ impl SolveConfig {
                         warm_start_jitter_deg: 15.0,
                         warm_start_random_frac: 0.50,
                         kw_windows: 0,
+                        enable_rcm_reorder,
                     }
                 } else if profile.mean_degree >= 10.0 || profile.vertex_colors >= 8 {
                     let mut alpha_deg = 1.5 / char_scale;
@@ -379,6 +391,7 @@ impl SolveConfig {
                         warm_start_jitter_deg: 15.0,
                         warm_start_random_frac: 0.50,
                         kw_windows: 0,
+                        enable_rcm_reorder,
                     }
                 } else {
                     let alpha_deg = if max_coeff <= 4 {
@@ -412,6 +425,7 @@ impl SolveConfig {
                         warm_start_jitter_deg: 15.0,
                         warm_start_random_frac: 0.50,
                         kw_windows: 0,
+                        enable_rcm_reorder,
                     }
                 }
             }
@@ -443,6 +457,7 @@ impl SolveConfig {
                     warm_start_jitter_deg: 15.0,
                     warm_start_random_frac: 0.50,
                     kw_windows: 0,
+                    enable_rcm_reorder,
                 }
             }
         }
