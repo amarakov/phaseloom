@@ -147,6 +147,22 @@
           "expected_speedup": "3x_to_10x_additional_for_windows_2_to_6_in_CERT_KW"
         }
       ]
+    },
+    {
+      "id": "v0.8-qstate-potts-and-kempe-rgcx",
+      "status": "queued",
+      "description": "native_q_state_potts_spin_relaxation_and_kempe_chain_cluster_exchange_generalizing_binary_s1_and_butterfly2_rgcx",
+      "target_regime": "sparse_k_way_balanced_graph_partitioning_graph_k_coloring_and_multi_label_non_submodular_grid_mrfs_q_3_to_16",
+      "components": [
+        "simplex_or_clock_q_state_vertex_gauss_seidel_relaxation_without_one_hot_penalty_overhead",
+        "exact_kempe_chain_pair_recombination_generalizing_binary_lemma1_rgcx_to_q_labels",
+        "native_balance_preserving_swap_and_multi_cluster_cardinality_recombination_moves",
+        "exact_q_state_energy_and_feasibility_contract_tests"
+      ],
+      "non_fit_boundaries": [
+        "arity_gt_2_hypergraph_covering_arrays",
+        "dense_all_to_all_expander_coloring_where_kempe_chains_percolate"
+      ]
     }
   ]
 }

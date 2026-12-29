@@ -137,6 +137,9 @@ pub struct FactorizedIsing {
     ising_const: f64,
     field_scale: f64,
     energy_scale: f64,
+    min_reg_w: f64,
+    max_pos_reg_w: f64,
+    has_mixed_a_signs: bool,
 }
 
 impl FactorizedIsing {
@@ -262,6 +265,17 @@ impl FactorizedIsing {
         let row_idx = canon_row_idx;
         let values = canon_values;
 
+        let mut has_pos_a = false;
+        let mut has_neg_a = false;
+        for &v in &values {
+            if v > 0.0 {
+                has_pos_a = true;
+            } else if v < 0.0 {
+                has_neg_a = true;
+            }
+        }
+        let has_mixed_a_signs = has_pos_a && has_neg_a;
+
         let linear = if linear_in.is_empty() {
             vec![0.0; num_vars]
         } else {
@@ -316,6 +330,17 @@ impl FactorizedIsing {
             reg_edges.push((u, v, w));
         }
         reg_edges.retain(|&(_, _, w)| w != 0.0);
+
+        let mut min_reg_w = 0.0_f64;
+        let mut max_pos_reg_w = 0.0_f64;
+        for &(_, _, w) in &reg_edges {
+            if w < min_reg_w {
+                min_reg_w = w;
+            }
+            if w > max_pos_reg_w {
+                max_pos_reg_w = w;
+            }
+        }
 
         let mut degrees = vec![0u32; num_vars];
         for &(u, v, _) in &reg_edges {
@@ -493,6 +518,9 @@ impl FactorizedIsing {
             ising_const,
             field_scale,
             energy_scale,
+            min_reg_w,
+            max_pos_reg_w,
+            has_mixed_a_signs,
         })
     }
 
@@ -700,6 +728,350 @@ impl FactorizedIsing {
         }
     }
 
+    #[inline]
+    fn linearized_flip_delta(&self, x: &[u8], res: &[f64], i: usize) -> f64 {
+        let xi = x[i] != 0;
+        let dx = if xi { -1.0 } else { 1.0 };
+        let lo = self.col_offsets[i] as usize;
+        let hi = self.col_offsets[i + 1] as usize;
+        let mut dot_ra = 0.0_f64;
+        for idx in lo..hi {
+            let m = self.row_idx[idx] as usize;
+            dot_ra = self.values[idx].mul_add(res[m], dot_ra);
+        }
+        let rlo = self.reg_offsets[i] as usize;
+        let rhi = self.reg_offsets[i + 1] as usize;
+        let mut d_reg = 0.0_f64;
+        for e in rlo..rhi {
+            let j = self.reg_nbr[e] as usize;
+            let w = self.reg_w[e];
+            if (x[j] != 0) == xi {
+                d_reg += w;
+            } else {
+                d_reg -= w;
+            }
+        }
+        dx * self.mu * dot_ra + d_reg + self.linear[i] * dx
+    }
+
+    #[inline]
+    fn pair_col_diff_norm_sq(&self, i: usize, dx_i: f64, j: usize, dx_j: f64) -> f64 {
+        let mut pi = self.col_offsets[i] as usize;
+        let hi_i = self.col_offsets[i + 1] as usize;
+        let mut pj = self.col_offsets[j] as usize;
+        let hi_j = self.col_offsets[j + 1] as usize;
+        let mut acc = 0.0_f64;
+        while pi < hi_i && pj < hi_j {
+            let ri = self.row_idx[pi];
+            let rj = self.row_idx[pj];
+            if ri < rj {
+                let v = self.values[pi];
+                acc = v.mul_add(v, acc);
+                pi += 1;
+            } else if rj < ri {
+                let v = self.values[pj];
+                acc = v.mul_add(v, acc);
+                pj += 1;
+            } else {
+                let s = dx_i * self.values[pi] + dx_j * self.values[pj];
+                acc = s.mul_add(s, acc);
+                pi += 1;
+                pj += 1;
+            }
+        }
+        while pi < hi_i {
+            let v = self.values[pi];
+            acc = v.mul_add(v, acc);
+            pi += 1;
+        }
+        while pj < hi_j {
+            let v = self.values[pj];
+            acc = v.mul_add(v, acc);
+            pj += 1;
+        }
+        acc
+    }
+
+    #[inline]
+    fn reg_edge_weight(&self, i: usize, j: usize) -> f64 {
+        let deg_i = self.reg_offsets[i + 1] - self.reg_offsets[i];
+        let deg_j = self.reg_offsets[j + 1] - self.reg_offsets[j];
+        let (u, target) = if deg_i <= deg_j {
+            (i, j as u32)
+        } else {
+            (j, i as u32)
+        };
+        let lo = self.reg_offsets[u] as usize;
+        let hi = self.reg_offsets[u + 1] as usize;
+        match self.reg_nbr[lo..hi].binary_search(&target) {
+            Ok(pos) => self.reg_w[lo + pos],
+            Err(_) => 0.0,
+        }
+    }
+
+    #[inline]
+    pub fn pair_flip_delta(&self, x: &[u8], res: &[f64], i: usize, j: usize) -> f64 {
+        assert_ne!(i, j);
+        let xi = x[i] != 0;
+        let xj = x[j] != 0;
+        let dx_i = if xi { -1.0 } else { 1.0 };
+        let dx_j = if xj { -1.0 } else { 1.0 };
+        let g_i = self.linearized_flip_delta(x, res, i);
+        let g_j = self.linearized_flip_delta(x, res, j);
+        let diff_nsq = self.pair_col_diff_norm_sq(i, dx_i, j, dx_j);
+        let w_ij = self.reg_edge_weight(i, j);
+        let reg_cross = if xi != xj { 2.0 * w_ij } else { -2.0 * w_ij };
+        g_i + g_j + 0.5 * self.mu * self.mu * diff_nsq + reg_cross
+    }
+
+    #[inline]
+    pub fn apply_pair_flip(&self, x: &mut [u8], res: &mut [f64], i: usize, j: usize) {
+        assert_ne!(i, j);
+        let xi = x[i] != 0;
+        let xj = x[j] != 0;
+        let mu_dxi = if xi { -self.mu } else { self.mu };
+        let mu_dxj = if xj { -self.mu } else { self.mu };
+        x[i] = u8::from(!xi);
+        x[j] = u8::from(!xj);
+        let mut pi = self.col_offsets[i] as usize;
+        let hi_i = self.col_offsets[i + 1] as usize;
+        let mut pj = self.col_offsets[j] as usize;
+        let hi_j = self.col_offsets[j + 1] as usize;
+        while pi < hi_i && pj < hi_j {
+            let ri = self.row_idx[pi];
+            let rj = self.row_idx[pj];
+            if ri < rj {
+                let m = ri as usize;
+                res[m] = mu_dxi.mul_add(self.values[pi], res[m]);
+                pi += 1;
+            } else if rj < ri {
+                let m = rj as usize;
+                res[m] = mu_dxj.mul_add(self.values[pj], res[m]);
+                pj += 1;
+            } else {
+                let delta = mu_dxi * self.values[pi] + mu_dxj * self.values[pj];
+                if delta != 0.0 {
+                    res[ri as usize] += delta;
+                }
+                pi += 1;
+                pj += 1;
+            }
+        }
+        while pi < hi_i {
+            let m = self.row_idx[pi] as usize;
+            res[m] = mu_dxi.mul_add(self.values[pi], res[m]);
+            pi += 1;
+        }
+        while pj < hi_j {
+            let m = self.row_idx[pj] as usize;
+            res[m] = mu_dxj.mul_add(self.values[pj], res[m]);
+            pj += 1;
+        }
+    }
+
+    #[inline]
+    fn update_g_after_reg_flip(
+        &self,
+        x: &[u8],
+        g_live: &mut [f64],
+        flipped: usize,
+        old_val: bool,
+    ) {
+        let rlo = self.reg_offsets[flipped] as usize;
+        let rhi = self.reg_offsets[flipped + 1] as usize;
+        for e in rlo..rhi {
+            let v = self.reg_nbr[e] as usize;
+            let w = self.reg_w[e];
+            if (x[v] != 0) == old_val {
+                g_live[v] -= 2.0 * w;
+            } else {
+                g_live[v] += 2.0 * w;
+            }
+        }
+    }
+
+    fn swap_quench_pass(&self, x: &mut [u8], res: &mut [f64], threshold: f64) -> usize {
+        let n = self.num_vars;
+        let mut g_live = vec![0.0_f64; n];
+        let mut ones: Vec<(f64, usize)> = Vec::new();
+        let mut zeros: Vec<(f64, usize)> = Vec::new();
+        for (i, slot) in g_live.iter_mut().enumerate() {
+            let gi = self.linearized_flip_delta(x, res, i);
+            *slot = gi;
+            if x[i] != 0 {
+                ones.push((gi, i));
+            } else {
+                zeros.push((gi, i));
+            }
+        }
+
+        let avg_deg = (self.values.len() / n.max(1)).max(1);
+        let cand_cap = if avg_deg <= 4 {
+            256
+        } else if avg_deg <= 32 {
+            128
+        } else {
+            64
+        };
+
+        let cmp = |a: &(f64, usize), b: &(f64, usize)| {
+            a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1))
+        };
+        if ones.len() > cand_cap {
+            ones.select_nth_unstable_by(cand_cap, cmp);
+            ones.truncate(cand_cap);
+        }
+        ones.sort_unstable_by(cmp);
+        if zeros.len() > cand_cap {
+            zeros.select_nth_unstable_by(cand_cap, cmp);
+            zeros.truncate(cand_cap);
+        }
+        zeros.sort_unstable_by(cmp);
+
+        let half_mu_sq = 0.5 * self.mu * self.mu;
+        let opp_reg_lb = 2.0 * self.min_reg_w;
+        let mut used = vec![false; n];
+        let mut swap_flips = 0usize;
+
+        if !ones.is_empty() && !zeros.is_empty() {
+            let mut g_clean_sorted = true;
+            for (a_pos, &(_, i)) in ones.iter().enumerate() {
+                if used[i] {
+                    continue;
+                }
+                let gi = g_live[i];
+                if g_clean_sorted && gi + zeros[0].0 + opp_reg_lb >= threshold {
+                    break;
+                }
+                let mut best_j: Option<usize> = None;
+                let mut best_de = threshold;
+                let mut best_diff_nsq = 0.0_f64;
+                for &(_, j) in &zeros {
+                    if used[j] {
+                        continue;
+                    }
+                    let gj = g_live[j];
+                    if gi + gj + opp_reg_lb >= best_de {
+                        if g_clean_sorted {
+                            break;
+                        }
+                        continue;
+                    }
+                    let diff_nsq = self.pair_col_diff_norm_sq(i, -1.0, j, 1.0);
+                    let w_ij = self.reg_edge_weight(i, j);
+                    let de = gi + gj + half_mu_sq * diff_nsq + 2.0 * w_ij;
+                    if de < best_de {
+                        best_de = de;
+                        best_j = Some(j);
+                        best_diff_nsq = diff_nsq;
+                    }
+                }
+                if let Some(j) = best_j {
+                    let exact_de = self.pair_flip_delta(x, res, i, j);
+                    if exact_de < threshold {
+                        self.apply_pair_flip(x, res, i, j);
+                        used[i] = true;
+                        used[j] = true;
+                        swap_flips += 2;
+                        g_clean_sorted = false;
+                        if best_diff_nsq == 0.0 {
+                            self.update_g_after_reg_flip(x, &mut g_live, i, true);
+                            self.update_g_after_reg_flip(x, &mut g_live, j, false);
+                        } else {
+                            for &(_, u) in ones.iter().skip(a_pos + 1) {
+                                if !used[u] {
+                                    g_live[u] = self.linearized_flip_delta(x, res, u);
+                                }
+                            }
+                            for &(_, v) in &zeros {
+                                if !used[v] {
+                                    g_live[v] = self.linearized_flip_delta(x, res, v);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if self.has_mixed_a_signs {
+            let same_reg_lb = -2.0 * self.max_pos_reg_w;
+            for (group, dx_sign, old_val) in [(&ones, -1.0_f64, true), (&zeros, 1.0_f64, false)] {
+                if group.len() < 2 {
+                    continue;
+                }
+                let mut g_clean_sorted = swap_flips == 0;
+                if swap_flips > 0 {
+                    for &(_, u) in group {
+                        if !used[u] {
+                            g_live[u] = self.linearized_flip_delta(x, res, u);
+                        }
+                    }
+                }
+                for (a_pos, &(_, i)) in group.iter().enumerate() {
+                    if used[i] {
+                        continue;
+                    }
+                    let gi = g_live[i];
+                    if g_clean_sorted
+                        && a_pos + 1 < group.len()
+                        && gi + group[a_pos + 1].0 + same_reg_lb >= threshold
+                    {
+                        break;
+                    }
+                    let mut best_j: Option<usize> = None;
+                    let mut best_de = threshold;
+                    let mut best_diff_nsq = 0.0_f64;
+                    for &(_, j) in group.iter().skip(a_pos + 1) {
+                        if used[j] {
+                            continue;
+                        }
+                        let gj = g_live[j];
+                        if gi + gj + same_reg_lb >= best_de {
+                            if g_clean_sorted {
+                                break;
+                            }
+                            continue;
+                        }
+                        let diff_nsq = self.pair_col_diff_norm_sq(i, dx_sign, j, dx_sign);
+                        let w_ij = self.reg_edge_weight(i, j);
+                        let de = gi + gj + half_mu_sq * diff_nsq - 2.0 * w_ij;
+                        if de < best_de {
+                            best_de = de;
+                            best_j = Some(j);
+                            best_diff_nsq = diff_nsq;
+                        }
+                    }
+                    if let Some(j) = best_j {
+                        let exact_de = self.pair_flip_delta(x, res, i, j);
+                        if exact_de < threshold {
+                            self.apply_pair_flip(x, res, i, j);
+                            used[i] = true;
+                            used[j] = true;
+                            swap_flips += 2;
+                            g_clean_sorted = false;
+                            if best_diff_nsq == 0.0 {
+                                self.update_g_after_reg_flip(x, &mut g_live, i, old_val);
+                                self.update_g_after_reg_flip(x, &mut g_live, j, old_val);
+                            } else {
+                                for &(_, u) in group.iter().skip(a_pos + 1) {
+                                    if !used[u] {
+                                        g_live[u] = self.linearized_flip_delta(x, res, u);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if swap_flips > 0 {
+            self.refresh_scalar_residual(x, res);
+        }
+        swap_flips
+    }
+
     pub fn quench_binary(
         &self,
         x: &mut [u8],
@@ -710,7 +1082,8 @@ impl FactorizedIsing {
         assert_eq!(res.len(), self.num_meas);
         let threshold = -1e-12 * self.energy_scale.max(1e-30);
         let mut total_flips = 0usize;
-        for pass in 0..max_passes {
+        let mut passes_used = 0usize;
+        while passes_used < max_passes {
             let mut pass_flips = 0usize;
             for i in 0..self.num_vars {
                 let de = self.single_flip_delta(x, res, i);
@@ -719,12 +1092,20 @@ impl FactorizedIsing {
                     pass_flips += 1;
                 }
             }
+            passes_used += 1;
             total_flips += pass_flips;
-            if pass_flips == 0 {
-                break;
-            }
-            if (pass + 1) % REFRESH_PERIOD == 0 {
+            if passes_used % REFRESH_PERIOD == 0 {
                 self.refresh_scalar_residual(x, res);
+            }
+            if pass_flips == 0 {
+                if self.num_meas == 0 || self.mu == 0.0 || self.num_vars < 2 {
+                    break;
+                }
+                let swap_flips = self.swap_quench_pass(x, res, threshold);
+                if swap_flips == 0 {
+                    break;
+                }
+                total_flips += swap_flips;
             }
         }
         self.refresh_scalar_residual(x, res);
@@ -1278,6 +1659,11 @@ fn read_f64_vec(r: &mut impl Read, count: usize) -> Result<Vec<f64>, String> {
     Ok(out)
 }
 
+const MAX_REJECTED_CLUSTERS: usize = 256;
+const MAX_REJECTED_RAY_ENTRIES: usize = 65536;
+const MULTI_CLUSTER_RAY_OP_BUDGET: usize = 200_000;
+const MAX_GREEDY_CHAIN: usize = 32;
+
 #[derive(Debug, Clone)]
 pub struct ButterflyWorkspace {
     disagree: Vec<u8>,
@@ -1290,6 +1676,21 @@ pub struct ButterflyWorkspace {
     delta_r: Vec<f64>,
     touched_rays: Vec<u32>,
     cluster: Vec<u32>,
+    rej_vert_offsets: Vec<u32>,
+    rej_verts: Vec<u32>,
+    rej_ray_offsets: Vec<u32>,
+    rej_ray_idx: Vec<u32>,
+    rej_ray_val: Vec<f64>,
+    rej_d_reg: Vec<f64>,
+    rej_d_lin: Vec<f64>,
+    rej_norm_sq: Vec<f64>,
+    rej_g_cur: Vec<f64>,
+    rej_de_cur: Vec<f64>,
+    rej_used: Vec<u8>,
+    rej_in_subset: Vec<u8>,
+    rej_order: Vec<usize>,
+    cand_subset: Vec<usize>,
+    best_subset: Vec<usize>,
 }
 
 impl ButterflyWorkspace {
@@ -1305,6 +1706,21 @@ impl ButterflyWorkspace {
             delta_r: vec![0.0_f64; model.num_meas],
             touched_rays: Vec::with_capacity(model.num_meas.min(4096)),
             cluster: Vec::with_capacity(model.num_vars.min(4096)),
+            rej_vert_offsets: Vec::new(),
+            rej_verts: Vec::new(),
+            rej_ray_offsets: Vec::new(),
+            rej_ray_idx: Vec::new(),
+            rej_ray_val: Vec::new(),
+            rej_d_reg: Vec::new(),
+            rej_d_lin: Vec::new(),
+            rej_norm_sq: Vec::new(),
+            rej_g_cur: Vec::new(),
+            rej_de_cur: Vec::new(),
+            rej_used: Vec::new(),
+            rej_in_subset: Vec::new(),
+            rej_order: Vec::new(),
+            cand_subset: Vec::new(),
+            best_subset: Vec::new(),
         }
     }
 
@@ -1827,8 +2243,23 @@ fn pair_recombine_factorized(
     ws.next_visit_stamp();
     let v_stamp = ws.cur_visit_stamp;
 
+    ws.rej_vert_offsets.clear();
+    ws.rej_vert_offsets.push(0);
+    ws.rej_verts.clear();
+    ws.rej_ray_offsets.clear();
+    ws.rej_ray_offsets.push(0);
+    ws.rej_ray_idx.clear();
+    ws.rej_ray_val.clear();
+    ws.rej_d_reg.clear();
+    ws.rej_d_lin.clear();
+    ws.rej_norm_sq.clear();
+    ws.rej_g_cur.clear();
+    ws.rej_de_cur.clear();
+    ws.rej_used.clear();
+
     let mut num_clusters = 0usize;
     let mut exchanged_clusters = 0usize;
+    let mut res_mutated_since_record = false;
 
     for start in 0..n {
         if ws.disagree[start] == 0 || ws.visit_stamp[start] == v_stamp {
@@ -1919,6 +2350,9 @@ fn pair_recombine_factorized(
 
         if de_t < swap_threshold {
             exchanged_clusters += 1;
+            if !ws.rej_d_reg.is_empty() {
+                res_mutated_since_record = true;
+            }
 
             let mut d_data_u = 0.0_f64;
             for &m_u32 in &ws.touched_rays {
@@ -1936,7 +2370,54 @@ fn pair_recombine_factorized(
             t.cont.swap_cluster(&mut u.cont, &ws.cluster);
             t.energy += de_t;
             u.energy += d_data_u - d_reg_t - d_lin_t;
+        } else if model.num_meas > 0
+            && ws.rej_d_reg.len() < MAX_REJECTED_CLUSTERS
+            && ws.rej_ray_idx.len() < MAX_REJECTED_RAY_ENTRIES
+        {
+            let mut nonzeros = 0usize;
+            for &m_u32 in &ws.touched_rays {
+                if ws.delta_r[m_u32 as usize] != 0.0 {
+                    nonzeros += 1;
+                }
+            }
+            if nonzeros > 0 && ws.rej_ray_idx.len() + nonzeros <= MAX_REJECTED_RAY_ENTRIES {
+                ws.rej_verts.extend_from_slice(&ws.cluster);
+                ws.rej_vert_offsets.push(ws.rej_verts.len() as u32);
+                let mut dot_r = 0.0_f64;
+                let mut norm_sq = 0.0_f64;
+                for &m_u32 in &ws.touched_rays {
+                    let m = m_u32 as usize;
+                    let dr = ws.delta_r[m];
+                    if dr != 0.0 {
+                        ws.rej_ray_idx.push(m_u32);
+                        ws.rej_ray_val.push(dr);
+                        dot_r = dr.mul_add(t.res[m], dot_r);
+                        norm_sq = dr.mul_add(dr, norm_sq);
+                    }
+                }
+                ws.rej_ray_offsets.push(ws.rej_ray_idx.len() as u32);
+                let g_t = d_reg_t + d_lin_t + dot_r;
+                ws.rej_d_reg.push(d_reg_t);
+                ws.rej_d_lin.push(d_lin_t);
+                ws.rej_norm_sq.push(norm_sq);
+                ws.rej_g_cur.push(g_t);
+                ws.rej_de_cur.push(g_t + 0.5 * norm_sq);
+                ws.rej_used.push(0);
+            }
         }
+    }
+
+    let num_rej = ws.rej_d_reg.len();
+    let remaining_unexchanged = num_clusters.saturating_sub(exchanged_clusters);
+    if num_rej > 0 && (num_rej >= 2 || res_mutated_since_record) && remaining_unexchanged >= 2 {
+        exchanged_clusters += recombine_rejected_clusters(
+            ws,
+            t,
+            u,
+            remaining_unexchanged,
+            swap_threshold,
+            res_mutated_since_record,
+        );
     }
 
     if exchanged_clusters > 0 {
@@ -1961,6 +2442,422 @@ fn pair_recombine_factorized(
         exchanged_clusters,
         total_energy_gain,
     }
+}
+
+fn commit_rejected_subset(
+    ws: &mut ButterflyWorkspace,
+    t: &mut FactorizedReplica,
+    u: &mut FactorizedReplica,
+    swap_threshold: f64,
+) -> Option<bool> {
+    ws.next_ray_stamp();
+    let r_stamp = ws.cur_ray_stamp;
+    ws.touched_rays.clear();
+    let mut d_reg_s = 0.0_f64;
+    let mut d_lin_s = 0.0_f64;
+    for &k in &ws.best_subset {
+        d_reg_s += ws.rej_d_reg[k];
+        d_lin_s += ws.rej_d_lin[k];
+        let rlo = ws.rej_ray_offsets[k] as usize;
+        let rhi = ws.rej_ray_offsets[k + 1] as usize;
+        for idx in rlo..rhi {
+            let m = ws.rej_ray_idx[idx] as usize;
+            let dr = ws.rej_ray_val[idx];
+            if ws.ray_stamp[m] != r_stamp {
+                ws.ray_stamp[m] = r_stamp;
+                ws.delta_r[m] = dr;
+                ws.touched_rays.push(m as u32);
+            } else {
+                ws.delta_r[m] += dr;
+            }
+        }
+    }
+
+    let mut d_data_t = 0.0_f64;
+    let mut res_changed = false;
+    for &m_u32 in &ws.touched_rays {
+        let m = m_u32 as usize;
+        let dr = ws.delta_r[m];
+        if dr != 0.0 {
+            res_changed = true;
+            d_data_t = dr.mul_add(t.res[m] + 0.5 * dr, d_data_t);
+        }
+    }
+    let exact_de_t = d_data_t + d_reg_s + d_lin_s;
+    if exact_de_t >= swap_threshold {
+        return None;
+    }
+
+    let mut d_data_u = 0.0_f64;
+    if res_changed {
+        for &m_u32 in &ws.touched_rays {
+            let m = m_u32 as usize;
+            let dr = ws.delta_r[m];
+            if dr != 0.0 {
+                t.res[m] += dr;
+                let neg_dr = -dr;
+                d_data_u = neg_dr.mul_add(u.res[m] + 0.5 * neg_dr, d_data_u);
+                u.res[m] += neg_dr;
+            }
+        }
+    }
+
+    for &k in &ws.best_subset {
+        ws.rej_used[k] = 1;
+        let vlo = ws.rej_vert_offsets[k] as usize;
+        let vhi = ws.rej_vert_offsets[k + 1] as usize;
+        let verts = &ws.rej_verts[vlo..vhi];
+        for &v in verts {
+            let i = v as usize;
+            std::mem::swap(&mut t.x[i], &mut u.x[i]);
+        }
+        t.cont.swap_cluster(&mut u.cont, verts);
+    }
+
+    t.energy += exact_de_t;
+    u.energy += d_data_u - d_reg_s - d_lin_s;
+    Some(res_changed)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_greedy_cluster_seed(
+    ws: &mut ButterflyWorkspace,
+    seed: usize,
+    max_subset_len: usize,
+    sum_neg_g: f64,
+    lb_eps: f64,
+    best_de: &mut f64,
+    total_ray_ops: &mut usize,
+) {
+    ws.cand_subset.clear();
+    ws.cand_subset.push(seed);
+    ws.rej_in_subset[seed] = 1;
+
+    ws.next_ray_stamp();
+    let s_stamp = ws.cur_ray_stamp;
+    ws.touched_rays.clear();
+    let slo = ws.rej_ray_offsets[seed] as usize;
+    let shi = ws.rej_ray_offsets[seed + 1] as usize;
+    for idx in slo..shi {
+        let m = ws.rej_ray_idx[idx] as usize;
+        ws.ray_stamp[m] = s_stamp;
+        ws.delta_r[m] = ws.rej_ray_val[idx];
+        ws.touched_rays.push(m as u32);
+    }
+    let mut cur_sum_g = ws.rej_g_cur[seed];
+    let mut cur_norm_sq = ws.rej_norm_sq[seed];
+    let mut cur_de = cur_sum_g + 0.5 * cur_norm_sq;
+    let mut rem_neg_g = if cur_sum_g < 0.0 {
+        sum_neg_g - cur_sum_g
+    } else {
+        sum_neg_g
+    };
+    *total_ray_ops += shi - slo;
+
+    while ws.cand_subset.len() < max_subset_len && *total_ray_ops < MULTI_CLUSTER_RAY_OP_BUDGET {
+        if cur_sum_g + rem_neg_g - lb_eps >= *best_de {
+            break;
+        }
+        let mut pick_b: Option<usize> = None;
+        let mut pick_de = f64::INFINITY;
+        let mut pick_norm_sq = f64::INFINITY;
+        for &b in &ws.rej_order {
+            if ws.rej_in_subset[b] != 0 {
+                continue;
+            }
+            let blo = ws.rej_ray_offsets[b] as usize;
+            let bhi = ws.rej_ray_offsets[b + 1] as usize;
+            *total_ray_ops += bhi - blo;
+            let mut cand_norm_sq = cur_norm_sq;
+            for idx in blo..bhi {
+                let m = ws.rej_ray_idx[idx] as usize;
+                let dr_b = ws.rej_ray_val[idx];
+                if ws.ray_stamp[m] == s_stamp {
+                    let old_r = ws.delta_r[m];
+                    let new_r = old_r + dr_b;
+                    cand_norm_sq += new_r * new_r - old_r * old_r;
+                } else {
+                    cand_norm_sq = dr_b.mul_add(dr_b, cand_norm_sq);
+                }
+            }
+            let cand_norm_sq = cand_norm_sq.max(0.0);
+            let cand_de = cur_sum_g + ws.rej_g_cur[b] + 0.5 * cand_norm_sq;
+            if cand_de < pick_de {
+                pick_de = cand_de;
+                pick_norm_sq = cand_norm_sq;
+                pick_b = Some(b);
+            }
+            if *total_ray_ops >= MULTI_CLUSTER_RAY_OP_BUDGET {
+                break;
+            }
+        }
+        let Some(b) = pick_b else {
+            break;
+        };
+        if pick_de >= cur_de && pick_norm_sq > cur_norm_sq + 1e-12 {
+            break;
+        }
+        ws.cand_subset.push(b);
+        ws.rej_in_subset[b] = 1;
+        let gb = ws.rej_g_cur[b];
+        cur_sum_g += gb;
+        if gb < 0.0 {
+            rem_neg_g -= gb;
+        }
+        let blo = ws.rej_ray_offsets[b] as usize;
+        let bhi = ws.rej_ray_offsets[b + 1] as usize;
+        for idx in blo..bhi {
+            let m = ws.rej_ray_idx[idx] as usize;
+            let dr_b = ws.rej_ray_val[idx];
+            if ws.ray_stamp[m] != s_stamp {
+                ws.ray_stamp[m] = s_stamp;
+                ws.delta_r[m] = dr_b;
+                ws.touched_rays.push(m as u32);
+            } else {
+                ws.delta_r[m] += dr_b;
+            }
+        }
+        let mut fresh_norm_sq = 0.0_f64;
+        for &m_u32 in &ws.touched_rays {
+            let r = ws.delta_r[m_u32 as usize];
+            fresh_norm_sq = r.mul_add(r, fresh_norm_sq);
+        }
+        cur_norm_sq = fresh_norm_sq;
+        cur_de = cur_sum_g + 0.5 * cur_norm_sq;
+        if cur_de < *best_de {
+            *best_de = cur_de;
+            ws.best_subset.clear();
+            ws.best_subset.extend_from_slice(&ws.cand_subset);
+        }
+    }
+
+    for &k in &ws.cand_subset {
+        ws.rej_in_subset[k] = 0;
+    }
+}
+
+fn recombine_rejected_clusters(
+    ws: &mut ButterflyWorkspace,
+    t: &mut FactorizedReplica,
+    u: &mut FactorizedReplica,
+    mut remaining_unexchanged: usize,
+    swap_threshold: f64,
+    mut need_refresh: bool,
+) -> usize {
+    let num_rej = ws.rej_d_reg.len();
+    ws.rej_in_subset.clear();
+    ws.rej_in_subset.resize(num_rej, 0);
+    let mut added_exchanges = 0usize;
+    let mut total_ray_ops = 0usize;
+
+    loop {
+        if remaining_unexchanged < 2 {
+            break;
+        }
+
+        if need_refresh {
+            for k in 0..num_rej {
+                if ws.rej_used[k] != 0 {
+                    continue;
+                }
+                let rlo = ws.rej_ray_offsets[k] as usize;
+                let rhi = ws.rej_ray_offsets[k + 1] as usize;
+                let mut dot_r = 0.0_f64;
+                for idx in rlo..rhi {
+                    let m = ws.rej_ray_idx[idx] as usize;
+                    dot_r = ws.rej_ray_val[idx].mul_add(t.res[m], dot_r);
+                }
+                let g = ws.rej_d_reg[k] + ws.rej_d_lin[k] + dot_r;
+                ws.rej_g_cur[k] = g;
+                ws.rej_de_cur[k] = g + 0.5 * ws.rej_norm_sq[k];
+            }
+        }
+
+        ws.rej_order.clear();
+        let mut best_single: Option<(usize, f64)> = None;
+        for k in 0..num_rej {
+            if ws.rej_used[k] != 0 {
+                continue;
+            }
+            ws.rej_order.push(k);
+            let de = ws.rej_de_cur[k];
+            if de < swap_threshold {
+                match best_single {
+                    None => best_single = Some((k, de)),
+                    Some((_, cur_best)) if de < cur_best => best_single = Some((k, de)),
+                    _ => {}
+                }
+            }
+        }
+
+        if let Some((best_k, _)) = best_single {
+            ws.best_subset.clear();
+            ws.best_subset.push(best_k);
+            if let Some(res_changed) = commit_rejected_subset(ws, t, u, swap_threshold) {
+                added_exchanges += 1;
+                remaining_unexchanged -= 1;
+                need_refresh = res_changed;
+                continue;
+            }
+            break;
+        }
+
+        let active_count = ws.rej_order.len();
+        if active_count < 2 || remaining_unexchanged < 3 {
+            break;
+        }
+        if total_ray_ops >= MULTI_CLUSTER_RAY_OP_BUDGET {
+            break;
+        }
+
+        ws.rej_order.sort_unstable_by(|&a, &b| {
+            ws.rej_g_cur[a]
+                .total_cmp(&ws.rej_g_cur[b])
+                .then_with(|| a.cmp(&b))
+        });
+
+        let mut neg_count = 0usize;
+        let mut sum_neg_g = 0.0_f64;
+        for &k in &ws.rej_order {
+            let gk = ws.rej_g_cur[k];
+            if gk < 0.0 {
+                neg_count += 1;
+                sum_neg_g += gk;
+            } else {
+                break;
+            }
+        }
+        if neg_count == 0 || sum_neg_g >= swap_threshold {
+            break;
+        }
+
+        ws.best_subset.clear();
+        let mut best_de = swap_threshold;
+
+        for a_pos in 0..neg_count {
+            let a = ws.rej_order[a_pos];
+            let ga = ws.rej_g_cur[a];
+            if a_pos + 1 < active_count && ga + ws.rej_g_cur[ws.rej_order[a_pos + 1]] >= best_de {
+                break;
+            }
+            if total_ray_ops >= MULTI_CLUSTER_RAY_OP_BUDGET {
+                break;
+            }
+            ws.next_ray_stamp();
+            let r_stamp = ws.cur_ray_stamp;
+            let alo = ws.rej_ray_offsets[a] as usize;
+            let ahi = ws.rej_ray_offsets[a + 1] as usize;
+            for idx in alo..ahi {
+                let m = ws.rej_ray_idx[idx] as usize;
+                ws.ray_stamp[m] = r_stamp;
+                ws.delta_r[m] = ws.rej_ray_val[idx];
+            }
+            let norm_sq_a = ws.rej_norm_sq[a];
+            total_ray_ops += ahi - alo;
+
+            for b_pos in (a_pos + 1)..active_count {
+                let b = ws.rej_order[b_pos];
+                let sum_g = ga + ws.rej_g_cur[b];
+                if sum_g >= best_de {
+                    break;
+                }
+                let blo = ws.rej_ray_offsets[b] as usize;
+                let bhi = ws.rej_ray_offsets[b + 1] as usize;
+                total_ray_ops += bhi - blo;
+                let mut pair_norm_sq = norm_sq_a;
+                for idx in blo..bhi {
+                    let m = ws.rej_ray_idx[idx] as usize;
+                    let dr_b = ws.rej_ray_val[idx];
+                    if ws.ray_stamp[m] == r_stamp {
+                        let dr_a = ws.delta_r[m];
+                        let s = dr_a + dr_b;
+                        pair_norm_sq += s * s - dr_a * dr_a;
+                    } else {
+                        pair_norm_sq = dr_b.mul_add(dr_b, pair_norm_sq);
+                    }
+                }
+                let pair_de = sum_g + 0.5 * pair_norm_sq.max(0.0);
+                if pair_de < best_de {
+                    best_de = pair_de;
+                    ws.best_subset.clear();
+                    ws.best_subset.push(a);
+                    ws.best_subset.push(b);
+                }
+                if total_ray_ops >= MULTI_CLUSTER_RAY_OP_BUDGET {
+                    break;
+                }
+            }
+        }
+
+        let max_subset_len = (remaining_unexchanged - 1)
+            .min(active_count)
+            .min(MAX_GREEDY_CHAIN);
+        if max_subset_len >= 3 && total_ray_ops < MULTI_CLUSTER_RAY_OP_BUDGET {
+            let max_seeds = if ws.best_subset.is_empty() {
+                neg_count.min(16)
+            } else {
+                neg_count.min(8)
+            };
+            let lb_eps = 1e-12 * sum_neg_g.abs();
+            for seed_pos in 0..max_seeds {
+                if total_ray_ops >= MULTI_CLUSTER_RAY_OP_BUDGET {
+                    break;
+                }
+                let seed = ws.rej_order[seed_pos];
+                run_greedy_cluster_seed(
+                    ws,
+                    seed,
+                    max_subset_len,
+                    sum_neg_g,
+                    lb_eps,
+                    &mut best_de,
+                    &mut total_ray_ops,
+                );
+            }
+            if ws.best_subset.is_empty()
+                && neg_count < active_count
+                && total_ray_ops < MULTI_CLUSTER_RAY_OP_BUDGET
+            {
+                let mut bridge_seeds: Vec<(f64, usize)> = Vec::new();
+                for &k in &ws.rej_order[neg_count..] {
+                    if ws.rej_g_cur[k] + sum_neg_g - lb_eps < best_de {
+                        bridge_seeds.push((ws.rej_norm_sq[k], k));
+                    }
+                }
+                bridge_seeds.sort_unstable_by(|a, b| {
+                    b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1))
+                });
+                for &(_, seed) in bridge_seeds.iter().take(4) {
+                    if total_ray_ops >= MULTI_CLUSTER_RAY_OP_BUDGET {
+                        break;
+                    }
+                    run_greedy_cluster_seed(
+                        ws,
+                        seed,
+                        max_subset_len,
+                        sum_neg_g,
+                        lb_eps,
+                        &mut best_de,
+                        &mut total_ray_ops,
+                    );
+                }
+            }
+        }
+
+        if ws.best_subset.is_empty() {
+            break;
+        }
+        let added = ws.best_subset.len();
+        if let Some(res_changed) = commit_rejected_subset(ws, t, u, swap_threshold) {
+            added_exchanges += added;
+            remaining_unexchanged -= added;
+            need_refresh = res_changed;
+        } else {
+            break;
+        }
+    }
+
+    added_exchanges
 }
 
 #[allow(clippy::too_many_arguments)]
