@@ -1,7 +1,7 @@
 {
   "schema": "phaseloom-spec-v1",
   "name": "phaseloom",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "edition": "2021",
   "repo_contract": {
     "zero_comments": true,
