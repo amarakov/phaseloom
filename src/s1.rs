@@ -34,7 +34,26 @@ struct Node4U32 {
 
 #[repr(C, align(16))]
 #[derive(Debug, Clone, Copy)]
+struct Node6U16 {
+    nbr: [u16; 6],
+    _pad: [u16; 2],
+    sign: [u16; 8],
+}
+
+#[repr(C, align(16))]
+#[derive(Debug, Clone, Copy)]
+struct Node6U32 {
+    nbr: [u32; 6],
+    sign: [u16; 8],
+}
+
+#[repr(C, align(16))]
+#[derive(Debug, Clone, Copy)]
 struct Lane8([u16; 8]);
+
+#[repr(C, align(32))]
+#[derive(Debug, Clone, Copy)]
+struct Lane16([u16; 16]);
 
 #[derive(Debug, Clone)]
 enum S1ColorStorage {
@@ -43,6 +62,14 @@ enum S1ColorStorage {
     },
     Deg4U32 {
         colors: Vec<(Vec<u32>, Vec<Node4U32>)>,
+    },
+    Deg6U16 {
+        colors: Vec<(Vec<u16>, Vec<Node6U16>)>,
+        uniform_deg6: bool,
+    },
+    Deg6U32 {
+        colors: Vec<(Vec<u32>, Vec<Node6U32>)>,
+        uniform_deg6: bool,
     },
     CsrI8 {
         colors: Vec<Vec<u32>>,
@@ -57,6 +84,9 @@ enum S1ColorStorage {
         nbr_w: Vec<i32>,
         fields: Vec<i32>,
         small_coeffs: bool,
+        weights_fit_i16: bool,
+        force_fits_i32: bool,
+        max_abs_force: u64,
     },
 }
 
@@ -69,17 +99,31 @@ pub struct S1ColorGraph {
 
 impl S1ColorGraph {
     pub fn from_graph(graph: &Graph, coloring: &VertexColoring) -> Self {
-        Self::from_graph_inner(graph, coloring, false)
+        Self::from_graph_inner(graph, coloring, false, false, false)
     }
 
     pub fn from_graph_force_u32(graph: &Graph, coloring: &VertexColoring) -> Self {
-        Self::from_graph_inner(graph, coloring, true)
+        Self::from_graph_inner(graph, coloring, true, false, false)
     }
 
-    fn from_graph_inner(graph: &Graph, coloring: &VertexColoring, force_u32: bool) -> Self {
+    pub fn from_graph_force_csr(graph: &Graph, coloring: &VertexColoring) -> Self {
+        Self::from_graph_inner(graph, coloring, false, true, false)
+    }
+
+    pub fn from_graph_force_i64_fallback(graph: &Graph, coloring: &VertexColoring) -> Self {
+        Self::from_graph_inner(graph, coloring, false, true, true)
+    }
+
+    fn from_graph_inner(
+        graph: &Graph,
+        coloring: &VertexColoring,
+        force_u32: bool,
+        force_csr: bool,
+        force_i64_fallback: bool,
+    ) -> Self {
         let n = graph.num_nodes();
         let storage = match graph.adj() {
-            Adjacency::UnitDeg4(adj4) => {
+            Adjacency::UnitDeg4(adj4) if !force_csr => {
                 if !force_u32 && n <= (u16::MAX as usize) + 1 {
                     let mut colors = Vec::with_capacity(coloring.num_colors());
                     for verts in coloring.colors() {
@@ -136,6 +180,47 @@ impl S1ColorGraph {
                     S1ColorStorage::Deg4U32 { colors }
                 }
             }
+            Adjacency::UnitDeg4(adj4) => {
+                let mut offsets = Vec::with_capacity(n + 1);
+                let mut nbr_idx = Vec::with_capacity(4 * n);
+                let mut nbr_w = Vec::with_capacity(4 * n);
+                offsets.push(0u32);
+                for row in adj4 {
+                    for &entry in row {
+                        let v = entry & INDEX_MASK_U32;
+                        assert!((v as usize) < n);
+                        nbr_idx.push(v);
+                        nbr_w.push(if (entry & SIGN_BIT_U32) != 0 { -1i32 } else { 1i32 });
+                    }
+                    offsets.push(nbr_idx.len() as u32);
+                }
+                for verts in coloring.colors() {
+                    for &u in verts {
+                        assert!((u as usize) < n);
+                    }
+                }
+                if !force_i64_fallback {
+                    let nbr_w_i8: Vec<i8> = nbr_w.iter().map(|&w| w as i8).collect();
+                    S1ColorStorage::CsrI8 {
+                        colors: coloring.colors().to_vec(),
+                        offsets,
+                        nbr_idx,
+                        nbr_w: nbr_w_i8,
+                    }
+                } else {
+                    S1ColorStorage::CsrFieldI32 {
+                        colors: coloring.colors().to_vec(),
+                        offsets,
+                        nbr_idx,
+                        nbr_w,
+                        fields: Vec::new(),
+                        small_coeffs: true,
+                        weights_fit_i16: true,
+                        force_fits_i32: false,
+                        max_abs_force: 4,
+                    }
+                }
+            }
             Adjacency::Csr {
                 offsets,
                 nbr_idx,
@@ -151,7 +236,77 @@ impl S1ColorGraph {
                         assert!((u as usize) < n);
                     }
                 }
-                if !graph.has_fields() && graph.weights_fit_i8() {
+                if !force_csr
+                    && !force_i64_fallback
+                    && !graph.has_fields()
+                    && graph.unit_weights()
+                    && graph.max_degree() <= 6
+                    && n > 0
+                {
+                    let uniform_deg6 = graph.min_degree() == 6 && graph.max_degree() == 6;
+                    if !force_u32 && n <= (u16::MAX as usize) + 1 {
+                        let mut colors = Vec::with_capacity(coloring.num_colors());
+                        for verts in coloring.colors() {
+                            let mut idxs = Vec::with_capacity(verts.len());
+                            let mut nodes = Vec::with_capacity(verts.len());
+                            for &u in verts {
+                                let ui = u as usize;
+                                let lo = offsets[ui] as usize;
+                                let hi = offsets[ui + 1] as usize;
+                                let deg = hi - lo;
+                                assert!(deg <= 6);
+                                let mut nbr = [ui as u16; 6];
+                                let mut sign = [0u16; 8];
+                                for k in 0..deg {
+                                    let v = nbr_idx[lo + k] as usize;
+                                    nbr[k] = v as u16;
+                                    sign[k] = if nbr_w[lo + k] < 0 { 0xFFFF } else { 0x0000 };
+                                }
+                                sign[6] = (deg as u16).wrapping_neg();
+                                sign[7] = deg as u16;
+                                idxs.push(ui as u16);
+                                nodes.push(Node6U16 {
+                                    nbr,
+                                    _pad: [0u16; 2],
+                                    sign,
+                                });
+                            }
+                            colors.push((idxs, nodes));
+                        }
+                        S1ColorStorage::Deg6U16 {
+                            colors,
+                            uniform_deg6,
+                        }
+                    } else {
+                        let mut colors = Vec::with_capacity(coloring.num_colors());
+                        for verts in coloring.colors() {
+                            let mut idxs = Vec::with_capacity(verts.len());
+                            let mut nodes = Vec::with_capacity(verts.len());
+                            for &u in verts {
+                                let ui = u as usize;
+                                let lo = offsets[ui] as usize;
+                                let hi = offsets[ui + 1] as usize;
+                                let deg = hi - lo;
+                                assert!(deg <= 6);
+                                let mut nbr = [u; 6];
+                                let mut sign = [0u16; 8];
+                                for k in 0..deg {
+                                    nbr[k] = nbr_idx[lo + k];
+                                    sign[k] = if nbr_w[lo + k] < 0 { 0xFFFF } else { 0x0000 };
+                                }
+                                sign[6] = (deg as u16).wrapping_neg();
+                                sign[7] = deg as u16;
+                                idxs.push(u);
+                                nodes.push(Node6U32 { nbr, sign });
+                            }
+                            colors.push((idxs, nodes));
+                        }
+                        S1ColorStorage::Deg6U32 {
+                            colors,
+                            uniform_deg6,
+                        }
+                    }
+                } else if !force_i64_fallback && !graph.has_fields() && graph.weights_fit_i8() {
                     let nbr_w_i8: Vec<i8> = nbr_w.iter().map(|&w| w as i8).collect();
                     S1ColorStorage::CsrI8 {
                         colors: coloring.colors().to_vec(),
@@ -165,13 +320,38 @@ impl S1ColorGraph {
                         .unsigned_abs()
                         .max(graph.field_max().unsigned_abs());
                     let small_coeffs = graph.weights_fit_i8() && max_abs_field <= 127;
+                    let fields_slice = graph.fields();
+                    let mut max_abs_force: u128 = 0;
+                    for i in 0..n {
+                        let lo = offsets[i] as usize;
+                        let hi = offsets[i + 1] as usize;
+                        let mut bound: u128 = if fields_slice.is_empty() {
+                            0
+                        } else {
+                            u128::from(fields_slice[i].unsigned_abs())
+                        };
+                        for &w in &nbr_w[lo..hi] {
+                            bound += u128::from(w.unsigned_abs());
+                        }
+                        if bound > max_abs_force {
+                            max_abs_force = bound;
+                        }
+                    }
+                    let weights_fit_i16 = graph.weight_min() >= i32::from(i16::MIN)
+                        && graph.weight_max() <= i32::from(i16::MAX);
+                    let force_fits_i32 =
+                        !force_i64_fallback && max_abs_force <= u128::from(i32::MAX as u32);
+                    let max_abs_force_u64 = max_abs_force.min(u128::from(u64::MAX)) as u64;
                     S1ColorStorage::CsrFieldI32 {
                         colors: coloring.colors().to_vec(),
                         offsets: offsets.clone(),
                         nbr_idx: nbr_idx.clone(),
                         nbr_w: nbr_w.clone(),
-                        fields: graph.fields().to_vec(),
+                        fields: fields_slice.to_vec(),
                         small_coeffs,
+                        weights_fit_i16,
+                        force_fits_i32,
+                        max_abs_force: max_abs_force_u64,
                     }
                 }
             }
@@ -195,10 +375,31 @@ impl S1ColorGraph {
     }
 
     #[inline]
+    pub fn is_deg6_storage(&self) -> bool {
+        matches!(
+            self.storage,
+            S1ColorStorage::Deg6U16 { .. } | S1ColorStorage::Deg6U32 { .. }
+        )
+    }
+
+    #[inline]
+    pub fn is_csr_field_i32_fast(&self) -> bool {
+        matches!(
+            self.storage,
+            S1ColorStorage::CsrFieldI32 {
+                force_fits_i32: true,
+                ..
+            }
+        )
+    }
+
+    #[inline]
     pub fn num_colors(&self) -> usize {
         match &self.storage {
             S1ColorStorage::Deg4U16 { colors } => colors.len(),
             S1ColorStorage::Deg4U32 { colors } => colors.len(),
+            S1ColorStorage::Deg6U16 { colors, .. } => colors.len(),
+            S1ColorStorage::Deg6U32 { colors, .. } => colors.len(),
             S1ColorStorage::CsrI8 { colors, .. } => colors.len(),
             S1ColorStorage::CsrFieldI32 { colors, .. } => colors.len(),
         }
@@ -354,6 +555,284 @@ fn color_step_deg4_u32_w8(
 }
 
 #[inline(always)]
+fn color_step_deg6_u16_w8(
+    phases: &mut [Lane8],
+    indices: &[u16],
+    nodes: &[Node6U16],
+    pos_delta: u16,
+    uniform_deg6: bool,
+) {
+    assert_eq!(indices.len(), nodes.len());
+    #[cfg(target_arch = "aarch64")]
+    {
+        debug_assert!(indices.iter().all(|&i| (i as usize) < phases.len()));
+        debug_assert!(nodes
+            .iter()
+            .all(|nd| nd.nbr.iter().all(|&j| (j as usize) < phases.len())));
+        unsafe {
+            use std::arch::aarch64::*;
+            let v_pos = vdupq_n_u16(pos_delta);
+            let v_neg2step = vdupq_n_u16(pos_delta.wrapping_neg().wrapping_shl(1));
+            let v_neg6step = vdupq_n_u16(pos_delta.wrapping_neg().wrapping_mul(6));
+            let base = phases.as_mut_ptr() as *mut u16;
+            if uniform_deg6 {
+                for (&idx_u16, node) in indices.iter().zip(nodes.iter()) {
+                    let pi_ptr = base.add((idx_u16 as usize) * 8);
+                    let pi = vld1q_u16(pi_ptr);
+                    let signs = vld1q_u16(node.sign.as_ptr());
+
+                    let p0 = vld1q_u16(base.add((node.nbr[0] as usize) * 8));
+                    let p1 = vld1q_u16(base.add((node.nbr[1] as usize) * 8));
+                    let p2 = vld1q_u16(base.add((node.nbr[2] as usize) * 8));
+                    let p3 = vld1q_u16(base.add((node.nbr[3] as usize) * 8));
+                    let p4 = vld1q_u16(base.add((node.nbr[4] as usize) * 8));
+                    let p5 = vld1q_u16(base.add((node.nbr[5] as usize) * 8));
+
+                    let m0 = veorq_u16(
+                        vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(p0, pi))),
+                        vdupq_laneq_u16::<0>(signs),
+                    );
+                    let m1 = veorq_u16(
+                        vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(p1, pi))),
+                        vdupq_laneq_u16::<1>(signs),
+                    );
+                    let m2 = veorq_u16(
+                        vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(p2, pi))),
+                        vdupq_laneq_u16::<2>(signs),
+                    );
+                    let m3 = veorq_u16(
+                        vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(p3, pi))),
+                        vdupq_laneq_u16::<3>(signs),
+                    );
+                    let m4 = veorq_u16(
+                        vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(p4, pi))),
+                        vdupq_laneq_u16::<4>(signs),
+                    );
+                    let m5 = veorq_u16(
+                        vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(p5, pi))),
+                        vdupq_laneq_u16::<5>(signs),
+                    );
+
+                    let c = vaddq_u16(
+                        vaddq_u16(vaddq_u16(m0, m1), vaddq_u16(m2, m3)),
+                        vaddq_u16(m4, m5),
+                    );
+                    let net_delta = vmlaq_u16(v_neg6step, c, v_neg2step);
+                    vst1q_u16(pi_ptr, vaddq_u16(pi, net_delta));
+                }
+            } else {
+                for (&idx_u16, node) in indices.iter().zip(nodes.iter()) {
+                    let pi_ptr = base.add((idx_u16 as usize) * 8);
+                    let pi = vld1q_u16(pi_ptr);
+                    let signs = vld1q_u16(node.sign.as_ptr());
+
+                    let p0 = vld1q_u16(base.add((node.nbr[0] as usize) * 8));
+                    let p1 = vld1q_u16(base.add((node.nbr[1] as usize) * 8));
+                    let p2 = vld1q_u16(base.add((node.nbr[2] as usize) * 8));
+                    let p3 = vld1q_u16(base.add((node.nbr[3] as usize) * 8));
+                    let p4 = vld1q_u16(base.add((node.nbr[4] as usize) * 8));
+                    let p5 = vld1q_u16(base.add((node.nbr[5] as usize) * 8));
+
+                    let m0 = veorq_u16(
+                        vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(p0, pi))),
+                        vdupq_laneq_u16::<0>(signs),
+                    );
+                    let m1 = veorq_u16(
+                        vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(p1, pi))),
+                        vdupq_laneq_u16::<1>(signs),
+                    );
+                    let m2 = veorq_u16(
+                        vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(p2, pi))),
+                        vdupq_laneq_u16::<2>(signs),
+                    );
+                    let m3 = veorq_u16(
+                        vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(p3, pi))),
+                        vdupq_laneq_u16::<3>(signs),
+                    );
+                    let m4 = veorq_u16(
+                        vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(p4, pi))),
+                        vdupq_laneq_u16::<4>(signs),
+                    );
+                    let m5 = veorq_u16(
+                        vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(p5, pi))),
+                        vdupq_laneq_u16::<5>(signs),
+                    );
+
+                    let c = vaddq_u16(
+                        vaddq_u16(vaddq_u16(m0, m1), vaddq_u16(m2, m3)),
+                        vaddq_u16(m4, m5),
+                    );
+                    let v_neg_d = vmulq_u16(vdupq_laneq_u16::<6>(signs), v_pos);
+                    let net_delta = vmlaq_u16(v_neg_d, c, v_neg2step);
+                    vst1q_u16(pi_ptr, vaddq_u16(pi, net_delta));
+                }
+            }
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let _ = uniform_deg6;
+        let neg_delta = pos_delta.wrapping_neg();
+        for (&idx_u16, node) in indices.iter().zip(nodes.iter()) {
+            let i = idx_u16 as usize;
+            let pi = phases[i].0;
+            let mut out = pi;
+            let deg = node.sign[7] as usize;
+            for k in 0..deg {
+                let pj = phases[node.nbr[k] as usize].0;
+                let neg_w = node.sign[k] != 0;
+                for lane in 0..8 {
+                    let diff = pj[lane].wrapping_sub(pi[lane]);
+                    let take_pos = ((diff as i16) < 0) ^ neg_w;
+                    out[lane] =
+                        out[lane].wrapping_add(if take_pos { pos_delta } else { neg_delta });
+                }
+            }
+            phases[i].0 = out;
+        }
+    }
+}
+
+#[inline(always)]
+fn color_step_deg6_u32_w8(
+    phases: &mut [Lane8],
+    indices: &[u32],
+    nodes: &[Node6U32],
+    pos_delta: u16,
+    uniform_deg6: bool,
+) {
+    assert_eq!(indices.len(), nodes.len());
+    #[cfg(target_arch = "aarch64")]
+    {
+        debug_assert!(indices.iter().all(|&i| (i as usize) < phases.len()));
+        debug_assert!(nodes
+            .iter()
+            .all(|nd| nd.nbr.iter().all(|&j| (j as usize) < phases.len())));
+        unsafe {
+            use std::arch::aarch64::*;
+            let v_pos = vdupq_n_u16(pos_delta);
+            let v_neg2step = vdupq_n_u16(pos_delta.wrapping_neg().wrapping_shl(1));
+            let v_neg6step = vdupq_n_u16(pos_delta.wrapping_neg().wrapping_mul(6));
+            let base = phases.as_mut_ptr() as *mut u16;
+            if uniform_deg6 {
+                for (&idx_u32, node) in indices.iter().zip(nodes.iter()) {
+                    let pi_ptr = base.add((idx_u32 as usize) * 8);
+                    let pi = vld1q_u16(pi_ptr);
+                    let signs = vld1q_u16(node.sign.as_ptr());
+
+                    let p0 = vld1q_u16(base.add((node.nbr[0] as usize) * 8));
+                    let p1 = vld1q_u16(base.add((node.nbr[1] as usize) * 8));
+                    let p2 = vld1q_u16(base.add((node.nbr[2] as usize) * 8));
+                    let p3 = vld1q_u16(base.add((node.nbr[3] as usize) * 8));
+                    let p4 = vld1q_u16(base.add((node.nbr[4] as usize) * 8));
+                    let p5 = vld1q_u16(base.add((node.nbr[5] as usize) * 8));
+
+                    let m0 = veorq_u16(
+                        vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(p0, pi))),
+                        vdupq_laneq_u16::<0>(signs),
+                    );
+                    let m1 = veorq_u16(
+                        vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(p1, pi))),
+                        vdupq_laneq_u16::<1>(signs),
+                    );
+                    let m2 = veorq_u16(
+                        vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(p2, pi))),
+                        vdupq_laneq_u16::<2>(signs),
+                    );
+                    let m3 = veorq_u16(
+                        vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(p3, pi))),
+                        vdupq_laneq_u16::<3>(signs),
+                    );
+                    let m4 = veorq_u16(
+                        vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(p4, pi))),
+                        vdupq_laneq_u16::<4>(signs),
+                    );
+                    let m5 = veorq_u16(
+                        vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(p5, pi))),
+                        vdupq_laneq_u16::<5>(signs),
+                    );
+
+                    let c = vaddq_u16(
+                        vaddq_u16(vaddq_u16(m0, m1), vaddq_u16(m2, m3)),
+                        vaddq_u16(m4, m5),
+                    );
+                    let net_delta = vmlaq_u16(v_neg6step, c, v_neg2step);
+                    vst1q_u16(pi_ptr, vaddq_u16(pi, net_delta));
+                }
+            } else {
+                for (&idx_u32, node) in indices.iter().zip(nodes.iter()) {
+                    let pi_ptr = base.add((idx_u32 as usize) * 8);
+                    let pi = vld1q_u16(pi_ptr);
+                    let signs = vld1q_u16(node.sign.as_ptr());
+
+                    let p0 = vld1q_u16(base.add((node.nbr[0] as usize) * 8));
+                    let p1 = vld1q_u16(base.add((node.nbr[1] as usize) * 8));
+                    let p2 = vld1q_u16(base.add((node.nbr[2] as usize) * 8));
+                    let p3 = vld1q_u16(base.add((node.nbr[3] as usize) * 8));
+                    let p4 = vld1q_u16(base.add((node.nbr[4] as usize) * 8));
+                    let p5 = vld1q_u16(base.add((node.nbr[5] as usize) * 8));
+
+                    let m0 = veorq_u16(
+                        vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(p0, pi))),
+                        vdupq_laneq_u16::<0>(signs),
+                    );
+                    let m1 = veorq_u16(
+                        vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(p1, pi))),
+                        vdupq_laneq_u16::<1>(signs),
+                    );
+                    let m2 = veorq_u16(
+                        vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(p2, pi))),
+                        vdupq_laneq_u16::<2>(signs),
+                    );
+                    let m3 = veorq_u16(
+                        vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(p3, pi))),
+                        vdupq_laneq_u16::<3>(signs),
+                    );
+                    let m4 = veorq_u16(
+                        vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(p4, pi))),
+                        vdupq_laneq_u16::<4>(signs),
+                    );
+                    let m5 = veorq_u16(
+                        vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(p5, pi))),
+                        vdupq_laneq_u16::<5>(signs),
+                    );
+
+                    let c = vaddq_u16(
+                        vaddq_u16(vaddq_u16(m0, m1), vaddq_u16(m2, m3)),
+                        vaddq_u16(m4, m5),
+                    );
+                    let v_neg_d = vmulq_u16(vdupq_laneq_u16::<6>(signs), v_pos);
+                    let net_delta = vmlaq_u16(v_neg_d, c, v_neg2step);
+                    vst1q_u16(pi_ptr, vaddq_u16(pi, net_delta));
+                }
+            }
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let _ = uniform_deg6;
+        let neg_delta = pos_delta.wrapping_neg();
+        for (&idx_u32, node) in indices.iter().zip(nodes.iter()) {
+            let i = idx_u32 as usize;
+            let pi = phases[i].0;
+            let mut out = pi;
+            let deg = node.sign[7] as usize;
+            for k in 0..deg {
+                let pj = phases[node.nbr[k] as usize].0;
+                let neg_w = node.sign[k] != 0;
+                for lane in 0..8 {
+                    let diff = pj[lane].wrapping_sub(pi[lane]);
+                    let take_pos = ((diff as i16) < 0) ^ neg_w;
+                    out[lane] =
+                        out[lane].wrapping_add(if take_pos { pos_delta } else { neg_delta });
+                }
+            }
+            phases[i].0 = out;
+        }
+    }
+}
+
+#[inline(always)]
 fn color_step_csr_w8(
     phases: &mut [Lane8],
     indices: &[u32],
@@ -434,6 +913,50 @@ fn color_step_csr_w8(
     }
 }
 
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn scale_i32x4_pair_exact_u16x8(
+    f0: std::arch::aarch64::int32x4_t,
+    f1: std::arch::aarch64::int32x4_t,
+    v_step_u16: std::arch::aarch64::uint16x8_t,
+) -> std::arch::aarch64::uint16x8_t {
+    use std::arch::aarch64::*;
+    let f_u16 = vcombine_u16(
+        vmovn_u32(vreinterpretq_u32_s32(f0)),
+        vmovn_u32(vreinterpretq_u32_s32(f1)),
+    );
+    vmulq_u16(f_u16, v_step_u16)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn scale_i32x4_pair_f64_to_u16x8(
+    f0: std::arch::aarch64::int32x4_t,
+    f1: std::arch::aarch64::int32x4_t,
+    v_step_f64: std::arch::aarch64::float64x2_t,
+) -> std::arch::aarch64::uint16x8_t {
+    use std::arch::aarch64::*;
+    let d01 = vcvtaq_s64_f64(vmulq_f64(
+        vcvtq_f64_s64(vmovl_s32(vget_low_s32(f0))),
+        v_step_f64,
+    ));
+    let d23 = vcvtaq_s64_f64(vmulq_f64(vcvtq_f64_s64(vmovl_high_s32(f0)), v_step_f64));
+    let d45 = vcvtaq_s64_f64(vmulq_f64(
+        vcvtq_f64_s64(vmovl_s32(vget_low_s32(f1))),
+        v_step_f64,
+    ));
+    let d67 = vcvtaq_s64_f64(vmulq_f64(vcvtq_f64_s64(vmovl_high_s32(f1)), v_step_f64));
+    let u0123 = vcombine_u32(
+        vmovn_u64(vreinterpretq_u64_s64(d01)),
+        vmovn_u64(vreinterpretq_u64_s64(d23)),
+    );
+    let u4567 = vcombine_u32(
+        vmovn_u64(vreinterpretq_u64_s64(d45)),
+        vmovn_u64(vreinterpretq_u64_s64(d67)),
+    );
+    vcombine_u16(vmovn_u32(u0123), vmovn_u32(u4567))
+}
+
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn color_step_csr_field_i32_w8(
@@ -446,13 +969,131 @@ fn color_step_csr_field_i32_w8(
     step_u16: u16,
     step_f64: f64,
     use_exact_u16: bool,
+    weights_fit_i16: bool,
+    force_fits_i32: bool,
+    max_abs_force: u64,
 ) {
     assert!(offsets.len() > phases.len() || phases.is_empty());
     assert_eq!(nbr_idx.len(), nbr_w.len());
     assert!(fields.is_empty() || fields.len() == phases.len());
     let has_fields = !fields.is_empty();
-    let step_i64 = step_u16 as i64;
+    #[cfg(target_arch = "aarch64")]
+    {
+        let can_use_neon_i32 = force_fits_i32
+            && (use_exact_u16
+                || (step_f64.is_finite()
+                    && (max_abs_force as f64) * step_f64.abs() < ((1i64 << 62) as f64)));
+        if can_use_neon_i32 {
+            debug_assert!(indices.iter().all(|&i| (i as usize) < phases.len()));
+            debug_assert!(nbr_idx.iter().all(|&j| (j as usize) < phases.len()));
+            let use_i16_widen = weights_fit_i16 && max_abs_force <= (i32::MAX as u64) / 2;
+            unsafe {
+                use std::arch::aarch64::*;
+                let base = phases.as_mut_ptr() as *mut u16;
+                let v_zero_u16 = vdupq_n_u16(0);
+                let v_step_u16 = vdupq_n_u16(step_u16);
+                let v_step_f64 = vdupq_n_f64(step_f64);
+                if use_i16_widen {
+                    for &idx_u32 in indices {
+                        let i = idx_u32 as usize;
+                        let pi_ptr = base.add(i * 8);
+                        let pi = vld1q_u16(pi_ptr);
+                        let mut f0 = vdupq_n_s32(0);
+                        let mut f1 = vdupq_n_s32(0);
+                        let mut w_sum = 0i32;
+                        let lo = *offsets.get_unchecked(i) as usize;
+                        let hi = *offsets.get_unchecked(i + 1) as usize;
+                        for e in lo..hi {
+                            let j = *nbr_idx.get_unchecked(e) as usize;
+                            let w = *nbr_w.get_unchecked(e);
+                            w_sum += w;
+                            let pj = vld1q_u16(base.add(j * 8));
+                            let lt = vreinterpretq_s16_u16(vcltzq_s16(vreinterpretq_s16_u16(
+                                vsubq_u16(pj, pi),
+                            )));
+                            let term = vandq_s16(vdupq_n_s16(w as i16), lt);
+                            f0 = vaddw_s16(f0, vget_low_s16(term));
+                            f1 = vaddw_high_s16(f1, term);
+                        }
+                        let v_wsum = vdupq_n_s32(w_sum);
+                        f0 = vsubq_s32(vshlq_n_s32::<1>(f0), v_wsum);
+                        f1 = vsubq_s32(vshlq_n_s32::<1>(f1), v_wsum);
+                        if has_fields {
+                            let h = *fields.get_unchecked(i);
+                            if h != 0 {
+                                let h_pos = vdupq_n_s32(h);
+                                let h_neg = vnegq_s32(h_pos);
+                                let lt = vreinterpretq_s16_u16(vcltzq_s16(vreinterpretq_s16_u16(
+                                    vsubq_u16(v_zero_u16, pi),
+                                )));
+                                let m0 = vreinterpretq_u32_s32(vmovl_s16(vget_low_s16(lt)));
+                                let m1 = vreinterpretq_u32_s32(vmovl_high_s16(lt));
+                                f0 = vaddq_s32(f0, vbslq_s32(m0, h_pos, h_neg));
+                                f1 = vaddq_s32(f1, vbslq_s32(m1, h_pos, h_neg));
+                            }
+                        }
+                        let delta = if use_exact_u16 {
+                            scale_i32x4_pair_exact_u16x8(f0, f1, v_step_u16)
+                        } else {
+                            scale_i32x4_pair_f64_to_u16x8(f0, f1, v_step_f64)
+                        };
+                        vst1q_u16(pi_ptr, vaddq_u16(pi, delta));
+                    }
+                } else {
+                    for &idx_u32 in indices {
+                        let i = idx_u32 as usize;
+                        let pi_ptr = base.add(i * 8);
+                        let pi = vld1q_u16(pi_ptr);
+                        let mut f0 = vdupq_n_s32(0);
+                        let mut f1 = vdupq_n_s32(0);
+                        let lo = *offsets.get_unchecked(i) as usize;
+                        let hi = *offsets.get_unchecked(i + 1) as usize;
+                        for e in lo..hi {
+                            let j = *nbr_idx.get_unchecked(e) as usize;
+                            let w = *nbr_w.get_unchecked(e);
+                            let pj = vld1q_u16(base.add(j * 8));
+                            let w_pos = vdupq_n_s32(w);
+                            let w_neg = vnegq_s32(w_pos);
+                            let lt = vreinterpretq_s16_u16(vcltzq_s16(vreinterpretq_s16_u16(
+                                vsubq_u16(pj, pi),
+                            )));
+                            let m0 = vreinterpretq_u32_s32(vmovl_s16(vget_low_s16(lt)));
+                            let m1 = vreinterpretq_u32_s32(vmovl_high_s16(lt));
+                            f0 = vaddq_s32(f0, vbslq_s32(m0, w_pos, w_neg));
+                            f1 = vaddq_s32(f1, vbslq_s32(m1, w_pos, w_neg));
+                        }
+                        if has_fields {
+                            let h = *fields.get_unchecked(i);
+                            if h != 0 {
+                                let h_pos = vdupq_n_s32(h);
+                                let h_neg = vnegq_s32(h_pos);
+                                let lt = vreinterpretq_s16_u16(vcltzq_s16(vreinterpretq_s16_u16(
+                                    vsubq_u16(v_zero_u16, pi),
+                                )));
+                                let m0 = vreinterpretq_u32_s32(vmovl_s16(vget_low_s16(lt)));
+                                let m1 = vreinterpretq_u32_s32(vmovl_high_s16(lt));
+                                f0 = vaddq_s32(f0, vbslq_s32(m0, h_pos, h_neg));
+                                f1 = vaddq_s32(f1, vbslq_s32(m1, h_pos, h_neg));
+                            }
+                        }
+                        let delta = if use_exact_u16 {
+                            scale_i32x4_pair_exact_u16x8(f0, f1, v_step_u16)
+                        } else {
+                            scale_i32x4_pair_f64_to_u16x8(f0, f1, v_step_f64)
+                        };
+                        vst1q_u16(pi_ptr, vaddq_u16(pi, delta));
+                    }
+                }
+            }
+            return;
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let _ = (weights_fit_i16, force_fits_i32, max_abs_force);
+    }
 
+    let step_i64 = step_u16 as i64;
     for &idx_u32 in indices {
         let i = idx_u32 as usize;
         let pi = phases[i].0;
@@ -485,6 +1126,1074 @@ fn color_step_csr_field_i32_w8(
             }
         } else {
             for lane in 0..8 {
+                let delta = ((force[lane] as f64) * step_f64).round() as i64 as u16;
+                out[lane] = out[lane].wrapping_add(delta);
+            }
+        }
+        phases[i].0 = out;
+    }
+}
+
+#[inline(always)]
+fn color_step_deg4_u16_w16(
+    phases: &mut [Lane16],
+    indices: &[u16],
+    nodes: &[Node4U16],
+    pos_delta: u16,
+) {
+    assert_eq!(indices.len(), nodes.len());
+    #[cfg(target_arch = "aarch64")]
+    {
+        debug_assert!(indices.iter().all(|&i| (i as usize) < phases.len()));
+        debug_assert!(nodes
+            .iter()
+            .all(|nd| nd.nbr.iter().all(|&j| (j as usize) < phases.len())));
+        unsafe {
+            use std::arch::aarch64::*;
+            let v_neg2step = vdupq_n_u16(pos_delta.wrapping_neg().wrapping_shl(1));
+            let v_neg4step = vdupq_n_u16(pos_delta.wrapping_neg().wrapping_shl(2));
+            let base = phases.as_mut_ptr() as *mut u16;
+            for (&idx_u16, node) in indices.iter().zip(nodes.iter()) {
+                let pi_ptr = base.add((idx_u16 as usize) * 16);
+                let pi_lo = vld1q_u16(pi_ptr);
+                let pi_hi = vld1q_u16(pi_ptr.add(8));
+                let signs = vld1_u16(node.sign.as_ptr());
+
+                let s0 = vdupq_lane_u16::<0>(signs);
+                let s1 = vdupq_lane_u16::<1>(signs);
+                let s2 = vdupq_lane_u16::<2>(signs);
+                let s3 = vdupq_lane_u16::<3>(signs);
+
+                let n0 = base.add((node.nbr[0] as usize) * 16);
+                let n1 = base.add((node.nbr[1] as usize) * 16);
+                let n2 = base.add((node.nbr[2] as usize) * 16);
+                let n3 = base.add((node.nbr[3] as usize) * 16);
+
+                let m0_lo = veorq_u16(
+                    vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(vld1q_u16(n0), pi_lo))),
+                    s0,
+                );
+                let m1_lo = veorq_u16(
+                    vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(vld1q_u16(n1), pi_lo))),
+                    s1,
+                );
+                let m2_lo = veorq_u16(
+                    vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(vld1q_u16(n2), pi_lo))),
+                    s2,
+                );
+                let m3_lo = veorq_u16(
+                    vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(vld1q_u16(n3), pi_lo))),
+                    s3,
+                );
+
+                let m0_hi = veorq_u16(
+                    vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(
+                        vld1q_u16(n0.add(8)),
+                        pi_hi,
+                    ))),
+                    s0,
+                );
+                let m1_hi = veorq_u16(
+                    vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(
+                        vld1q_u16(n1.add(8)),
+                        pi_hi,
+                    ))),
+                    s1,
+                );
+                let m2_hi = veorq_u16(
+                    vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(
+                        vld1q_u16(n2.add(8)),
+                        pi_hi,
+                    ))),
+                    s2,
+                );
+                let m3_hi = veorq_u16(
+                    vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(
+                        vld1q_u16(n3.add(8)),
+                        pi_hi,
+                    ))),
+                    s3,
+                );
+
+                let c_lo = vaddq_u16(vaddq_u16(m0_lo, m1_lo), vaddq_u16(m2_lo, m3_lo));
+                let c_hi = vaddq_u16(vaddq_u16(m0_hi, m1_hi), vaddq_u16(m2_hi, m3_hi));
+                let net_lo = vmlaq_u16(v_neg4step, c_lo, v_neg2step);
+                let net_hi = vmlaq_u16(v_neg4step, c_hi, v_neg2step);
+                vst1q_u16(pi_ptr, vaddq_u16(pi_lo, net_lo));
+                vst1q_u16(pi_ptr.add(8), vaddq_u16(pi_hi, net_hi));
+            }
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let neg_delta = pos_delta.wrapping_neg();
+        for (&idx_u16, node) in indices.iter().zip(nodes.iter()) {
+            let i = idx_u16 as usize;
+            let pi = phases[i].0;
+            let mut out = pi;
+            for k in 0..4 {
+                let pj = phases[node.nbr[k] as usize].0;
+                let neg_w = node.sign[k] != 0;
+                for lane in 0..16 {
+                    let diff = pj[lane].wrapping_sub(pi[lane]);
+                    let take_pos = ((diff as i16) < 0) ^ neg_w;
+                    out[lane] =
+                        out[lane].wrapping_add(if take_pos { pos_delta } else { neg_delta });
+                }
+            }
+            phases[i].0 = out;
+        }
+    }
+}
+
+#[inline(always)]
+fn color_step_deg4_u32_w16(
+    phases: &mut [Lane16],
+    indices: &[u32],
+    nodes: &[Node4U32],
+    pos_delta: u16,
+) {
+    assert_eq!(indices.len(), nodes.len());
+    #[cfg(target_arch = "aarch64")]
+    {
+        debug_assert!(indices.iter().all(|&i| (i as usize) < phases.len()));
+        debug_assert!(nodes
+            .iter()
+            .all(|nd| nd.nbr.iter().all(|&j| (j as usize) < phases.len())));
+        unsafe {
+            use std::arch::aarch64::*;
+            let v_neg2step = vdupq_n_u16(pos_delta.wrapping_neg().wrapping_shl(1));
+            let v_neg4step = vdupq_n_u16(pos_delta.wrapping_neg().wrapping_shl(2));
+            let base = phases.as_mut_ptr() as *mut u16;
+            for (&idx_u32, node) in indices.iter().zip(nodes.iter()) {
+                let pi_ptr = base.add((idx_u32 as usize) * 16);
+                let pi_lo = vld1q_u16(pi_ptr);
+                let pi_hi = vld1q_u16(pi_ptr.add(8));
+                let signs = vld1_u16(node.sign.as_ptr());
+
+                let s0 = vdupq_lane_u16::<0>(signs);
+                let s1 = vdupq_lane_u16::<1>(signs);
+                let s2 = vdupq_lane_u16::<2>(signs);
+                let s3 = vdupq_lane_u16::<3>(signs);
+
+                let n0 = base.add((node.nbr[0] as usize) * 16);
+                let n1 = base.add((node.nbr[1] as usize) * 16);
+                let n2 = base.add((node.nbr[2] as usize) * 16);
+                let n3 = base.add((node.nbr[3] as usize) * 16);
+
+                let m0_lo = veorq_u16(
+                    vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(vld1q_u16(n0), pi_lo))),
+                    s0,
+                );
+                let m1_lo = veorq_u16(
+                    vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(vld1q_u16(n1), pi_lo))),
+                    s1,
+                );
+                let m2_lo = veorq_u16(
+                    vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(vld1q_u16(n2), pi_lo))),
+                    s2,
+                );
+                let m3_lo = veorq_u16(
+                    vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(vld1q_u16(n3), pi_lo))),
+                    s3,
+                );
+
+                let m0_hi = veorq_u16(
+                    vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(
+                        vld1q_u16(n0.add(8)),
+                        pi_hi,
+                    ))),
+                    s0,
+                );
+                let m1_hi = veorq_u16(
+                    vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(
+                        vld1q_u16(n1.add(8)),
+                        pi_hi,
+                    ))),
+                    s1,
+                );
+                let m2_hi = veorq_u16(
+                    vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(
+                        vld1q_u16(n2.add(8)),
+                        pi_hi,
+                    ))),
+                    s2,
+                );
+                let m3_hi = veorq_u16(
+                    vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(
+                        vld1q_u16(n3.add(8)),
+                        pi_hi,
+                    ))),
+                    s3,
+                );
+
+                let c_lo = vaddq_u16(vaddq_u16(m0_lo, m1_lo), vaddq_u16(m2_lo, m3_lo));
+                let c_hi = vaddq_u16(vaddq_u16(m0_hi, m1_hi), vaddq_u16(m2_hi, m3_hi));
+                let net_lo = vmlaq_u16(v_neg4step, c_lo, v_neg2step);
+                let net_hi = vmlaq_u16(v_neg4step, c_hi, v_neg2step);
+                vst1q_u16(pi_ptr, vaddq_u16(pi_lo, net_lo));
+                vst1q_u16(pi_ptr.add(8), vaddq_u16(pi_hi, net_hi));
+            }
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let neg_delta = pos_delta.wrapping_neg();
+        for (&idx_u32, node) in indices.iter().zip(nodes.iter()) {
+            let i = idx_u32 as usize;
+            let pi = phases[i].0;
+            let mut out = pi;
+            for k in 0..4 {
+                let pj = phases[node.nbr[k] as usize].0;
+                let neg_w = node.sign[k] != 0;
+                for lane in 0..16 {
+                    let diff = pj[lane].wrapping_sub(pi[lane]);
+                    let take_pos = ((diff as i16) < 0) ^ neg_w;
+                    out[lane] =
+                        out[lane].wrapping_add(if take_pos { pos_delta } else { neg_delta });
+                }
+            }
+            phases[i].0 = out;
+        }
+    }
+}
+
+#[inline(always)]
+fn color_step_deg6_u16_w16(
+    phases: &mut [Lane16],
+    indices: &[u16],
+    nodes: &[Node6U16],
+    pos_delta: u16,
+    uniform_deg6: bool,
+) {
+    assert_eq!(indices.len(), nodes.len());
+    #[cfg(target_arch = "aarch64")]
+    {
+        debug_assert!(indices.iter().all(|&i| (i as usize) < phases.len()));
+        debug_assert!(nodes
+            .iter()
+            .all(|nd| nd.nbr.iter().all(|&j| (j as usize) < phases.len())));
+        unsafe {
+            use std::arch::aarch64::*;
+            let v_pos = vdupq_n_u16(pos_delta);
+            let v_neg2step = vdupq_n_u16(pos_delta.wrapping_neg().wrapping_shl(1));
+            let v_neg6step = vdupq_n_u16(pos_delta.wrapping_neg().wrapping_mul(6));
+            let base = phases.as_mut_ptr() as *mut u16;
+            if uniform_deg6 {
+                for (&idx_u16, node) in indices.iter().zip(nodes.iter()) {
+                    let pi_ptr = base.add((idx_u16 as usize) * 16);
+                    let pi_lo = vld1q_u16(pi_ptr);
+                    let pi_hi = vld1q_u16(pi_ptr.add(8));
+                    let signs = vld1q_u16(node.sign.as_ptr());
+
+                    let s0 = vdupq_laneq_u16::<0>(signs);
+                    let s1 = vdupq_laneq_u16::<1>(signs);
+                    let s2 = vdupq_laneq_u16::<2>(signs);
+                    let s3 = vdupq_laneq_u16::<3>(signs);
+                    let s4 = vdupq_laneq_u16::<4>(signs);
+                    let s5 = vdupq_laneq_u16::<5>(signs);
+
+                    let n0 = base.add((node.nbr[0] as usize) * 16);
+                    let n1 = base.add((node.nbr[1] as usize) * 16);
+                    let n2 = base.add((node.nbr[2] as usize) * 16);
+                    let n3 = base.add((node.nbr[3] as usize) * 16);
+                    let n4 = base.add((node.nbr[4] as usize) * 16);
+                    let n5 = base.add((node.nbr[5] as usize) * 16);
+
+                    let m0_lo = veorq_u16(
+                        vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(vld1q_u16(n0), pi_lo))),
+                        s0,
+                    );
+                    let m1_lo = veorq_u16(
+                        vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(vld1q_u16(n1), pi_lo))),
+                        s1,
+                    );
+                    let m2_lo = veorq_u16(
+                        vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(vld1q_u16(n2), pi_lo))),
+                        s2,
+                    );
+                    let m3_lo = veorq_u16(
+                        vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(vld1q_u16(n3), pi_lo))),
+                        s3,
+                    );
+                    let m4_lo = veorq_u16(
+                        vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(vld1q_u16(n4), pi_lo))),
+                        s4,
+                    );
+                    let m5_lo = veorq_u16(
+                        vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(vld1q_u16(n5), pi_lo))),
+                        s5,
+                    );
+
+                    let m0_hi = veorq_u16(
+                        vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(
+                            vld1q_u16(n0.add(8)),
+                            pi_hi,
+                        ))),
+                        s0,
+                    );
+                    let m1_hi = veorq_u16(
+                        vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(
+                            vld1q_u16(n1.add(8)),
+                            pi_hi,
+                        ))),
+                        s1,
+                    );
+                    let m2_hi = veorq_u16(
+                        vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(
+                            vld1q_u16(n2.add(8)),
+                            pi_hi,
+                        ))),
+                        s2,
+                    );
+                    let m3_hi = veorq_u16(
+                        vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(
+                            vld1q_u16(n3.add(8)),
+                            pi_hi,
+                        ))),
+                        s3,
+                    );
+                    let m4_hi = veorq_u16(
+                        vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(
+                            vld1q_u16(n4.add(8)),
+                            pi_hi,
+                        ))),
+                        s4,
+                    );
+                    let m5_hi = veorq_u16(
+                        vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(
+                            vld1q_u16(n5.add(8)),
+                            pi_hi,
+                        ))),
+                        s5,
+                    );
+
+                    let c_lo = vaddq_u16(
+                        vaddq_u16(vaddq_u16(m0_lo, m1_lo), vaddq_u16(m2_lo, m3_lo)),
+                        vaddq_u16(m4_lo, m5_lo),
+                    );
+                    let c_hi = vaddq_u16(
+                        vaddq_u16(vaddq_u16(m0_hi, m1_hi), vaddq_u16(m2_hi, m3_hi)),
+                        vaddq_u16(m4_hi, m5_hi),
+                    );
+                    let net_lo = vmlaq_u16(v_neg6step, c_lo, v_neg2step);
+                    let net_hi = vmlaq_u16(v_neg6step, c_hi, v_neg2step);
+                    vst1q_u16(pi_ptr, vaddq_u16(pi_lo, net_lo));
+                    vst1q_u16(pi_ptr.add(8), vaddq_u16(pi_hi, net_hi));
+                }
+            } else {
+                for (&idx_u16, node) in indices.iter().zip(nodes.iter()) {
+                    let pi_ptr = base.add((idx_u16 as usize) * 16);
+                    let pi_lo = vld1q_u16(pi_ptr);
+                    let pi_hi = vld1q_u16(pi_ptr.add(8));
+                    let signs = vld1q_u16(node.sign.as_ptr());
+
+                    let s0 = vdupq_laneq_u16::<0>(signs);
+                    let s1 = vdupq_laneq_u16::<1>(signs);
+                    let s2 = vdupq_laneq_u16::<2>(signs);
+                    let s3 = vdupq_laneq_u16::<3>(signs);
+                    let s4 = vdupq_laneq_u16::<4>(signs);
+                    let s5 = vdupq_laneq_u16::<5>(signs);
+
+                    let n0 = base.add((node.nbr[0] as usize) * 16);
+                    let n1 = base.add((node.nbr[1] as usize) * 16);
+                    let n2 = base.add((node.nbr[2] as usize) * 16);
+                    let n3 = base.add((node.nbr[3] as usize) * 16);
+                    let n4 = base.add((node.nbr[4] as usize) * 16);
+                    let n5 = base.add((node.nbr[5] as usize) * 16);
+
+                    let m0_lo = veorq_u16(
+                        vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(vld1q_u16(n0), pi_lo))),
+                        s0,
+                    );
+                    let m1_lo = veorq_u16(
+                        vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(vld1q_u16(n1), pi_lo))),
+                        s1,
+                    );
+                    let m2_lo = veorq_u16(
+                        vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(vld1q_u16(n2), pi_lo))),
+                        s2,
+                    );
+                    let m3_lo = veorq_u16(
+                        vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(vld1q_u16(n3), pi_lo))),
+                        s3,
+                    );
+                    let m4_lo = veorq_u16(
+                        vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(vld1q_u16(n4), pi_lo))),
+                        s4,
+                    );
+                    let m5_lo = veorq_u16(
+                        vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(vld1q_u16(n5), pi_lo))),
+                        s5,
+                    );
+
+                    let m0_hi = veorq_u16(
+                        vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(
+                            vld1q_u16(n0.add(8)),
+                            pi_hi,
+                        ))),
+                        s0,
+                    );
+                    let m1_hi = veorq_u16(
+                        vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(
+                            vld1q_u16(n1.add(8)),
+                            pi_hi,
+                        ))),
+                        s1,
+                    );
+                    let m2_hi = veorq_u16(
+                        vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(
+                            vld1q_u16(n2.add(8)),
+                            pi_hi,
+                        ))),
+                        s2,
+                    );
+                    let m3_hi = veorq_u16(
+                        vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(
+                            vld1q_u16(n3.add(8)),
+                            pi_hi,
+                        ))),
+                        s3,
+                    );
+                    let m4_hi = veorq_u16(
+                        vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(
+                            vld1q_u16(n4.add(8)),
+                            pi_hi,
+                        ))),
+                        s4,
+                    );
+                    let m5_hi = veorq_u16(
+                        vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(
+                            vld1q_u16(n5.add(8)),
+                            pi_hi,
+                        ))),
+                        s5,
+                    );
+
+                    let c_lo = vaddq_u16(
+                        vaddq_u16(vaddq_u16(m0_lo, m1_lo), vaddq_u16(m2_lo, m3_lo)),
+                        vaddq_u16(m4_lo, m5_lo),
+                    );
+                    let c_hi = vaddq_u16(
+                        vaddq_u16(vaddq_u16(m0_hi, m1_hi), vaddq_u16(m2_hi, m3_hi)),
+                        vaddq_u16(m4_hi, m5_hi),
+                    );
+                    let v_neg_d = vmulq_u16(vdupq_laneq_u16::<6>(signs), v_pos);
+                    let net_lo = vmlaq_u16(v_neg_d, c_lo, v_neg2step);
+                    let net_hi = vmlaq_u16(v_neg_d, c_hi, v_neg2step);
+                    vst1q_u16(pi_ptr, vaddq_u16(pi_lo, net_lo));
+                    vst1q_u16(pi_ptr.add(8), vaddq_u16(pi_hi, net_hi));
+                }
+            }
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let _ = uniform_deg6;
+        let neg_delta = pos_delta.wrapping_neg();
+        for (&idx_u16, node) in indices.iter().zip(nodes.iter()) {
+            let i = idx_u16 as usize;
+            let pi = phases[i].0;
+            let mut out = pi;
+            let deg = node.sign[7] as usize;
+            for k in 0..deg {
+                let pj = phases[node.nbr[k] as usize].0;
+                let neg_w = node.sign[k] != 0;
+                for lane in 0..16 {
+                    let diff = pj[lane].wrapping_sub(pi[lane]);
+                    let take_pos = ((diff as i16) < 0) ^ neg_w;
+                    out[lane] =
+                        out[lane].wrapping_add(if take_pos { pos_delta } else { neg_delta });
+                }
+            }
+            phases[i].0 = out;
+        }
+    }
+}
+
+#[inline(always)]
+fn color_step_deg6_u32_w16(
+    phases: &mut [Lane16],
+    indices: &[u32],
+    nodes: &[Node6U32],
+    pos_delta: u16,
+    uniform_deg6: bool,
+) {
+    assert_eq!(indices.len(), nodes.len());
+    #[cfg(target_arch = "aarch64")]
+    {
+        debug_assert!(indices.iter().all(|&i| (i as usize) < phases.len()));
+        debug_assert!(nodes
+            .iter()
+            .all(|nd| nd.nbr.iter().all(|&j| (j as usize) < phases.len())));
+        unsafe {
+            use std::arch::aarch64::*;
+            let v_pos = vdupq_n_u16(pos_delta);
+            let v_neg2step = vdupq_n_u16(pos_delta.wrapping_neg().wrapping_shl(1));
+            let v_neg6step = vdupq_n_u16(pos_delta.wrapping_neg().wrapping_mul(6));
+            let base = phases.as_mut_ptr() as *mut u16;
+            if uniform_deg6 {
+                for (&idx_u32, node) in indices.iter().zip(nodes.iter()) {
+                    let pi_ptr = base.add((idx_u32 as usize) * 16);
+                    let pi_lo = vld1q_u16(pi_ptr);
+                    let pi_hi = vld1q_u16(pi_ptr.add(8));
+                    let signs = vld1q_u16(node.sign.as_ptr());
+
+                    let s0 = vdupq_laneq_u16::<0>(signs);
+                    let s1 = vdupq_laneq_u16::<1>(signs);
+                    let s2 = vdupq_laneq_u16::<2>(signs);
+                    let s3 = vdupq_laneq_u16::<3>(signs);
+                    let s4 = vdupq_laneq_u16::<4>(signs);
+                    let s5 = vdupq_laneq_u16::<5>(signs);
+
+                    let n0 = base.add((node.nbr[0] as usize) * 16);
+                    let n1 = base.add((node.nbr[1] as usize) * 16);
+                    let n2 = base.add((node.nbr[2] as usize) * 16);
+                    let n3 = base.add((node.nbr[3] as usize) * 16);
+                    let n4 = base.add((node.nbr[4] as usize) * 16);
+                    let n5 = base.add((node.nbr[5] as usize) * 16);
+
+                    let m0_lo = veorq_u16(
+                        vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(vld1q_u16(n0), pi_lo))),
+                        s0,
+                    );
+                    let m1_lo = veorq_u16(
+                        vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(vld1q_u16(n1), pi_lo))),
+                        s1,
+                    );
+                    let m2_lo = veorq_u16(
+                        vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(vld1q_u16(n2), pi_lo))),
+                        s2,
+                    );
+                    let m3_lo = veorq_u16(
+                        vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(vld1q_u16(n3), pi_lo))),
+                        s3,
+                    );
+                    let m4_lo = veorq_u16(
+                        vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(vld1q_u16(n4), pi_lo))),
+                        s4,
+                    );
+                    let m5_lo = veorq_u16(
+                        vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(vld1q_u16(n5), pi_lo))),
+                        s5,
+                    );
+
+                    let m0_hi = veorq_u16(
+                        vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(
+                            vld1q_u16(n0.add(8)),
+                            pi_hi,
+                        ))),
+                        s0,
+                    );
+                    let m1_hi = veorq_u16(
+                        vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(
+                            vld1q_u16(n1.add(8)),
+                            pi_hi,
+                        ))),
+                        s1,
+                    );
+                    let m2_hi = veorq_u16(
+                        vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(
+                            vld1q_u16(n2.add(8)),
+                            pi_hi,
+                        ))),
+                        s2,
+                    );
+                    let m3_hi = veorq_u16(
+                        vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(
+                            vld1q_u16(n3.add(8)),
+                            pi_hi,
+                        ))),
+                        s3,
+                    );
+                    let m4_hi = veorq_u16(
+                        vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(
+                            vld1q_u16(n4.add(8)),
+                            pi_hi,
+                        ))),
+                        s4,
+                    );
+                    let m5_hi = veorq_u16(
+                        vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(
+                            vld1q_u16(n5.add(8)),
+                            pi_hi,
+                        ))),
+                        s5,
+                    );
+
+                    let c_lo = vaddq_u16(
+                        vaddq_u16(vaddq_u16(m0_lo, m1_lo), vaddq_u16(m2_lo, m3_lo)),
+                        vaddq_u16(m4_lo, m5_lo),
+                    );
+                    let c_hi = vaddq_u16(
+                        vaddq_u16(vaddq_u16(m0_hi, m1_hi), vaddq_u16(m2_hi, m3_hi)),
+                        vaddq_u16(m4_hi, m5_hi),
+                    );
+                    let net_lo = vmlaq_u16(v_neg6step, c_lo, v_neg2step);
+                    let net_hi = vmlaq_u16(v_neg6step, c_hi, v_neg2step);
+                    vst1q_u16(pi_ptr, vaddq_u16(pi_lo, net_lo));
+                    vst1q_u16(pi_ptr.add(8), vaddq_u16(pi_hi, net_hi));
+                }
+            } else {
+                for (&idx_u32, node) in indices.iter().zip(nodes.iter()) {
+                    let pi_ptr = base.add((idx_u32 as usize) * 16);
+                    let pi_lo = vld1q_u16(pi_ptr);
+                    let pi_hi = vld1q_u16(pi_ptr.add(8));
+                    let signs = vld1q_u16(node.sign.as_ptr());
+
+                    let s0 = vdupq_laneq_u16::<0>(signs);
+                    let s1 = vdupq_laneq_u16::<1>(signs);
+                    let s2 = vdupq_laneq_u16::<2>(signs);
+                    let s3 = vdupq_laneq_u16::<3>(signs);
+                    let s4 = vdupq_laneq_u16::<4>(signs);
+                    let s5 = vdupq_laneq_u16::<5>(signs);
+
+                    let n0 = base.add((node.nbr[0] as usize) * 16);
+                    let n1 = base.add((node.nbr[1] as usize) * 16);
+                    let n2 = base.add((node.nbr[2] as usize) * 16);
+                    let n3 = base.add((node.nbr[3] as usize) * 16);
+                    let n4 = base.add((node.nbr[4] as usize) * 16);
+                    let n5 = base.add((node.nbr[5] as usize) * 16);
+
+                    let m0_lo = veorq_u16(
+                        vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(vld1q_u16(n0), pi_lo))),
+                        s0,
+                    );
+                    let m1_lo = veorq_u16(
+                        vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(vld1q_u16(n1), pi_lo))),
+                        s1,
+                    );
+                    let m2_lo = veorq_u16(
+                        vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(vld1q_u16(n2), pi_lo))),
+                        s2,
+                    );
+                    let m3_lo = veorq_u16(
+                        vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(vld1q_u16(n3), pi_lo))),
+                        s3,
+                    );
+                    let m4_lo = veorq_u16(
+                        vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(vld1q_u16(n4), pi_lo))),
+                        s4,
+                    );
+                    let m5_lo = veorq_u16(
+                        vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(vld1q_u16(n5), pi_lo))),
+                        s5,
+                    );
+
+                    let m0_hi = veorq_u16(
+                        vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(
+                            vld1q_u16(n0.add(8)),
+                            pi_hi,
+                        ))),
+                        s0,
+                    );
+                    let m1_hi = veorq_u16(
+                        vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(
+                            vld1q_u16(n1.add(8)),
+                            pi_hi,
+                        ))),
+                        s1,
+                    );
+                    let m2_hi = veorq_u16(
+                        vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(
+                            vld1q_u16(n2.add(8)),
+                            pi_hi,
+                        ))),
+                        s2,
+                    );
+                    let m3_hi = veorq_u16(
+                        vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(
+                            vld1q_u16(n3.add(8)),
+                            pi_hi,
+                        ))),
+                        s3,
+                    );
+                    let m4_hi = veorq_u16(
+                        vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(
+                            vld1q_u16(n4.add(8)),
+                            pi_hi,
+                        ))),
+                        s4,
+                    );
+                    let m5_hi = veorq_u16(
+                        vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(
+                            vld1q_u16(n5.add(8)),
+                            pi_hi,
+                        ))),
+                        s5,
+                    );
+
+                    let c_lo = vaddq_u16(
+                        vaddq_u16(vaddq_u16(m0_lo, m1_lo), vaddq_u16(m2_lo, m3_lo)),
+                        vaddq_u16(m4_lo, m5_lo),
+                    );
+                    let c_hi = vaddq_u16(
+                        vaddq_u16(vaddq_u16(m0_hi, m1_hi), vaddq_u16(m2_hi, m3_hi)),
+                        vaddq_u16(m4_hi, m5_hi),
+                    );
+                    let v_neg_d = vmulq_u16(vdupq_laneq_u16::<6>(signs), v_pos);
+                    let net_lo = vmlaq_u16(v_neg_d, c_lo, v_neg2step);
+                    let net_hi = vmlaq_u16(v_neg_d, c_hi, v_neg2step);
+                    vst1q_u16(pi_ptr, vaddq_u16(pi_lo, net_lo));
+                    vst1q_u16(pi_ptr.add(8), vaddq_u16(pi_hi, net_hi));
+                }
+            }
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let _ = uniform_deg6;
+        let neg_delta = pos_delta.wrapping_neg();
+        for (&idx_u32, node) in indices.iter().zip(nodes.iter()) {
+            let i = idx_u32 as usize;
+            let pi = phases[i].0;
+            let mut out = pi;
+            let deg = node.sign[7] as usize;
+            for k in 0..deg {
+                let pj = phases[node.nbr[k] as usize].0;
+                let neg_w = node.sign[k] != 0;
+                for lane in 0..16 {
+                    let diff = pj[lane].wrapping_sub(pi[lane]);
+                    let take_pos = ((diff as i16) < 0) ^ neg_w;
+                    out[lane] =
+                        out[lane].wrapping_add(if take_pos { pos_delta } else { neg_delta });
+                }
+            }
+            phases[i].0 = out;
+        }
+    }
+}
+
+#[inline(always)]
+fn color_step_csr_w16(
+    phases: &mut [Lane16],
+    indices: &[u32],
+    offsets: &[u32],
+    nbr_idx: &[u32],
+    nbr_w: &[i8],
+    step_u16: u16,
+) {
+    let pos_delta = step_u16;
+    let neg_delta = step_u16.wrapping_neg();
+    assert!(offsets.len() > phases.len() || phases.is_empty());
+    assert_eq!(nbr_idx.len(), nbr_w.len());
+    #[cfg(target_arch = "aarch64")]
+    {
+        debug_assert!(indices.iter().all(|&i| (i as usize) < phases.len()));
+        debug_assert!(nbr_idx.iter().all(|&j| (j as usize) < phases.len()));
+        unsafe {
+            use std::arch::aarch64::*;
+            let v_pos = vdupq_n_u16(pos_delta);
+            let v_neg = vdupq_n_u16(neg_delta);
+            let base = phases.as_mut_ptr() as *mut u16;
+            for &idx_u32 in indices {
+                let i = idx_u32 as usize;
+                let pi_ptr = base.add(i * 16);
+                let pi_lo = vld1q_u16(pi_ptr);
+                let pi_hi = vld1q_u16(pi_ptr.add(8));
+                let mut net_lo = vdupq_n_u16(0);
+                let mut net_hi = vdupq_n_u16(0);
+                let lo = *offsets.get_unchecked(i) as usize;
+                let hi = *offsets.get_unchecked(i + 1) as usize;
+                for e in lo..hi {
+                    let j = *nbr_idx.get_unchecked(e) as usize;
+                    let w = *nbr_w.get_unchecked(e);
+                    let pj_ptr = base.add(j * 16);
+                    let pj_lo = vld1q_u16(pj_ptr);
+                    let pj_hi = vld1q_u16(pj_ptr.add(8));
+                    let mask_lo = vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(pj_lo, pi_lo)));
+                    let mask_hi = vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(pj_hi, pi_hi)));
+                    let (d_lo, d_hi) = if w == 1 {
+                        (
+                            vbslq_u16(mask_lo, v_pos, v_neg),
+                            vbslq_u16(mask_hi, v_pos, v_neg),
+                        )
+                    } else if w == -1 {
+                        (
+                            vbslq_u16(mask_lo, v_neg, v_pos),
+                            vbslq_u16(mask_hi, v_neg, v_pos),
+                        )
+                    } else {
+                        let mag = step_u16.wrapping_mul(w.unsigned_abs() as u16);
+                        let wp = if w < 0 { mag.wrapping_neg() } else { mag };
+                        let wn = wp.wrapping_neg();
+                        let v_wp = vdupq_n_u16(wp);
+                        let v_wn = vdupq_n_u16(wn);
+                        (
+                            vbslq_u16(mask_lo, v_wp, v_wn),
+                            vbslq_u16(mask_hi, v_wp, v_wn),
+                        )
+                    };
+                    net_lo = vaddq_u16(net_lo, d_lo);
+                    net_hi = vaddq_u16(net_hi, d_hi);
+                }
+                vst1q_u16(pi_ptr, vaddq_u16(pi_lo, net_lo));
+                vst1q_u16(pi_ptr.add(8), vaddq_u16(pi_hi, net_hi));
+            }
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        for &idx_u32 in indices {
+            let i = idx_u32 as usize;
+            let pi = phases[i].0;
+            let mut out = pi;
+            let lo = offsets[i] as usize;
+            let hi = offsets[i + 1] as usize;
+            for e in lo..hi {
+                let j = nbr_idx[e] as usize;
+                let w = nbr_w[e];
+                let pj = phases[j].0;
+                let (wp, wn) = if w == 1 {
+                    (pos_delta, neg_delta)
+                } else if w == -1 {
+                    (neg_delta, pos_delta)
+                } else {
+                    let mag = step_u16.wrapping_mul(w.unsigned_abs() as u16);
+                    let wp = if w < 0 { mag.wrapping_neg() } else { mag };
+                    (wp, wp.wrapping_neg())
+                };
+                for lane in 0..16 {
+                    let diff = pj[lane].wrapping_sub(pi[lane]);
+                    out[lane] = out[lane].wrapping_add(if (diff as i16) < 0 { wp } else { wn });
+                }
+            }
+            phases[i].0 = out;
+        }
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn color_step_csr_field_i32_w16(
+    phases: &mut [Lane16],
+    indices: &[u32],
+    offsets: &[u32],
+    nbr_idx: &[u32],
+    nbr_w: &[i32],
+    fields: &[i32],
+    step_u16: u16,
+    step_f64: f64,
+    use_exact_u16: bool,
+    weights_fit_i16: bool,
+    force_fits_i32: bool,
+    max_abs_force: u64,
+) {
+    assert!(offsets.len() > phases.len() || phases.is_empty());
+    assert_eq!(nbr_idx.len(), nbr_w.len());
+    assert!(fields.is_empty() || fields.len() == phases.len());
+    let has_fields = !fields.is_empty();
+    #[cfg(target_arch = "aarch64")]
+    {
+        let can_use_neon_i32 = force_fits_i32
+            && (use_exact_u16
+                || (step_f64.is_finite()
+                    && (max_abs_force as f64) * step_f64.abs() < ((1i64 << 62) as f64)));
+        if can_use_neon_i32 {
+            debug_assert!(indices.iter().all(|&i| (i as usize) < phases.len()));
+            debug_assert!(nbr_idx.iter().all(|&j| (j as usize) < phases.len()));
+            let use_i16_widen = weights_fit_i16 && max_abs_force <= (i32::MAX as u64) / 2;
+            unsafe {
+                use std::arch::aarch64::*;
+                let base = phases.as_mut_ptr() as *mut u16;
+                let v_zero_u16 = vdupq_n_u16(0);
+                let v_step_u16 = vdupq_n_u16(step_u16);
+                let v_step_f64 = vdupq_n_f64(step_f64);
+                if use_i16_widen {
+                    for &idx_u32 in indices {
+                        let i = idx_u32 as usize;
+                        let pi_ptr = base.add(i * 16);
+                        let pi_lo = vld1q_u16(pi_ptr);
+                        let pi_hi = vld1q_u16(pi_ptr.add(8));
+                        let mut f0 = vdupq_n_s32(0);
+                        let mut f1 = vdupq_n_s32(0);
+                        let mut f2 = vdupq_n_s32(0);
+                        let mut f3 = vdupq_n_s32(0);
+                        let mut w_sum = 0i32;
+                        let lo = *offsets.get_unchecked(i) as usize;
+                        let hi = *offsets.get_unchecked(i + 1) as usize;
+                        for e in lo..hi {
+                            let j = *nbr_idx.get_unchecked(e) as usize;
+                            let w = *nbr_w.get_unchecked(e);
+                            w_sum += w;
+                            let pj_ptr = base.add(j * 16);
+                            let pj_lo = vld1q_u16(pj_ptr);
+                            let pj_hi = vld1q_u16(pj_ptr.add(8));
+                            let w16 = vdupq_n_s16(w as i16);
+
+                            let lt_lo = vreinterpretq_s16_u16(vcltzq_s16(vreinterpretq_s16_u16(
+                                vsubq_u16(pj_lo, pi_lo),
+                            )));
+                            let term_lo = vandq_s16(w16, lt_lo);
+                            f0 = vaddw_s16(f0, vget_low_s16(term_lo));
+                            f1 = vaddw_high_s16(f1, term_lo);
+
+                            let lt_hi = vreinterpretq_s16_u16(vcltzq_s16(vreinterpretq_s16_u16(
+                                vsubq_u16(pj_hi, pi_hi),
+                            )));
+                            let term_hi = vandq_s16(w16, lt_hi);
+                            f2 = vaddw_s16(f2, vget_low_s16(term_hi));
+                            f3 = vaddw_high_s16(f3, term_hi);
+                        }
+                        let v_wsum = vdupq_n_s32(w_sum);
+                        f0 = vsubq_s32(vshlq_n_s32::<1>(f0), v_wsum);
+                        f1 = vsubq_s32(vshlq_n_s32::<1>(f1), v_wsum);
+                        f2 = vsubq_s32(vshlq_n_s32::<1>(f2), v_wsum);
+                        f3 = vsubq_s32(vshlq_n_s32::<1>(f3), v_wsum);
+                        if has_fields {
+                            let h = *fields.get_unchecked(i);
+                            if h != 0 {
+                                let h_pos = vdupq_n_s32(h);
+                                let h_neg = vnegq_s32(h_pos);
+
+                                let lt_lo = vreinterpretq_s16_u16(vcltzq_s16(
+                                    vreinterpretq_s16_u16(vsubq_u16(v_zero_u16, pi_lo)),
+                                ));
+                                let m0 = vreinterpretq_u32_s32(vmovl_s16(vget_low_s16(lt_lo)));
+                                let m1 = vreinterpretq_u32_s32(vmovl_high_s16(lt_lo));
+                                f0 = vaddq_s32(f0, vbslq_s32(m0, h_pos, h_neg));
+                                f1 = vaddq_s32(f1, vbslq_s32(m1, h_pos, h_neg));
+
+                                let lt_hi = vreinterpretq_s16_u16(vcltzq_s16(
+                                    vreinterpretq_s16_u16(vsubq_u16(v_zero_u16, pi_hi)),
+                                ));
+                                let m2 = vreinterpretq_u32_s32(vmovl_s16(vget_low_s16(lt_hi)));
+                                let m3 = vreinterpretq_u32_s32(vmovl_high_s16(lt_hi));
+                                f2 = vaddq_s32(f2, vbslq_s32(m2, h_pos, h_neg));
+                                f3 = vaddq_s32(f3, vbslq_s32(m3, h_pos, h_neg));
+                            }
+                        }
+                        let (d_lo, d_hi) = if use_exact_u16 {
+                            (
+                                scale_i32x4_pair_exact_u16x8(f0, f1, v_step_u16),
+                                scale_i32x4_pair_exact_u16x8(f2, f3, v_step_u16),
+                            )
+                        } else {
+                            (
+                                scale_i32x4_pair_f64_to_u16x8(f0, f1, v_step_f64),
+                                scale_i32x4_pair_f64_to_u16x8(f2, f3, v_step_f64),
+                            )
+                        };
+                        vst1q_u16(pi_ptr, vaddq_u16(pi_lo, d_lo));
+                        vst1q_u16(pi_ptr.add(8), vaddq_u16(pi_hi, d_hi));
+                    }
+                } else {
+                    for &idx_u32 in indices {
+                        let i = idx_u32 as usize;
+                        let pi_ptr = base.add(i * 16);
+                        let pi_lo = vld1q_u16(pi_ptr);
+                        let pi_hi = vld1q_u16(pi_ptr.add(8));
+                        let mut f0 = vdupq_n_s32(0);
+                        let mut f1 = vdupq_n_s32(0);
+                        let mut f2 = vdupq_n_s32(0);
+                        let mut f3 = vdupq_n_s32(0);
+                        let lo = *offsets.get_unchecked(i) as usize;
+                        let hi = *offsets.get_unchecked(i + 1) as usize;
+                        for e in lo..hi {
+                            let j = *nbr_idx.get_unchecked(e) as usize;
+                            let w = *nbr_w.get_unchecked(e);
+                            let pj_ptr = base.add(j * 16);
+                            let pj_lo = vld1q_u16(pj_ptr);
+                            let pj_hi = vld1q_u16(pj_ptr.add(8));
+                            let w_pos = vdupq_n_s32(w);
+                            let w_neg = vnegq_s32(w_pos);
+
+                            let lt_lo = vreinterpretq_s16_u16(vcltzq_s16(vreinterpretq_s16_u16(
+                                vsubq_u16(pj_lo, pi_lo),
+                            )));
+                            let m0 = vreinterpretq_u32_s32(vmovl_s16(vget_low_s16(lt_lo)));
+                            let m1 = vreinterpretq_u32_s32(vmovl_high_s16(lt_lo));
+                            f0 = vaddq_s32(f0, vbslq_s32(m0, w_pos, w_neg));
+                            f1 = vaddq_s32(f1, vbslq_s32(m1, w_pos, w_neg));
+
+                            let lt_hi = vreinterpretq_s16_u16(vcltzq_s16(vreinterpretq_s16_u16(
+                                vsubq_u16(pj_hi, pi_hi),
+                            )));
+                            let m2 = vreinterpretq_u32_s32(vmovl_s16(vget_low_s16(lt_hi)));
+                            let m3 = vreinterpretq_u32_s32(vmovl_high_s16(lt_hi));
+                            f2 = vaddq_s32(f2, vbslq_s32(m2, w_pos, w_neg));
+                            f3 = vaddq_s32(f3, vbslq_s32(m3, w_pos, w_neg));
+                        }
+                        if has_fields {
+                            let h = *fields.get_unchecked(i);
+                            if h != 0 {
+                                let h_pos = vdupq_n_s32(h);
+                                let h_neg = vnegq_s32(h_pos);
+
+                                let lt_lo = vreinterpretq_s16_u16(vcltzq_s16(
+                                    vreinterpretq_s16_u16(vsubq_u16(v_zero_u16, pi_lo)),
+                                ));
+                                let m0 = vreinterpretq_u32_s32(vmovl_s16(vget_low_s16(lt_lo)));
+                                let m1 = vreinterpretq_u32_s32(vmovl_high_s16(lt_lo));
+                                f0 = vaddq_s32(f0, vbslq_s32(m0, h_pos, h_neg));
+                                f1 = vaddq_s32(f1, vbslq_s32(m1, h_pos, h_neg));
+
+                                let lt_hi = vreinterpretq_s16_u16(vcltzq_s16(
+                                    vreinterpretq_s16_u16(vsubq_u16(v_zero_u16, pi_hi)),
+                                ));
+                                let m2 = vreinterpretq_u32_s32(vmovl_s16(vget_low_s16(lt_hi)));
+                                let m3 = vreinterpretq_u32_s32(vmovl_high_s16(lt_hi));
+                                f2 = vaddq_s32(f2, vbslq_s32(m2, h_pos, h_neg));
+                                f3 = vaddq_s32(f3, vbslq_s32(m3, h_pos, h_neg));
+                            }
+                        }
+                        let (d_lo, d_hi) = if use_exact_u16 {
+                            (
+                                scale_i32x4_pair_exact_u16x8(f0, f1, v_step_u16),
+                                scale_i32x4_pair_exact_u16x8(f2, f3, v_step_u16),
+                            )
+                        } else {
+                            (
+                                scale_i32x4_pair_f64_to_u16x8(f0, f1, v_step_f64),
+                                scale_i32x4_pair_f64_to_u16x8(f2, f3, v_step_f64),
+                            )
+                        };
+                        vst1q_u16(pi_ptr, vaddq_u16(pi_lo, d_lo));
+                        vst1q_u16(pi_ptr.add(8), vaddq_u16(pi_hi, d_hi));
+                    }
+                }
+            }
+            return;
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let _ = (weights_fit_i16, force_fits_i32, max_abs_force);
+    }
+
+    let step_i64 = step_u16 as i64;
+    for &idx_u32 in indices {
+        let i = idx_u32 as usize;
+        let pi = phases[i].0;
+        let mut force = [0i64; 16];
+        let lo = offsets[i] as usize;
+        let hi = offsets[i + 1] as usize;
+        for e in lo..hi {
+            let j = nbr_idx[e] as usize;
+            let w = i64::from(nbr_w[e]);
+            let pj = phases[j].0;
+            for lane in 0..16 {
+                let diff = pj[lane].wrapping_sub(pi[lane]);
+                force[lane] += if (diff as i16) < 0 { w } else { -w };
+            }
+        }
+        if has_fields {
+            let h = i64::from(fields[i]);
+            if h != 0 {
+                for lane in 0..16 {
+                    let diff = 0u16.wrapping_sub(pi[lane]);
+                    force[lane] += if (diff as i16) < 0 { h } else { -h };
+                }
+            }
+        }
+        let mut out = pi;
+        if use_exact_u16 {
+            for lane in 0..16 {
+                let delta = force[lane].wrapping_mul(step_i64) as u16;
+                out[lane] = out[lane].wrapping_add(delta);
+            }
+        } else {
+            for lane in 0..16 {
                 let delta = ((force[lane] as f64) * step_f64).round() as i64 as u16;
                 out[lane] = out[lane].wrapping_add(delta);
             }
@@ -543,6 +2252,44 @@ impl S1StateW8 {
                     }
                 }
             }
+            S1ColorStorage::Deg6U16 {
+                colors,
+                uniform_deg6,
+            } => {
+                if step_u16 == 0 {
+                    return;
+                }
+                for _ in 0..num_sweeps {
+                    for (idxs, nodes) in colors {
+                        color_step_deg6_u16_w8(
+                            &mut self.phases,
+                            idxs,
+                            nodes,
+                            step_u16,
+                            *uniform_deg6,
+                        );
+                    }
+                }
+            }
+            S1ColorStorage::Deg6U32 {
+                colors,
+                uniform_deg6,
+            } => {
+                if step_u16 == 0 {
+                    return;
+                }
+                for _ in 0..num_sweeps {
+                    for (idxs, nodes) in colors {
+                        color_step_deg6_u32_w8(
+                            &mut self.phases,
+                            idxs,
+                            nodes,
+                            step_u16,
+                            *uniform_deg6,
+                        );
+                    }
+                }
+            }
             S1ColorStorage::CsrI8 {
                 colors,
                 offsets,
@@ -572,6 +2319,9 @@ impl S1StateW8 {
                 nbr_w,
                 fields,
                 small_coeffs,
+                weights_fit_i16,
+                force_fits_i32,
+                max_abs_force,
             } => {
                 let use_exact_u16 = *small_coeffs && step_u16 > 0;
                 for _ in 0..num_sweeps {
@@ -586,6 +2336,9 @@ impl S1StateW8 {
                             step_u16,
                             step_f64,
                             use_exact_u16,
+                            *weights_fit_i16,
+                            *force_fits_i32,
+                            *max_abs_force,
                         );
                     }
                 }
@@ -738,18 +2491,337 @@ impl S1StateW8 {
             assert_eq!(dst_phases[lane].len(), n);
             assert!(dst_bits[lane].len() >= num_words);
         }
-        self.unpack_into(dst_phases);
-        let mut objs = [0i64; 8];
-        for lane in 0..8 {
-            dst_bits[lane][..num_words].fill(0);
-            for (i, &p) in dst_phases[lane].iter().enumerate() {
-                if s1_pinned_bit_is_pos(p) {
-                    dst_bits[lane][i >> 6] |= 1u64 << (i & 63);
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        {
+            unpack_binarize_pinned_w8_neon(&self.phases, dst_phases, dst_bits);
+            pinned_axis_obj_w8_neon(&self.phases, graph)
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+        {
+            unpack_binarize_pinned_w8_portable(&self.phases, dst_phases, dst_bits);
+            pinned_axis_obj_w8_portable(&self.phases, graph)
+        }
+    }
+}
+
+pub struct S1StateW16 {
+    phases: Vec<Lane16>,
+}
+
+impl S1StateW16 {
+    pub fn new(num_nodes: usize, seeds: &[u64; 16]) -> Self {
+        let dist = Uniform::new(0.0_f64, 2.0 * std::f64::consts::PI).expect("valid uniform range");
+        let mut phases = vec![Lane16([0u16; 16]); num_nodes];
+        for (lane, &seed) in seeds.iter().enumerate() {
+            let mut rng = ChaCha8Rng::seed_from_u64(seed);
+            for slot in phases.iter_mut() {
+                slot.0[lane] = rad_to_u16(dist.sample(&mut rng));
+            }
+        }
+        Self { phases }
+    }
+
+    #[inline]
+    pub fn num_nodes(&self) -> usize {
+        self.phases.len()
+    }
+
+    pub fn step_sweeps(&mut self, graph: &S1ColorGraph, num_sweeps: usize, alpha_rad: f64) {
+        assert_eq!(self.phases.len(), graph.num_nodes);
+        if num_sweeps == 0 || alpha_rad == 0.0 {
+            return;
+        }
+        let step_u16 = rad_to_u16(alpha_rad);
+        let step_f64 = alpha_rad * RAD_TO_U16;
+        match &graph.storage {
+            S1ColorStorage::Deg4U16 { colors } => {
+                if step_u16 == 0 {
+                    return;
+                }
+                for _ in 0..num_sweeps {
+                    for (idxs, nodes) in colors {
+                        color_step_deg4_u16_w16(&mut self.phases, idxs, nodes, step_u16);
+                    }
                 }
             }
-            objs[lane] = graph.calculate_cut_bits(dst_bits[lane]);
+            S1ColorStorage::Deg4U32 { colors } => {
+                if step_u16 == 0 {
+                    return;
+                }
+                for _ in 0..num_sweeps {
+                    for (idxs, nodes) in colors {
+                        color_step_deg4_u32_w16(&mut self.phases, idxs, nodes, step_u16);
+                    }
+                }
+            }
+            S1ColorStorage::Deg6U16 {
+                colors,
+                uniform_deg6,
+            } => {
+                if step_u16 == 0 {
+                    return;
+                }
+                for _ in 0..num_sweeps {
+                    for (idxs, nodes) in colors {
+                        color_step_deg6_u16_w16(
+                            &mut self.phases,
+                            idxs,
+                            nodes,
+                            step_u16,
+                            *uniform_deg6,
+                        );
+                    }
+                }
+            }
+            S1ColorStorage::Deg6U32 {
+                colors,
+                uniform_deg6,
+            } => {
+                if step_u16 == 0 {
+                    return;
+                }
+                for _ in 0..num_sweeps {
+                    for (idxs, nodes) in colors {
+                        color_step_deg6_u32_w16(
+                            &mut self.phases,
+                            idxs,
+                            nodes,
+                            step_u16,
+                            *uniform_deg6,
+                        );
+                    }
+                }
+            }
+            S1ColorStorage::CsrI8 {
+                colors,
+                offsets,
+                nbr_idx,
+                nbr_w,
+            } => {
+                if step_u16 == 0 {
+                    return;
+                }
+                for _ in 0..num_sweeps {
+                    for idxs in colors {
+                        color_step_csr_w16(
+                            &mut self.phases,
+                            idxs,
+                            offsets,
+                            nbr_idx,
+                            nbr_w,
+                            step_u16,
+                        );
+                    }
+                }
+            }
+            S1ColorStorage::CsrFieldI32 {
+                colors,
+                offsets,
+                nbr_idx,
+                nbr_w,
+                fields,
+                small_coeffs,
+                weights_fit_i16,
+                force_fits_i32,
+                max_abs_force,
+            } => {
+                let use_exact_u16 = *small_coeffs && step_u16 > 0;
+                for _ in 0..num_sweeps {
+                    for idxs in colors {
+                        color_step_csr_field_i32_w16(
+                            &mut self.phases,
+                            idxs,
+                            offsets,
+                            nbr_idx,
+                            nbr_w,
+                            fields,
+                            step_u16,
+                            step_f64,
+                            use_exact_u16,
+                            *weights_fit_i16,
+                            *force_fits_i32,
+                            *max_abs_force,
+                        );
+                    }
+                }
+            }
         }
-        objs
+    }
+
+    pub fn unpack_into(&self, dst: &mut [&mut [u16]]) {
+        let count = dst.len().min(16);
+        let n = self.phases.len();
+        for slice in dst.iter().take(count) {
+            assert_eq!(slice.len(), n);
+        }
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        if count == 16 {
+            use std::arch::aarch64::*;
+            let blocks = n / 8;
+            let tail_start = blocks * 8;
+            assert!(blocks * 8 <= self.phases.len());
+            assert!(dst.iter().take(16).all(|s| s.len() >= blocks * 8));
+            unsafe {
+                let src_base = self.phases.as_ptr() as *const u16;
+                for blk in 0..blocks {
+                    let node = blk * 8;
+                    let p_ptr = src_base.add(node * 16);
+                    let cols_lo = transpose_8x8_u16([
+                        vld1q_u16(p_ptr),
+                        vld1q_u16(p_ptr.add(16)),
+                        vld1q_u16(p_ptr.add(32)),
+                        vld1q_u16(p_ptr.add(48)),
+                        vld1q_u16(p_ptr.add(64)),
+                        vld1q_u16(p_ptr.add(80)),
+                        vld1q_u16(p_ptr.add(96)),
+                        vld1q_u16(p_ptr.add(112)),
+                    ]);
+                    for (lane, &col) in cols_lo.iter().enumerate() {
+                        vst1q_u16(dst[lane].as_mut_ptr().add(node), col);
+                    }
+                    let cols_hi = transpose_8x8_u16([
+                        vld1q_u16(p_ptr.add(8)),
+                        vld1q_u16(p_ptr.add(24)),
+                        vld1q_u16(p_ptr.add(40)),
+                        vld1q_u16(p_ptr.add(56)),
+                        vld1q_u16(p_ptr.add(72)),
+                        vld1q_u16(p_ptr.add(88)),
+                        vld1q_u16(p_ptr.add(104)),
+                        vld1q_u16(p_ptr.add(120)),
+                    ]);
+                    for (lane, &col) in cols_hi.iter().enumerate() {
+                        vst1q_u16(dst[lane + 8].as_mut_ptr().add(node), col);
+                    }
+                }
+            }
+            for (node, lanes) in self.phases.iter().enumerate().skip(tail_start) {
+                for (lane, slice) in dst.iter_mut().take(16).enumerate() {
+                    slice[node] = lanes.0[lane];
+                }
+            }
+            return;
+        }
+        for (node, lanes) in self.phases.iter().enumerate() {
+            for (lane, slice) in dst.iter_mut().take(count).enumerate() {
+                slice[node] = lanes.0[lane];
+            }
+        }
+    }
+
+    pub fn pack_from(&mut self, src: &[&[u16]]) {
+        let count = src.len().min(16);
+        let n = self.phases.len();
+        for slice in src.iter().take(count) {
+            assert_eq!(slice.len(), n);
+        }
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        if count == 16 {
+            use std::arch::aarch64::*;
+            let blocks = n / 8;
+            let tail_start = blocks * 8;
+            assert!(blocks * 8 <= self.phases.len());
+            assert!(src.iter().take(16).all(|s| s.len() >= blocks * 8));
+            unsafe {
+                let dst_base = self.phases.as_mut_ptr() as *mut u16;
+                for blk in 0..blocks {
+                    let node = blk * 8;
+                    let rows_lo = transpose_8x8_u16([
+                        vld1q_u16(src[0].as_ptr().add(node)),
+                        vld1q_u16(src[1].as_ptr().add(node)),
+                        vld1q_u16(src[2].as_ptr().add(node)),
+                        vld1q_u16(src[3].as_ptr().add(node)),
+                        vld1q_u16(src[4].as_ptr().add(node)),
+                        vld1q_u16(src[5].as_ptr().add(node)),
+                        vld1q_u16(src[6].as_ptr().add(node)),
+                        vld1q_u16(src[7].as_ptr().add(node)),
+                    ]);
+                    let rows_hi = transpose_8x8_u16([
+                        vld1q_u16(src[8].as_ptr().add(node)),
+                        vld1q_u16(src[9].as_ptr().add(node)),
+                        vld1q_u16(src[10].as_ptr().add(node)),
+                        vld1q_u16(src[11].as_ptr().add(node)),
+                        vld1q_u16(src[12].as_ptr().add(node)),
+                        vld1q_u16(src[13].as_ptr().add(node)),
+                        vld1q_u16(src[14].as_ptr().add(node)),
+                        vld1q_u16(src[15].as_ptr().add(node)),
+                    ]);
+                    let p_ptr = dst_base.add(node * 16);
+                    for k in 0..8 {
+                        vst1q_u16(p_ptr.add(k * 16), rows_lo[k]);
+                        vst1q_u16(p_ptr.add(k * 16 + 8), rows_hi[k]);
+                    }
+                }
+            }
+            for (node, lanes) in self.phases.iter_mut().enumerate().skip(tail_start) {
+                for (lane, slice) in src.iter().take(16).enumerate() {
+                    lanes.0[lane] = slice[node];
+                }
+            }
+            return;
+        }
+        for (node, lanes) in self.phases.iter_mut().enumerate() {
+            for (lane, slice) in src.iter().take(count).enumerate() {
+                lanes.0[lane] = slice[node];
+            }
+        }
+    }
+
+    pub fn align_and_binarize_bisector64(
+        &self,
+        graph: &Graph,
+        dst_phases: &mut [&mut [u16]; 16],
+        dst_bits: &mut [&mut [u64]; 16],
+    ) -> [i64; 16] {
+        assert!(!graph.has_fields());
+        let n = self.phases.len();
+        assert_eq!(n, graph.num_nodes());
+        let num_words = n.div_ceil(64);
+        for lane in 0..16 {
+            assert_eq!(dst_phases[lane].len(), n);
+            assert!(dst_bits[lane].len() >= num_words);
+        }
+        let edges = graph.edges();
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        {
+            let (best_cuts, best_thetas) = if graph.weights_fit_i8() {
+                bisector64_best_w16_neon(&self.phases, edges)
+            } else {
+                bisector64_best_w16_portable(&self.phases, edges)
+            };
+            rotate_unpack_binarize_w16_neon(&self.phases, best_thetas, dst_phases, dst_bits);
+            best_cuts
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+        {
+            let (best_cuts, best_thetas) = bisector64_best_w16_portable(&self.phases, edges);
+            rotate_unpack_binarize_w16_portable(&self.phases, best_thetas, dst_phases, dst_bits);
+            best_cuts
+        }
+    }
+
+    pub fn unpack_and_binarize_pinned_axis(
+        &self,
+        graph: &Graph,
+        dst_phases: &mut [&mut [u16]; 16],
+        dst_bits: &mut [&mut [u64]; 16],
+    ) -> [i64; 16] {
+        let n = self.phases.len();
+        assert_eq!(n, graph.num_nodes());
+        let num_words = graph.num_words();
+        for lane in 0..16 {
+            assert_eq!(dst_phases[lane].len(), n);
+            assert!(dst_bits[lane].len() >= num_words);
+        }
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        {
+            unpack_binarize_pinned_w16_neon(&self.phases, dst_phases, dst_bits);
+            pinned_axis_obj_w16_neon(&self.phases, graph)
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+        {
+            unpack_binarize_pinned_w16_portable(&self.phases, dst_phases, dst_bits);
+            pinned_axis_obj_w16_portable(&self.phases, graph)
+        }
     }
 }
 
@@ -1046,6 +3118,950 @@ fn scan_bisector64_histograms(
     (best_cuts, best_thetas)
 }
 
+#[inline]
+fn scan_bisector64_histograms_w16(
+    cut0_total: &[i64; 16],
+    diff_total: &[[i64; 64]; 16],
+) -> ([i64; 16], [u16; 16]) {
+    let mut best_cuts = [0i64; 16];
+    let mut best_thetas = [0u16; 16];
+    for lane in 0..16 {
+        let mut cur = cut0_total[lane];
+        let mut best = cur;
+        let mut best_k = 0usize;
+        for (idx, &d) in diff_total[lane].iter().take(63).enumerate() {
+            cur += d;
+            if cur > best {
+                best = cur;
+                best_k = idx + 1;
+            }
+        }
+        best_cuts[lane] = best;
+        best_thetas[lane] = (best_k as u16) << 9;
+    }
+    (best_cuts, best_thetas)
+}
+
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+fn bisector64_best_w16_neon(
+    phases: &[Lane16],
+    edges: &[(u32, u32, i32)],
+) -> ([i64; 16], [u16; 16]) {
+    use std::arch::aarch64::*;
+    const EDGE_CHUNK: usize = 1 << 20;
+    let mut cut0_total = [0i64; 16];
+    let mut diff_total = [[0i64; 64]; 16];
+
+    for chunk in edges.chunks(EDGE_CHUNK) {
+        let mut diff_chunk = [[0i32; 64]; 16];
+        let mut cut0_chunk = [0i32; 16];
+        debug_assert!(chunk
+            .iter()
+            .all(|&(u, v, _)| (u as usize) < phases.len() && (v as usize) < phases.len()));
+        unsafe {
+            let v_3f = vdupq_n_u16(0x003F);
+            let mut cut0_0 = vdupq_n_s32(0);
+            let mut cut0_1 = vdupq_n_s32(0);
+            let mut cut0_2 = vdupq_n_s32(0);
+            let mut cut0_3 = vdupq_n_s32(0);
+
+            for &(u, v, w) in chunk {
+                let pu_ptr = phases[u as usize].0.as_ptr();
+                let pv_ptr = phases[v as usize].0.as_ptr();
+                let w_vec = vdupq_n_s16(w as i16);
+
+                let pu_lo = vld1q_u16(pu_ptr);
+                let pv_lo = vld1q_u16(pv_ptr);
+                let xor_lo = veorq_u16(pu_lo, pv_lo);
+                let s_lo = vshrq_n_s16(vreinterpretq_s16_u16(xor_lo), 15);
+                let w_cut0_lo = vandq_s16(w_vec, s_lo);
+                cut0_0 = vaddw_s16(cut0_0, vget_low_s16(w_cut0_lo));
+                cut0_1 = vaddw_high_s16(cut0_1, w_cut0_lo);
+                let delta_lo = vsubq_s16(veorq_s16(w_vec, s_lo), s_lo);
+
+                let bu_lo = vandq_u16(vshrq_n_u16(pu_lo, 9), v_3f);
+                let bv_lo = vandq_u16(vshrq_n_u16(pv_lo, 9), v_3f);
+                let lo0_u64 = vget_lane_u64(
+                    vreinterpret_u64_u8(vmovn_u16(vminq_u16(bu_lo, bv_lo))),
+                    0,
+                );
+                let hi0_u64 = vget_lane_u64(
+                    vreinterpret_u64_u8(vmovn_u16(vmaxq_u16(bu_lo, bv_lo))),
+                    0,
+                );
+                let d0123 = vgetq_lane_u64(vreinterpretq_u64_s16(delta_lo), 0);
+                let d4567 = vgetq_lane_u64(vreinterpretq_u64_s16(delta_lo), 1);
+
+                let d0 = (d0123 as i16) as i32;
+                let d1 = ((d0123 >> 16) as i16) as i32;
+                let d2 = ((d0123 >> 32) as i16) as i32;
+                let d3 = ((d0123 >> 48) as i16) as i32;
+                let d4 = (d4567 as i16) as i32;
+                let d5 = ((d4567 >> 16) as i16) as i32;
+                let d6 = ((d4567 >> 32) as i16) as i32;
+                let d7 = ((d4567 >> 48) as i16) as i32;
+
+                diff_chunk[0][(lo0_u64 & 63) as usize] += d0;
+                diff_chunk[1][((lo0_u64 >> 8) & 63) as usize] += d1;
+                diff_chunk[2][((lo0_u64 >> 16) & 63) as usize] += d2;
+                diff_chunk[3][((lo0_u64 >> 24) & 63) as usize] += d3;
+                diff_chunk[4][((lo0_u64 >> 32) & 63) as usize] += d4;
+                diff_chunk[5][((lo0_u64 >> 40) & 63) as usize] += d5;
+                diff_chunk[6][((lo0_u64 >> 48) & 63) as usize] += d6;
+                diff_chunk[7][((lo0_u64 >> 56) & 63) as usize] += d7;
+
+                diff_chunk[0][(hi0_u64 & 63) as usize] -= d0;
+                diff_chunk[1][((hi0_u64 >> 8) & 63) as usize] -= d1;
+                diff_chunk[2][((hi0_u64 >> 16) & 63) as usize] -= d2;
+                diff_chunk[3][((hi0_u64 >> 24) & 63) as usize] -= d3;
+                diff_chunk[4][((hi0_u64 >> 32) & 63) as usize] -= d4;
+                diff_chunk[5][((hi0_u64 >> 40) & 63) as usize] -= d5;
+                diff_chunk[6][((hi0_u64 >> 48) & 63) as usize] -= d6;
+                diff_chunk[7][((hi0_u64 >> 56) & 63) as usize] -= d7;
+
+                let pu_hi = vld1q_u16(pu_ptr.add(8));
+                let pv_hi = vld1q_u16(pv_ptr.add(8));
+                let xor_hi = veorq_u16(pu_hi, pv_hi);
+                let s_hi = vshrq_n_s16(vreinterpretq_s16_u16(xor_hi), 15);
+                let w_cut0_hi = vandq_s16(w_vec, s_hi);
+                cut0_2 = vaddw_s16(cut0_2, vget_low_s16(w_cut0_hi));
+                cut0_3 = vaddw_high_s16(cut0_3, w_cut0_hi);
+                let delta_hi = vsubq_s16(veorq_s16(w_vec, s_hi), s_hi);
+
+                let bu_hi = vandq_u16(vshrq_n_u16(pu_hi, 9), v_3f);
+                let bv_hi = vandq_u16(vshrq_n_u16(pv_hi, 9), v_3f);
+                let lo1_u64 = vget_lane_u64(
+                    vreinterpret_u64_u8(vmovn_u16(vminq_u16(bu_hi, bv_hi))),
+                    0,
+                );
+                let hi1_u64 = vget_lane_u64(
+                    vreinterpret_u64_u8(vmovn_u16(vmaxq_u16(bu_hi, bv_hi))),
+                    0,
+                );
+                let d89ab = vgetq_lane_u64(vreinterpretq_u64_s16(delta_hi), 0);
+                let dcdef = vgetq_lane_u64(vreinterpretq_u64_s16(delta_hi), 1);
+
+                let d8 = (d89ab as i16) as i32;
+                let d9 = ((d89ab >> 16) as i16) as i32;
+                let da = ((d89ab >> 32) as i16) as i32;
+                let db = ((d89ab >> 48) as i16) as i32;
+                let dc = (dcdef as i16) as i32;
+                let dd = ((dcdef >> 16) as i16) as i32;
+                let de = ((dcdef >> 32) as i16) as i32;
+                let df = ((dcdef >> 48) as i16) as i32;
+
+                diff_chunk[8][(lo1_u64 & 63) as usize] += d8;
+                diff_chunk[9][((lo1_u64 >> 8) & 63) as usize] += d9;
+                diff_chunk[10][((lo1_u64 >> 16) & 63) as usize] += da;
+                diff_chunk[11][((lo1_u64 >> 24) & 63) as usize] += db;
+                diff_chunk[12][((lo1_u64 >> 32) & 63) as usize] += dc;
+                diff_chunk[13][((lo1_u64 >> 40) & 63) as usize] += dd;
+                diff_chunk[14][((lo1_u64 >> 48) & 63) as usize] += de;
+                diff_chunk[15][((lo1_u64 >> 56) & 63) as usize] += df;
+
+                diff_chunk[8][(hi1_u64 & 63) as usize] -= d8;
+                diff_chunk[9][((hi1_u64 >> 8) & 63) as usize] -= d9;
+                diff_chunk[10][((hi1_u64 >> 16) & 63) as usize] -= da;
+                diff_chunk[11][((hi1_u64 >> 24) & 63) as usize] -= db;
+                diff_chunk[12][((hi1_u64 >> 32) & 63) as usize] -= dc;
+                diff_chunk[13][((hi1_u64 >> 40) & 63) as usize] -= dd;
+                diff_chunk[14][((hi1_u64 >> 48) & 63) as usize] -= de;
+                diff_chunk[15][((hi1_u64 >> 56) & 63) as usize] -= df;
+            }
+
+            vst1q_s32(cut0_chunk.as_mut_ptr(), cut0_0);
+            vst1q_s32(cut0_chunk.as_mut_ptr().add(4), cut0_1);
+            vst1q_s32(cut0_chunk.as_mut_ptr().add(8), cut0_2);
+            vst1q_s32(cut0_chunk.as_mut_ptr().add(12), cut0_3);
+        }
+
+        for lane in 0..16 {
+            cut0_total[lane] += cut0_chunk[lane] as i64;
+            for b in 0..64 {
+                diff_total[lane][b] += diff_chunk[lane][b] as i64;
+            }
+        }
+    }
+
+    scan_bisector64_histograms_w16(&cut0_total, &diff_total)
+}
+
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+fn rotate_unpack_binarize_w16_neon(
+    phases: &[Lane16],
+    best_thetas: [u16; 16],
+    dst_phases: &mut [&mut [u16]; 16],
+    dst_bits: &mut [&mut [u64]; 16],
+) {
+    use std::arch::aarch64::*;
+    let n = phases.len();
+    let full_words = n / 64;
+    assert!(full_words * 64 <= n);
+    assert!(dst_phases.iter().all(|p| p.len() == n));
+    assert!(dst_bits.iter().all(|b| b.len() >= n.div_ceil(64)));
+
+    unsafe {
+        let v_theta_lo = vld1q_u16(best_thetas.as_ptr());
+        let v_theta_hi = vld1q_u16(best_thetas.as_ptr().add(8));
+        const BIT_WEIGHTS: [u16; 8] = [1, 2, 4, 8, 16, 32, 64, 128];
+        let v_bit_weights = vld1q_u16(BIT_WEIGHTS.as_ptr());
+        let src_base = phases.as_ptr() as *const u16;
+
+        for w in 0..full_words {
+            let mut words = [0u64; 16];
+            let word_base = w * 64;
+            for blk in 0..8 {
+                let base = word_base + blk * 8;
+                let shift = blk * 8;
+                let p_ptr = src_base.add(base * 16);
+                let cols_lo = transpose_8x8_u16([
+                    vsubq_u16(vld1q_u16(p_ptr), v_theta_lo),
+                    vsubq_u16(vld1q_u16(p_ptr.add(16)), v_theta_lo),
+                    vsubq_u16(vld1q_u16(p_ptr.add(32)), v_theta_lo),
+                    vsubq_u16(vld1q_u16(p_ptr.add(48)), v_theta_lo),
+                    vsubq_u16(vld1q_u16(p_ptr.add(64)), v_theta_lo),
+                    vsubq_u16(vld1q_u16(p_ptr.add(80)), v_theta_lo),
+                    vsubq_u16(vld1q_u16(p_ptr.add(96)), v_theta_lo),
+                    vsubq_u16(vld1q_u16(p_ptr.add(112)), v_theta_lo),
+                ]);
+                for (lane, &col) in cols_lo.iter().enumerate() {
+                    vst1q_u16(dst_phases[lane].as_mut_ptr().add(base), col);
+                    let mask = vcgezq_s16(vreinterpretq_s16_u16(col));
+                    let byte = vaddvq_u16(vandq_u16(mask, v_bit_weights)) as u64;
+                    words[lane] |= byte << shift;
+                }
+                let cols_hi = transpose_8x8_u16([
+                    vsubq_u16(vld1q_u16(p_ptr.add(8)), v_theta_hi),
+                    vsubq_u16(vld1q_u16(p_ptr.add(24)), v_theta_hi),
+                    vsubq_u16(vld1q_u16(p_ptr.add(40)), v_theta_hi),
+                    vsubq_u16(vld1q_u16(p_ptr.add(56)), v_theta_hi),
+                    vsubq_u16(vld1q_u16(p_ptr.add(72)), v_theta_hi),
+                    vsubq_u16(vld1q_u16(p_ptr.add(88)), v_theta_hi),
+                    vsubq_u16(vld1q_u16(p_ptr.add(104)), v_theta_hi),
+                    vsubq_u16(vld1q_u16(p_ptr.add(120)), v_theta_hi),
+                ]);
+                for (lane, &col) in cols_hi.iter().enumerate() {
+                    vst1q_u16(dst_phases[lane + 8].as_mut_ptr().add(base), col);
+                    let mask = vcgezq_s16(vreinterpretq_s16_u16(col));
+                    let byte = vaddvq_u16(vandq_u16(mask, v_bit_weights)) as u64;
+                    words[lane + 8] |= byte << shift;
+                }
+            }
+            for lane in 0..16 {
+                dst_bits[lane][w] = words[lane];
+            }
+        }
+    }
+
+    let tail_start = full_words * 64;
+    for bits in dst_bits.iter_mut() {
+        for word in &mut bits[full_words..] {
+            *word = 0;
+        }
+    }
+    if tail_start < n {
+        for (i, lane_vec) in phases.iter().enumerate().skip(tail_start) {
+            let word_idx = i >> 6;
+            let bit_mask = 1u64 << (i & 63);
+            for lane in 0..16 {
+                let p = lane_vec.0[lane].wrapping_sub(best_thetas[lane]);
+                dst_phases[lane][i] = p;
+                if p < U16_HALF_TURN {
+                    dst_bits[lane][word_idx] |= bit_mask;
+                }
+            }
+        }
+    }
+}
+
+fn bisector64_best_w16_portable(
+    phases: &[Lane16],
+    edges: &[(u32, u32, i32)],
+) -> ([i64; 16], [u16; 16]) {
+    let mut cut0_total = [0i64; 16];
+    let mut diff_total = [[0i64; 64]; 16];
+
+    for &(u, v, w) in edges {
+        let pu = phases[u as usize].0;
+        let pv = phases[v as usize].0;
+        let w64 = w as i64;
+        let mut lo_arr = [0usize; 16];
+        let mut hi_arr = [0usize; 16];
+        let mut delta_arr = [0i64; 16];
+        for lane in 0..16 {
+            let s = (((pu[lane] ^ pv[lane]) as i16) >> 15) as i64;
+            cut0_total[lane] += w64 & s;
+            delta_arr[lane] = (w64 ^ s).wrapping_sub(s);
+            let bu = ((pu[lane] & 0x7FFF) >> 9) as usize;
+            let bv = ((pv[lane] & 0x7FFF) >> 9) as usize;
+            lo_arr[lane] = bu.min(bv);
+            hi_arr[lane] = bu.max(bv);
+        }
+        for lane in 0..16 {
+            diff_total[lane][lo_arr[lane]] += delta_arr[lane];
+        }
+        for lane in 0..16 {
+            diff_total[lane][hi_arr[lane]] -= delta_arr[lane];
+        }
+    }
+
+    scan_bisector64_histograms_w16(&cut0_total, &diff_total)
+}
+
+#[cfg(any(test, not(all(target_arch = "aarch64", target_endian = "little"))))]
+fn rotate_unpack_binarize_w16_portable(
+    phases: &[Lane16],
+    best_thetas: [u16; 16],
+    dst_phases: &mut [&mut [u16]; 16],
+    dst_bits: &mut [&mut [u64]; 16],
+) {
+    for bits in dst_bits.iter_mut() {
+        bits.fill(0);
+    }
+    for (i, lane_vec) in phases.iter().enumerate() {
+        let word_idx = i >> 6;
+        let bit_mask = 1u64 << (i & 63);
+        for lane in 0..16 {
+            let p = lane_vec.0[lane].wrapping_sub(best_thetas[lane]);
+            dst_phases[lane][i] = p;
+            if p < U16_HALF_TURN {
+                dst_bits[lane][word_idx] |= bit_mask;
+            }
+        }
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+fn unpack_binarize_pinned_w8_neon(
+    phases: &[Lane8],
+    dst_phases: &mut [&mut [u16]; 8],
+    dst_bits: &mut [&mut [u64]; 8],
+) {
+    use std::arch::aarch64::*;
+    let n = phases.len();
+    let full_words = n / 64;
+    assert!(full_words * 64 <= n);
+    assert!(dst_phases.iter().all(|p| p.len() == n));
+    assert!(dst_bits.iter().all(|b| b.len() >= n.div_ceil(64)));
+
+    unsafe {
+        let v_qturn = vdupq_n_u16(U16_QUARTER_TURN);
+        const BIT_WEIGHTS: [u16; 8] = [1, 2, 4, 8, 16, 32, 64, 128];
+        let v_bit_weights = vld1q_u16(BIT_WEIGHTS.as_ptr());
+        let src_base = phases.as_ptr() as *const u16;
+
+        for w in 0..full_words {
+            let mut words = [0u64; 8];
+            let word_base = w * 64;
+            for blk in 0..8 {
+                let base = word_base + blk * 8;
+                let shift = blk * 8;
+                let p_ptr = src_base.add(base * 8);
+                let cols = transpose_8x8_u16([
+                    vld1q_u16(p_ptr),
+                    vld1q_u16(p_ptr.add(8)),
+                    vld1q_u16(p_ptr.add(16)),
+                    vld1q_u16(p_ptr.add(24)),
+                    vld1q_u16(p_ptr.add(32)),
+                    vld1q_u16(p_ptr.add(40)),
+                    vld1q_u16(p_ptr.add(48)),
+                    vld1q_u16(p_ptr.add(56)),
+                ]);
+                for (lane, &col) in cols.iter().enumerate() {
+                    vst1q_u16(dst_phases[lane].as_mut_ptr().add(base), col);
+                    let shifted = vaddq_u16(col, v_qturn);
+                    let mask = vcgezq_s16(vreinterpretq_s16_u16(shifted));
+                    let byte = vaddvq_u16(vandq_u16(mask, v_bit_weights)) as u64;
+                    words[lane] |= byte << shift;
+                }
+            }
+            for lane in 0..8 {
+                dst_bits[lane][w] = words[lane];
+            }
+        }
+    }
+
+    let tail_start = full_words * 64;
+    for bits in dst_bits.iter_mut() {
+        for word in &mut bits[full_words..] {
+            *word = 0;
+        }
+    }
+    if tail_start < n {
+        for (i, lane_vec) in phases.iter().enumerate().skip(tail_start) {
+            let word_idx = i >> 6;
+            let bit_mask = 1u64 << (i & 63);
+            for lane in 0..8 {
+                let p = lane_vec.0[lane];
+                dst_phases[lane][i] = p;
+                if s1_pinned_bit_is_pos(p) {
+                    dst_bits[lane][word_idx] |= bit_mask;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+fn unpack_binarize_pinned_w16_neon(
+    phases: &[Lane16],
+    dst_phases: &mut [&mut [u16]; 16],
+    dst_bits: &mut [&mut [u64]; 16],
+) {
+    use std::arch::aarch64::*;
+    let n = phases.len();
+    let full_words = n / 64;
+    assert!(full_words * 64 <= n);
+    assert!(dst_phases.iter().all(|p| p.len() == n));
+    assert!(dst_bits.iter().all(|b| b.len() >= n.div_ceil(64)));
+
+    unsafe {
+        let v_qturn = vdupq_n_u16(U16_QUARTER_TURN);
+        const BIT_WEIGHTS: [u16; 8] = [1, 2, 4, 8, 16, 32, 64, 128];
+        let v_bit_weights = vld1q_u16(BIT_WEIGHTS.as_ptr());
+        let src_base = phases.as_ptr() as *const u16;
+
+        for w in 0..full_words {
+            let mut words = [0u64; 16];
+            let word_base = w * 64;
+            for blk in 0..8 {
+                let base = word_base + blk * 8;
+                let shift = blk * 8;
+                let p_ptr = src_base.add(base * 16);
+                let cols_lo = transpose_8x8_u16([
+                    vld1q_u16(p_ptr),
+                    vld1q_u16(p_ptr.add(16)),
+                    vld1q_u16(p_ptr.add(32)),
+                    vld1q_u16(p_ptr.add(48)),
+                    vld1q_u16(p_ptr.add(64)),
+                    vld1q_u16(p_ptr.add(80)),
+                    vld1q_u16(p_ptr.add(96)),
+                    vld1q_u16(p_ptr.add(112)),
+                ]);
+                for (lane, &col) in cols_lo.iter().enumerate() {
+                    vst1q_u16(dst_phases[lane].as_mut_ptr().add(base), col);
+                    let shifted = vaddq_u16(col, v_qturn);
+                    let mask = vcgezq_s16(vreinterpretq_s16_u16(shifted));
+                    let byte = vaddvq_u16(vandq_u16(mask, v_bit_weights)) as u64;
+                    words[lane] |= byte << shift;
+                }
+                let cols_hi = transpose_8x8_u16([
+                    vld1q_u16(p_ptr.add(8)),
+                    vld1q_u16(p_ptr.add(24)),
+                    vld1q_u16(p_ptr.add(40)),
+                    vld1q_u16(p_ptr.add(56)),
+                    vld1q_u16(p_ptr.add(72)),
+                    vld1q_u16(p_ptr.add(88)),
+                    vld1q_u16(p_ptr.add(104)),
+                    vld1q_u16(p_ptr.add(120)),
+                ]);
+                for (lane, &col) in cols_hi.iter().enumerate() {
+                    vst1q_u16(dst_phases[lane + 8].as_mut_ptr().add(base), col);
+                    let shifted = vaddq_u16(col, v_qturn);
+                    let mask = vcgezq_s16(vreinterpretq_s16_u16(shifted));
+                    let byte = vaddvq_u16(vandq_u16(mask, v_bit_weights)) as u64;
+                    words[lane + 8] |= byte << shift;
+                }
+            }
+            for lane in 0..16 {
+                dst_bits[lane][w] = words[lane];
+            }
+        }
+    }
+
+    let tail_start = full_words * 64;
+    for bits in dst_bits.iter_mut() {
+        for word in &mut bits[full_words..] {
+            *word = 0;
+        }
+    }
+    if tail_start < n {
+        for (i, lane_vec) in phases.iter().enumerate().skip(tail_start) {
+            let word_idx = i >> 6;
+            let bit_mask = 1u64 << (i & 63);
+            for lane in 0..16 {
+                let p = lane_vec.0[lane];
+                dst_phases[lane][i] = p;
+                if s1_pinned_bit_is_pos(p) {
+                    dst_bits[lane][word_idx] |= bit_mask;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+fn pinned_axis_obj_w8_neon(phases: &[Lane8], graph: &Graph) -> [i64; 8] {
+    use std::arch::aarch64::*;
+    let edges = graph.edges();
+    let fields = graph.fields();
+    let max_abs_w = graph
+        .weight_min()
+        .unsigned_abs()
+        .max(graph.weight_max().unsigned_abs());
+    let mut pair_cut = [0i64; 8];
+
+    if !edges.is_empty() && max_abs_w > 0 {
+        if max_abs_w <= u32::from(i16::MAX as u16) {
+            let chunk_edges = ((i32::MAX as u32) / max_abs_w).clamp(1, 1 << 20) as usize;
+            let base = phases.as_ptr() as *const u16;
+            for chunk in edges.chunks(chunk_edges) {
+                let mut acc_buf = [0i32; 8];
+                debug_assert!(chunk
+                    .iter()
+                    .all(|&(u, v, _)| (u as usize) < phases.len() && (v as usize) < phases.len()));
+                unsafe {
+                    let v_qturn = vdupq_n_u16(U16_QUARTER_TURN);
+                    let mut acc0 = vdupq_n_s32(0);
+                    let mut acc1 = vdupq_n_s32(0);
+                    for &(u, v, w) in chunk {
+                        let pu = vld1q_u16(base.add((u as usize) * 8));
+                        let pv = vld1q_u16(base.add((v as usize) * 8));
+                        let xor = veorq_u16(vaddq_u16(pu, v_qturn), vaddq_u16(pv, v_qturn));
+                        let m16 = vreinterpretq_s16_u16(vcltzq_s16(vreinterpretq_s16_u16(xor)));
+                        let w_cut = vandq_s16(vdupq_n_s16(w as i16), m16);
+                        acc0 = vaddw_s16(acc0, vget_low_s16(w_cut));
+                        acc1 = vaddw_high_s16(acc1, w_cut);
+                    }
+                    vst1q_s32(acc_buf.as_mut_ptr(), acc0);
+                    vst1q_s32(acc_buf.as_mut_ptr().add(4), acc1);
+                }
+                for lane in 0..8 {
+                    pair_cut[lane] += i64::from(acc_buf[lane]);
+                }
+            }
+        } else if max_abs_w <= (i32::MAX as u32) / 64 {
+            let chunk_edges = ((i32::MAX as u32) / max_abs_w).clamp(1, 1 << 20) as usize;
+            let base = phases.as_ptr() as *const u16;
+            for chunk in edges.chunks(chunk_edges) {
+                let mut acc_buf = [0i32; 8];
+                debug_assert!(chunk
+                    .iter()
+                    .all(|&(u, v, _)| (u as usize) < phases.len() && (v as usize) < phases.len()));
+                unsafe {
+                    let v_qturn = vdupq_n_u16(U16_QUARTER_TURN);
+                    let mut acc0 = vdupq_n_s32(0);
+                    let mut acc1 = vdupq_n_s32(0);
+                    for &(u, v, w) in chunk {
+                        let pu = vld1q_u16(base.add((u as usize) * 8));
+                        let pv = vld1q_u16(base.add((v as usize) * 8));
+                        let xor = veorq_u16(vaddq_u16(pu, v_qturn), vaddq_u16(pv, v_qturn));
+                        let m16 = vreinterpretq_s16_u16(vcltzq_s16(vreinterpretq_s16_u16(xor)));
+                        let m0 = vmovl_s16(vget_low_s16(m16));
+                        let m1 = vmovl_high_s16(m16);
+                        let w_vec = vdupq_n_s32(w);
+                        acc0 = vaddq_s32(acc0, vandq_s32(w_vec, m0));
+                        acc1 = vaddq_s32(acc1, vandq_s32(w_vec, m1));
+                    }
+                    vst1q_s32(acc_buf.as_mut_ptr(), acc0);
+                    vst1q_s32(acc_buf.as_mut_ptr().add(4), acc1);
+                }
+                for lane in 0..8 {
+                    pair_cut[lane] += i64::from(acc_buf[lane]);
+                }
+            }
+        } else {
+            for &(u, v, w) in edges {
+                let pu = phases[u as usize].0;
+                let pv = phases[v as usize].0;
+                let w64 = i64::from(w);
+                for lane in 0..8 {
+                    if s1_pinned_bit_is_pos(pu[lane]) != s1_pinned_bit_is_pos(pv[lane]) {
+                        pair_cut[lane] += w64;
+                    }
+                }
+            }
+        }
+    }
+
+    if fields.is_empty() {
+        return pair_cut;
+    }
+
+    let mut objs = [0i64; 8];
+    for lane in 0..8 {
+        objs[lane] = pair_cut[lane] << 1;
+    }
+    let max_abs_h = graph
+        .field_min()
+        .unsigned_abs()
+        .max(graph.field_max().unsigned_abs());
+    if max_abs_h == 0 {
+        return objs;
+    }
+
+    if max_abs_h <= (i32::MAX as u32) / 64 {
+        let chunk_nodes = ((i32::MAX as u32) / max_abs_h).clamp(1, 1 << 20) as usize;
+        let base = phases.as_ptr() as *const u16;
+        let mut node_start = 0usize;
+        for chunk in fields.chunks(chunk_nodes) {
+            let mut f_buf = [0i32; 8];
+            unsafe {
+                let v_qturn = vdupq_n_u16(U16_QUARTER_TURN);
+                let mut f0 = vdupq_n_s32(0);
+                let mut f1 = vdupq_n_s32(0);
+                for (off, &h) in chunk.iter().enumerate() {
+                    if h == 0 {
+                        continue;
+                    }
+                    let i = node_start + off;
+                    let p = vld1q_u16(base.add(i * 8));
+                    let shifted = vaddq_u16(p, v_qturn);
+                    let is_neg = vreinterpretq_s16_u16(vcltzq_s16(vreinterpretq_s16_u16(shifted)));
+                    let m0 = vreinterpretq_u32_s32(vmovl_s16(vget_low_s16(is_neg)));
+                    let m1 = vreinterpretq_u32_s32(vmovl_high_s16(is_neg));
+                    let h_pos = vdupq_n_s32(h);
+                    let h_neg = vnegq_s32(h_pos);
+                    f0 = vaddq_s32(f0, vbslq_s32(m0, h_pos, h_neg));
+                    f1 = vaddq_s32(f1, vbslq_s32(m1, h_pos, h_neg));
+                }
+                vst1q_s32(f_buf.as_mut_ptr(), f0);
+                vst1q_s32(f_buf.as_mut_ptr().add(4), f1);
+            }
+            for lane in 0..8 {
+                objs[lane] += i64::from(f_buf[lane]);
+            }
+            node_start += chunk.len();
+        }
+    } else {
+        for (i, &h) in fields.iter().enumerate() {
+            if h == 0 {
+                continue;
+            }
+            let h64 = i64::from(h);
+            let pi = phases[i].0;
+            for lane in 0..8 {
+                objs[lane] += if s1_pinned_bit_is_pos(pi[lane]) {
+                    -h64
+                } else {
+                    h64
+                };
+            }
+        }
+    }
+    objs
+}
+
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+fn pinned_axis_obj_w16_neon(phases: &[Lane16], graph: &Graph) -> [i64; 16] {
+    use std::arch::aarch64::*;
+    let edges = graph.edges();
+    let fields = graph.fields();
+    let max_abs_w = graph
+        .weight_min()
+        .unsigned_abs()
+        .max(graph.weight_max().unsigned_abs());
+    let mut pair_cut = [0i64; 16];
+
+    if !edges.is_empty() && max_abs_w > 0 {
+        if max_abs_w <= u32::from(i16::MAX as u16) {
+            let chunk_edges = ((i32::MAX as u32) / max_abs_w).clamp(1, 1 << 20) as usize;
+            let base = phases.as_ptr() as *const u16;
+            for chunk in edges.chunks(chunk_edges) {
+                let mut acc_buf = [0i32; 16];
+                debug_assert!(chunk
+                    .iter()
+                    .all(|&(u, v, _)| (u as usize) < phases.len() && (v as usize) < phases.len()));
+                unsafe {
+                    let v_qturn = vdupq_n_u16(U16_QUARTER_TURN);
+                    let mut acc0 = vdupq_n_s32(0);
+                    let mut acc1 = vdupq_n_s32(0);
+                    let mut acc2 = vdupq_n_s32(0);
+                    let mut acc3 = vdupq_n_s32(0);
+                    for &(u, v, w) in chunk {
+                        let pu_ptr = base.add((u as usize) * 16);
+                        let pv_ptr = base.add((v as usize) * 16);
+                        let w_vec = vdupq_n_s16(w as i16);
+
+                        let pu_lo = vld1q_u16(pu_ptr);
+                        let pv_lo = vld1q_u16(pv_ptr);
+                        let xor_lo = veorq_u16(vaddq_u16(pu_lo, v_qturn), vaddq_u16(pv_lo, v_qturn));
+                        let m16_lo =
+                            vreinterpretq_s16_u16(vcltzq_s16(vreinterpretq_s16_u16(xor_lo)));
+                        let w_cut_lo = vandq_s16(w_vec, m16_lo);
+                        acc0 = vaddw_s16(acc0, vget_low_s16(w_cut_lo));
+                        acc1 = vaddw_high_s16(acc1, w_cut_lo);
+
+                        let pu_hi = vld1q_u16(pu_ptr.add(8));
+                        let pv_hi = vld1q_u16(pv_ptr.add(8));
+                        let xor_hi = veorq_u16(vaddq_u16(pu_hi, v_qturn), vaddq_u16(pv_hi, v_qturn));
+                        let m16_hi =
+                            vreinterpretq_s16_u16(vcltzq_s16(vreinterpretq_s16_u16(xor_hi)));
+                        let w_cut_hi = vandq_s16(w_vec, m16_hi);
+                        acc2 = vaddw_s16(acc2, vget_low_s16(w_cut_hi));
+                        acc3 = vaddw_high_s16(acc3, w_cut_hi);
+                    }
+                    vst1q_s32(acc_buf.as_mut_ptr(), acc0);
+                    vst1q_s32(acc_buf.as_mut_ptr().add(4), acc1);
+                    vst1q_s32(acc_buf.as_mut_ptr().add(8), acc2);
+                    vst1q_s32(acc_buf.as_mut_ptr().add(12), acc3);
+                }
+                for lane in 0..16 {
+                    pair_cut[lane] += i64::from(acc_buf[lane]);
+                }
+            }
+        } else if max_abs_w <= (i32::MAX as u32) / 64 {
+            let chunk_edges = ((i32::MAX as u32) / max_abs_w).clamp(1, 1 << 20) as usize;
+            let base = phases.as_ptr() as *const u16;
+            for chunk in edges.chunks(chunk_edges) {
+                let mut acc_buf = [0i32; 16];
+                debug_assert!(chunk
+                    .iter()
+                    .all(|&(u, v, _)| (u as usize) < phases.len() && (v as usize) < phases.len()));
+                unsafe {
+                    let v_qturn = vdupq_n_u16(U16_QUARTER_TURN);
+                    let mut acc0 = vdupq_n_s32(0);
+                    let mut acc1 = vdupq_n_s32(0);
+                    let mut acc2 = vdupq_n_s32(0);
+                    let mut acc3 = vdupq_n_s32(0);
+                    for &(u, v, w) in chunk {
+                        let pu_ptr = base.add((u as usize) * 16);
+                        let pv_ptr = base.add((v as usize) * 16);
+                        let w_vec = vdupq_n_s32(w);
+
+                        let pu_lo = vld1q_u16(pu_ptr);
+                        let pv_lo = vld1q_u16(pv_ptr);
+                        let xor_lo = veorq_u16(vaddq_u16(pu_lo, v_qturn), vaddq_u16(pv_lo, v_qturn));
+                        let m16_lo =
+                            vreinterpretq_s16_u16(vcltzq_s16(vreinterpretq_s16_u16(xor_lo)));
+                        acc0 = vaddq_s32(acc0, vandq_s32(w_vec, vmovl_s16(vget_low_s16(m16_lo))));
+                        acc1 = vaddq_s32(acc1, vandq_s32(w_vec, vmovl_high_s16(m16_lo)));
+
+                        let pu_hi = vld1q_u16(pu_ptr.add(8));
+                        let pv_hi = vld1q_u16(pv_ptr.add(8));
+                        let xor_hi = veorq_u16(vaddq_u16(pu_hi, v_qturn), vaddq_u16(pv_hi, v_qturn));
+                        let m16_hi =
+                            vreinterpretq_s16_u16(vcltzq_s16(vreinterpretq_s16_u16(xor_hi)));
+                        acc2 = vaddq_s32(acc2, vandq_s32(w_vec, vmovl_s16(vget_low_s16(m16_hi))));
+                        acc3 = vaddq_s32(acc3, vandq_s32(w_vec, vmovl_high_s16(m16_hi)));
+                    }
+                    vst1q_s32(acc_buf.as_mut_ptr(), acc0);
+                    vst1q_s32(acc_buf.as_mut_ptr().add(4), acc1);
+                    vst1q_s32(acc_buf.as_mut_ptr().add(8), acc2);
+                    vst1q_s32(acc_buf.as_mut_ptr().add(12), acc3);
+                }
+                for lane in 0..16 {
+                    pair_cut[lane] += i64::from(acc_buf[lane]);
+                }
+            }
+        } else {
+            for &(u, v, w) in edges {
+                let pu = phases[u as usize].0;
+                let pv = phases[v as usize].0;
+                let w64 = i64::from(w);
+                for lane in 0..16 {
+                    if s1_pinned_bit_is_pos(pu[lane]) != s1_pinned_bit_is_pos(pv[lane]) {
+                        pair_cut[lane] += w64;
+                    }
+                }
+            }
+        }
+    }
+
+    if fields.is_empty() {
+        return pair_cut;
+    }
+
+    let mut objs = [0i64; 16];
+    for lane in 0..16 {
+        objs[lane] = pair_cut[lane] << 1;
+    }
+    let max_abs_h = graph
+        .field_min()
+        .unsigned_abs()
+        .max(graph.field_max().unsigned_abs());
+    if max_abs_h == 0 {
+        return objs;
+    }
+
+    if max_abs_h <= (i32::MAX as u32) / 64 {
+        let chunk_nodes = ((i32::MAX as u32) / max_abs_h).clamp(1, 1 << 20) as usize;
+        let base = phases.as_ptr() as *const u16;
+        let mut node_start = 0usize;
+        for chunk in fields.chunks(chunk_nodes) {
+            let mut f_buf = [0i32; 16];
+            unsafe {
+                let v_qturn = vdupq_n_u16(U16_QUARTER_TURN);
+                let mut f0 = vdupq_n_s32(0);
+                let mut f1 = vdupq_n_s32(0);
+                let mut f2 = vdupq_n_s32(0);
+                let mut f3 = vdupq_n_s32(0);
+                for (off, &h) in chunk.iter().enumerate() {
+                    if h == 0 {
+                        continue;
+                    }
+                    let i = node_start + off;
+                    let p_ptr = base.add(i * 16);
+                    let h_pos = vdupq_n_s32(h);
+                    let h_neg = vnegq_s32(h_pos);
+
+                    let p_lo = vld1q_u16(p_ptr);
+                    let is_neg_lo = vreinterpretq_s16_u16(vcltzq_s16(vreinterpretq_s16_u16(
+                        vaddq_u16(p_lo, v_qturn),
+                    )));
+                    let m0 = vreinterpretq_u32_s32(vmovl_s16(vget_low_s16(is_neg_lo)));
+                    let m1 = vreinterpretq_u32_s32(vmovl_high_s16(is_neg_lo));
+                    f0 = vaddq_s32(f0, vbslq_s32(m0, h_pos, h_neg));
+                    f1 = vaddq_s32(f1, vbslq_s32(m1, h_pos, h_neg));
+
+                    let p_hi = vld1q_u16(p_ptr.add(8));
+                    let is_neg_hi = vreinterpretq_s16_u16(vcltzq_s16(vreinterpretq_s16_u16(
+                        vaddq_u16(p_hi, v_qturn),
+                    )));
+                    let m2 = vreinterpretq_u32_s32(vmovl_s16(vget_low_s16(is_neg_hi)));
+                    let m3 = vreinterpretq_u32_s32(vmovl_high_s16(is_neg_hi));
+                    f2 = vaddq_s32(f2, vbslq_s32(m2, h_pos, h_neg));
+                    f3 = vaddq_s32(f3, vbslq_s32(m3, h_pos, h_neg));
+                }
+                vst1q_s32(f_buf.as_mut_ptr(), f0);
+                vst1q_s32(f_buf.as_mut_ptr().add(4), f1);
+                vst1q_s32(f_buf.as_mut_ptr().add(8), f2);
+                vst1q_s32(f_buf.as_mut_ptr().add(12), f3);
+            }
+            for lane in 0..16 {
+                objs[lane] += i64::from(f_buf[lane]);
+            }
+            node_start += chunk.len();
+        }
+    } else {
+        for (i, &h) in fields.iter().enumerate() {
+            if h == 0 {
+                continue;
+            }
+            let h64 = i64::from(h);
+            let pi = phases[i].0;
+            for lane in 0..16 {
+                objs[lane] += if s1_pinned_bit_is_pos(pi[lane]) {
+                    -h64
+                } else {
+                    h64
+                };
+            }
+        }
+    }
+    objs
+}
+
+#[cfg(any(test, not(all(target_arch = "aarch64", target_endian = "little"))))]
+fn unpack_binarize_pinned_w8_portable(
+    phases: &[Lane8],
+    dst_phases: &mut [&mut [u16]; 8],
+    dst_bits: &mut [&mut [u64]; 8],
+) {
+    for bits in dst_bits.iter_mut() {
+        bits.fill(0);
+    }
+    for (i, lane_vec) in phases.iter().enumerate() {
+        let word_idx = i >> 6;
+        let bit_mask = 1u64 << (i & 63);
+        for lane in 0..8 {
+            let p = lane_vec.0[lane];
+            dst_phases[lane][i] = p;
+            if s1_pinned_bit_is_pos(p) {
+                dst_bits[lane][word_idx] |= bit_mask;
+            }
+        }
+    }
+}
+
+#[cfg(any(test, not(all(target_arch = "aarch64", target_endian = "little"))))]
+fn unpack_binarize_pinned_w16_portable(
+    phases: &[Lane16],
+    dst_phases: &mut [&mut [u16]; 16],
+    dst_bits: &mut [&mut [u64]; 16],
+) {
+    for bits in dst_bits.iter_mut() {
+        bits.fill(0);
+    }
+    for (i, lane_vec) in phases.iter().enumerate() {
+        let word_idx = i >> 6;
+        let bit_mask = 1u64 << (i & 63);
+        for lane in 0..16 {
+            let p = lane_vec.0[lane];
+            dst_phases[lane][i] = p;
+            if s1_pinned_bit_is_pos(p) {
+                dst_bits[lane][word_idx] |= bit_mask;
+            }
+        }
+    }
+}
+
+#[cfg(any(test, not(all(target_arch = "aarch64", target_endian = "little"))))]
+fn pinned_axis_obj_w8_portable(phases: &[Lane8], graph: &Graph) -> [i64; 8] {
+    let mut pair_cut = [0i64; 8];
+    for &(u, v, w) in graph.edges() {
+        let pu = phases[u as usize].0;
+        let pv = phases[v as usize].0;
+        let w64 = i64::from(w);
+        for lane in 0..8 {
+            if s1_pinned_bit_is_pos(pu[lane]) != s1_pinned_bit_is_pos(pv[lane]) {
+                pair_cut[lane] += w64;
+            }
+        }
+    }
+    let fields = graph.fields();
+    if fields.is_empty() {
+        return pair_cut;
+    }
+    let mut objs = [0i64; 8];
+    for lane in 0..8 {
+        objs[lane] = pair_cut[lane] << 1;
+    }
+    for (i, &h) in fields.iter().enumerate() {
+        if h == 0 {
+            continue;
+        }
+        let h64 = i64::from(h);
+        let pi = phases[i].0;
+        for lane in 0..8 {
+            objs[lane] += if s1_pinned_bit_is_pos(pi[lane]) {
+                -h64
+            } else {
+                h64
+            };
+        }
+    }
+    objs
+}
+
+#[cfg(any(test, not(all(target_arch = "aarch64", target_endian = "little"))))]
+fn pinned_axis_obj_w16_portable(phases: &[Lane16], graph: &Graph) -> [i64; 16] {
+    let mut pair_cut = [0i64; 16];
+    for &(u, v, w) in graph.edges() {
+        let pu = phases[u as usize].0;
+        let pv = phases[v as usize].0;
+        let w64 = i64::from(w);
+        for lane in 0..16 {
+            if s1_pinned_bit_is_pos(pu[lane]) != s1_pinned_bit_is_pos(pv[lane]) {
+                pair_cut[lane] += w64;
+            }
+        }
+    }
+    let fields = graph.fields();
+    if fields.is_empty() {
+        return pair_cut;
+    }
+    let mut objs = [0i64; 16];
+    for lane in 0..16 {
+        objs[lane] = pair_cut[lane] << 1;
+    }
+    for (i, &h) in fields.iter().enumerate() {
+        if h == 0 {
+            continue;
+        }
+        let h64 = i64::from(h);
+        let pi = phases[i].0;
+        for lane in 0..16 {
+            objs[lane] += if s1_pinned_bit_is_pos(pi[lane]) {
+                -h64
+            } else {
+                h64
+            };
+        }
+    }
+    objs
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1277,6 +4293,9 @@ mod tests {
                 nbr_idx,
                 nbr_w,
                 fields,
+                weights_fit_i16,
+                force_fits_i32,
+                max_abs_force,
                 ..
             } = &s1_tie.storage
             {
@@ -1290,6 +4309,9 @@ mod tests {
                     step_u16,
                     alpha * RAD_TO_U16,
                     true,
+                    *weights_fit_i16,
+                    *force_fits_i32,
+                    *max_abs_force,
                 );
             } else {
                 panic!("expected CsrFieldI32 storage for field graph");
@@ -1345,6 +4367,155 @@ mod tests {
                 brute = brute.max(c);
             }
             assert_eq!(cut, brute);
+        }
+    }
+
+    #[test]
+    fn w16_bisector64_and_pinned_axis_match_portable_and_scalar_cut() {
+        let (n, raw_edges) = generate_torus_edges(TorusDim::D2, 9, 123).unwrap();
+        let g0 = Graph::from_edges(n, raw_edges.clone()).unwrap();
+        let vc0 = VertexColoring::compute(&g0);
+        let s1g0 = S1ColorGraph::from_graph(&g0, &vc0);
+        let seeds16: [u64; 16] = std::array::from_fn(|k| 300 + k as u64);
+        let mut st16 = S1StateW16::new(n, &seeds16);
+        st16.step_sweeps(&s1g0, 12, 2.25_f64.to_radians());
+
+        let mut p_fused: Vec<Vec<u16>> = (0..16).map(|_| vec![0u16; n]).collect();
+        let mut b_fused: Vec<Vec<u64>> = (0..16).map(|_| vec![0u64; g0.num_words()]).collect();
+        let mut pf_arr: [&mut [u16]; 16] = p_fused
+            .iter_mut()
+            .map(|v| v.as_mut_slice())
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+        let mut bf_arr: [&mut [u64]; 16] = b_fused
+            .iter_mut()
+            .map(|v| v.as_mut_slice())
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+        let cuts_fused = st16.align_and_binarize_bisector64(&g0, &mut pf_arr, &mut bf_arr);
+
+        let (cuts_port, thetas_port) = bisector64_best_w16_portable(&st16.phases, g0.edges());
+        let mut p_port: Vec<Vec<u16>> = (0..16).map(|_| vec![0u16; n]).collect();
+        let mut b_port: Vec<Vec<u64>> = (0..16).map(|_| vec![0u64; g0.num_words()]).collect();
+        let mut pp_arr: [&mut [u16]; 16] = p_port
+            .iter_mut()
+            .map(|v| v.as_mut_slice())
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+        let mut bp_arr: [&mut [u64]; 16] = b_port
+            .iter_mut()
+            .map(|v| v.as_mut_slice())
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+        rotate_unpack_binarize_w16_portable(&st16.phases, thetas_port, &mut pp_arr, &mut bp_arr);
+
+        assert_eq!(cuts_fused, cuts_port);
+        assert_eq!(p_fused, p_port);
+        assert_eq!(b_fused, b_port);
+        for lane in 0..16 {
+            assert_eq!(cuts_fused[lane], g0.calculate_cut_bits(&b_fused[lane]));
+        }
+
+        let scales = [1i32, 500i32, 100_000i32, 50_000_000i32];
+        for &scale in &scales {
+            let edges_s: Vec<(u32, u32, i32)> = raw_edges
+                .iter()
+                .enumerate()
+                .map(|(k, &(u, v, w))| (u, v, w.saturating_mul(scale.saturating_add((k as i32) % 7))))
+                .collect();
+            let fields_s: Vec<i32> = (0..n)
+                .map(|i| match i % 4 {
+                    0 => scale,
+                    1 => -scale,
+                    2 => scale / 2,
+                    _ => 0,
+                })
+                .collect();
+            let gf = Graph::from_edges_and_fields(n, edges_s, fields_s).unwrap();
+
+            let st8 = S1StateW8::new(n, &[11, 12, 13, 14, 15, 16, 17, 18]);
+            let mut p8_a: Vec<Vec<u16>> = (0..8).map(|_| vec![0u16; n]).collect();
+            let mut b8_a: Vec<Vec<u64>> = (0..8).map(|_| vec![0u64; gf.num_words()]).collect();
+            let mut p8_a_arr: [&mut [u16]; 8] = p8_a
+                .iter_mut()
+                .map(|v| v.as_mut_slice())
+                .collect::<Vec<_>>()
+                .try_into()
+                .unwrap();
+            let mut b8_a_arr: [&mut [u64]; 8] = b8_a
+                .iter_mut()
+                .map(|v| v.as_mut_slice())
+                .collect::<Vec<_>>()
+                .try_into()
+                .unwrap();
+            let obj8_neon = st8.unpack_and_binarize_pinned_axis(&gf, &mut p8_a_arr, &mut b8_a_arr);
+
+            let mut p8_b: Vec<Vec<u16>> = (0..8).map(|_| vec![0u16; n]).collect();
+            let mut b8_b: Vec<Vec<u64>> = (0..8).map(|_| vec![0u64; gf.num_words()]).collect();
+            let mut p8_b_arr: [&mut [u16]; 8] = p8_b
+                .iter_mut()
+                .map(|v| v.as_mut_slice())
+                .collect::<Vec<_>>()
+                .try_into()
+                .unwrap();
+            let mut b8_b_arr: [&mut [u64]; 8] = b8_b
+                .iter_mut()
+                .map(|v| v.as_mut_slice())
+                .collect::<Vec<_>>()
+                .try_into()
+                .unwrap();
+            unpack_binarize_pinned_w8_portable(&st8.phases, &mut p8_b_arr, &mut b8_b_arr);
+            let obj8_port = pinned_axis_obj_w8_portable(&st8.phases, &gf);
+            assert_eq!(obj8_neon, obj8_port);
+            assert_eq!(p8_a, p8_b);
+            assert_eq!(b8_a, b8_b);
+            for lane in 0..8 {
+                assert_eq!(obj8_neon[lane], gf.calculate_cut_bits(&b8_a[lane]));
+            }
+
+            let mut p16_a: Vec<Vec<u16>> = (0..16).map(|_| vec![0u16; n]).collect();
+            let mut b16_a: Vec<Vec<u64>> = (0..16).map(|_| vec![0u64; gf.num_words()]).collect();
+            let mut p16_a_arr: [&mut [u16]; 16] = p16_a
+                .iter_mut()
+                .map(|v| v.as_mut_slice())
+                .collect::<Vec<_>>()
+                .try_into()
+                .unwrap();
+            let mut b16_a_arr: [&mut [u64]; 16] = b16_a
+                .iter_mut()
+                .map(|v| v.as_mut_slice())
+                .collect::<Vec<_>>()
+                .try_into()
+                .unwrap();
+            let obj16_neon =
+                st16.unpack_and_binarize_pinned_axis(&gf, &mut p16_a_arr, &mut b16_a_arr);
+
+            let mut p16_b: Vec<Vec<u16>> = (0..16).map(|_| vec![0u16; n]).collect();
+            let mut b16_b: Vec<Vec<u64>> = (0..16).map(|_| vec![0u64; gf.num_words()]).collect();
+            let mut p16_b_arr: [&mut [u16]; 16] = p16_b
+                .iter_mut()
+                .map(|v| v.as_mut_slice())
+                .collect::<Vec<_>>()
+                .try_into()
+                .unwrap();
+            let mut b16_b_arr: [&mut [u64]; 16] = b16_b
+                .iter_mut()
+                .map(|v| v.as_mut_slice())
+                .collect::<Vec<_>>()
+                .try_into()
+                .unwrap();
+            unpack_binarize_pinned_w16_portable(&st16.phases, &mut p16_b_arr, &mut b16_b_arr);
+            let obj16_port = pinned_axis_obj_w16_portable(&st16.phases, &gf);
+            assert_eq!(obj16_neon, obj16_port);
+            assert_eq!(p16_a, p16_b);
+            assert_eq!(b16_a, b16_b);
+            for lane in 0..16 {
+                assert_eq!(obj16_neon[lane], gf.calculate_cut_bits(&b16_a[lane]));
+            }
         }
     }
 }

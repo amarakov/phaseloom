@@ -52,6 +52,8 @@ struct SolveArgs {
     temp_final: Option<f64>,
     #[arg(long, default_value_t = false, help = "Run greedy T=0 single-spin-flip quench to local minimum on Metropolis/SA")]
     quench: bool,
+    #[arg(long, default_value_t = false, help = "Disable color-contiguous RCM vertex reordering")]
+    no_rcm_reorder: bool,
     #[arg(long, default_value_t = false, help = "Disable RGCX crossover passes")]
     no_rgcx: bool,
     #[arg(long, default_value = "butterfly2", help = "RGCX pair schedule: butterfly2 or all")]
@@ -294,6 +296,7 @@ fn run() -> Result<(), String> {
                 temperature,
                 temp_final,
                 quench,
+                no_rcm_reorder,
                 no_rgcx,
                 pair_schedule,
                 trials,
@@ -463,6 +466,9 @@ fn run() -> Result<(), String> {
             }
             if no_rgcx {
                 cfg.no_rgcx = true;
+            }
+            if no_rcm_reorder {
+                cfg.enable_rcm_reorder = false;
             }
             if let Some(s) = sweeps {
                 cfg.sweeps = s;

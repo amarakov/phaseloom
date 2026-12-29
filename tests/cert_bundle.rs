@@ -240,15 +240,7 @@ fn verify_torus_cert_rejects_dos_payloads() {
         err2
     );
 
-    let mut first_defect = None;
-    let mut pos = 28usize;
-    for i in 0..n {
-        if orig_dual[pos] != 0 {
-            first_defect = Some(i);
-            break;
-        }
-        pos += 1;
-    }
+    let first_defect = orig_dual[28..(28 + n)].iter().position(|&b| b != 0);
     let defect_face = first_defect.expect("at least one defect with nonzero y_2x");
     let huge_y = (i32::MAX as u32) - 1;
     let mut huge_moat = Vec::new();

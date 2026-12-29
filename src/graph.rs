@@ -8,6 +8,8 @@ use std::path::Path;
 
 pub const SIGN_BIT_U32: u32 = 1u32 << 31;
 pub const INDEX_MASK_U32: u32 = 0x7FFF_FFFF;
+pub const RCM_MIN_NODES: usize = 256;
+pub const RCM_MAX_SPAN_INFLATION_RATIO: f64 = 10.0;
 
 #[derive(Debug, Clone)]
 pub enum Adjacency {
@@ -168,39 +170,6 @@ impl Graph {
             ));
         }
 
-        let mut offsets = vec![0u32; num_nodes + 1];
-        for i in 0..num_nodes {
-            offsets[i + 1] = offsets[i] + degrees[i];
-        }
-
-        let mut cursor = offsets[..num_nodes].to_vec();
-        let mut pairs = vec![(0u32, 0i32); total_half_edges];
-        for &(u, v, w) in &edges {
-            let ui = u as usize;
-            let vi = v as usize;
-            let pu = cursor[ui] as usize;
-            cursor[ui] += 1;
-            pairs[pu] = (v, w);
-            let pv = cursor[vi] as usize;
-            cursor[vi] += 1;
-            pairs[pv] = (u, w);
-        }
-
-        for i in 0..num_nodes {
-            let lo = offsets[i] as usize;
-            let hi = offsets[i + 1] as usize;
-            let slice = &mut pairs[lo..hi];
-            slice.sort_unstable_by_key(|&(nbr, _)| nbr);
-            for win in slice.windows(2) {
-                if win[0].0 == win[1].0 {
-                    return Err(format!(
-                        "duplicate undirected edge detected: ({}, {})",
-                        i, win[0].0
-                    ));
-                }
-            }
-        }
-
         let is_unit_deg4 = allow_unit_deg4
             && !has_fields
             && num_nodes > 0
@@ -209,24 +178,74 @@ impl Graph {
             && max_degree == 4;
 
         let adj = if is_unit_deg4 {
-            let mut adj4 = Vec::with_capacity(num_nodes);
-            for &off in offsets.iter().take(num_nodes) {
-                let lo = off as usize;
-                let mut row = [0u32; 4];
-                for (k, slot) in row.iter_mut().enumerate() {
-                    let (nbr, w) = pairs[lo + k];
-                    let sign = if w < 0 { SIGN_BIT_U32 } else { 0 };
-                    *slot = nbr | sign;
+            let mut adj4 = vec![[0u32; 4]; num_nodes];
+            let mut counts = vec![0u8; num_nodes];
+            for &(u, v, w) in &edges {
+                let ui = u as usize;
+                let vi = v as usize;
+                let sign = if w < 0 { SIGN_BIT_U32 } else { 0 };
+                let pu = counts[ui] as usize;
+                counts[ui] += 1;
+                adj4[ui][pu] = v | sign;
+                let pv = counts[vi] as usize;
+                counts[vi] += 1;
+                adj4[vi][pv] = u | sign;
+            }
+            for (i, row) in adj4.iter_mut().enumerate() {
+                row.sort_unstable_by_key(|&entry| entry & INDEX_MASK_U32);
+                for win in row.windows(2) {
+                    let a = win[0] & INDEX_MASK_U32;
+                    let b = win[1] & INDEX_MASK_U32;
+                    if a == b {
+                        return Err(format!("duplicate undirected edge detected: ({}, {})", i, a));
+                    }
                 }
-                adj4.push(row);
             }
             Adjacency::UnitDeg4(adj4)
         } else {
-            let mut nbr_idx = Vec::with_capacity(total_half_edges);
-            let mut nbr_w = Vec::with_capacity(total_half_edges);
-            for (nbr, w) in pairs {
-                nbr_idx.push(nbr);
-                nbr_w.push(w);
+            let mut offsets = vec![0u32; num_nodes + 1];
+            for i in 0..num_nodes {
+                offsets[i + 1] = offsets[i] + degrees[i];
+            }
+            let mut cursor = offsets[..num_nodes].to_vec();
+            let mut nbr_idx = vec![0u32; total_half_edges];
+            let mut nbr_w = vec![0i32; total_half_edges];
+            for &(u, v, w) in &edges {
+                let ui = u as usize;
+                let vi = v as usize;
+                let pu = cursor[ui] as usize;
+                cursor[ui] += 1;
+                nbr_idx[pu] = v;
+                nbr_w[pu] = w;
+                let pv = cursor[vi] as usize;
+                cursor[vi] += 1;
+                nbr_idx[pv] = u;
+                nbr_w[pv] = w;
+            }
+            drop(cursor);
+            let mut row_buf: Vec<(u32, i32)> = Vec::with_capacity(max_degree);
+            for i in 0..num_nodes {
+                let lo = offsets[i] as usize;
+                let hi = offsets[i + 1] as usize;
+                if hi - lo > 1 {
+                    row_buf.clear();
+                    for k in lo..hi {
+                        row_buf.push((nbr_idx[k], nbr_w[k]));
+                    }
+                    row_buf.sort_unstable_by_key(|&(nbr, _)| nbr);
+                    for win in row_buf.windows(2) {
+                        if win[0].0 == win[1].0 {
+                            return Err(format!(
+                                "duplicate undirected edge detected: ({}, {})",
+                                i, win[0].0
+                            ));
+                        }
+                    }
+                    for (k, &(nbr, w)) in (lo..hi).zip(row_buf.iter()) {
+                        nbr_idx[k] = nbr;
+                        nbr_w[k] = w;
+                    }
+                }
             }
             Adjacency::Csr {
                 offsets,
@@ -407,6 +426,334 @@ impl Graph {
             obj
         }
     }
+
+    pub fn mean_neighbor_span(&self) -> f64 {
+        let mut span_sum = 0u64;
+        let mut counted = 0usize;
+        match &self.adj {
+            Adjacency::UnitDeg4(adj4) => {
+                for row in adj4 {
+                    let lo = (row[0] & INDEX_MASK_U32) as u64;
+                    let hi = (row[3] & INDEX_MASK_U32) as u64;
+                    span_sum += hi.saturating_sub(lo);
+                    counted += 1;
+                }
+            }
+            Adjacency::Csr {
+                offsets, nbr_idx, ..
+            } => {
+                for u in 0..self.num_nodes {
+                    let lo = offsets[u] as usize;
+                    let hi = offsets[u + 1] as usize;
+                    if hi - lo >= 2 {
+                        let min_nbr = nbr_idx[lo] as u64;
+                        let max_nbr = nbr_idx[hi - 1] as u64;
+                        span_sum += max_nbr.saturating_sub(min_nbr);
+                        counted += 1;
+                    }
+                }
+            }
+        }
+        if counted == 0 {
+            0.0
+        } else {
+            (span_sum as f64) / (counted as f64)
+        }
+    }
+
+    pub fn is_color_contiguous_and_tight(&self, coloring: &VertexColoring) -> bool {
+        if !coloring.is_contiguous(self.num_nodes) {
+            return false;
+        }
+        if self.num_nodes <= 64 {
+            return true;
+        }
+        let tight_threshold = ((self.num_nodes as f64) * 0.125).clamp(64.0, 512.0);
+        self.mean_neighbor_span() <= tight_threshold
+    }
+
+    pub fn should_rcm_reorder(&self, coloring: &VertexColoring) -> bool {
+        self.num_nodes >= RCM_MIN_NODES && !self.is_color_contiguous_and_tight(coloring)
+    }
+
+    pub fn should_apply_rcm_for_span(orig_span: f64, rcm_span: f64) -> bool {
+        !(orig_span > 0.0 && rcm_span > orig_span * RCM_MAX_SPAN_INFLATION_RATIO)
+    }
+
+    fn projected_mean_neighbor_span(&self, old_to_new: &[u32]) -> f64 {
+        let mut span_sum = 0u64;
+        let mut counted = 0usize;
+        match &self.adj {
+            Adjacency::UnitDeg4(adj4) => {
+                for row in adj4 {
+                    let mut lo = u32::MAX;
+                    let mut hi = 0u32;
+                    for &entry in row {
+                        let nv = old_to_new[(entry & INDEX_MASK_U32) as usize];
+                        if nv < lo {
+                            lo = nv;
+                        }
+                        if nv > hi {
+                            hi = nv;
+                        }
+                    }
+                    span_sum += u64::from(hi.saturating_sub(lo));
+                    counted += 1;
+                }
+            }
+            Adjacency::Csr {
+                offsets, nbr_idx, ..
+            } => {
+                for u in 0..self.num_nodes {
+                    let lo_e = offsets[u] as usize;
+                    let hi_e = offsets[u + 1] as usize;
+                    if hi_e - lo_e >= 2 {
+                        let mut min_nbr = u32::MAX;
+                        let mut max_nbr = 0u32;
+                        for &v in &nbr_idx[lo_e..hi_e] {
+                            let nv = old_to_new[v as usize];
+                            if nv < min_nbr {
+                                min_nbr = nv;
+                            }
+                            if nv > max_nbr {
+                                max_nbr = nv;
+                            }
+                        }
+                        span_sum += u64::from(max_nbr.saturating_sub(min_nbr));
+                        counted += 1;
+                    }
+                }
+            }
+        }
+        if counted == 0 {
+            0.0
+        } else {
+            (span_sum as f64) / (counted as f64)
+        }
+    }
+
+    fn compute_color_contiguous_rcm_order(
+        &self,
+        coloring: &VertexColoring,
+    ) -> (Vec<usize>, Vec<u32>) {
+        let n = self.num_nodes;
+        if n == 0 {
+            return (Vec::new(), Vec::new());
+        }
+
+        let degrees: Vec<u32> = match &self.adj {
+            Adjacency::UnitDeg4(_) => vec![4u32; n],
+            Adjacency::Csr { offsets, .. } => (0..n).map(|u| offsets[u + 1] - offsets[u]).collect(),
+        };
+
+        let mut by_degree: Vec<usize> = (0..n).collect();
+        by_degree.sort_unstable_by(|&a, &b| degrees[a].cmp(&degrees[b]).then_with(|| a.cmp(&b)));
+
+        let mut visited = vec![false; n];
+        let mut rcm_order = Vec::with_capacity(n);
+        let mut comp = Vec::new();
+        let mut nbr_buf = Vec::new();
+        let mut deg_cursor = 0usize;
+
+        while deg_cursor < n {
+            while deg_cursor < n && visited[by_degree[deg_cursor]] {
+                deg_cursor += 1;
+            }
+            if deg_cursor == n {
+                break;
+            }
+            let start = by_degree[deg_cursor];
+            deg_cursor += 1;
+            visited[start] = true;
+            comp.clear();
+            comp.push(start);
+            let mut head = 0usize;
+
+            while head < comp.len() {
+                let u = comp[head];
+                head += 1;
+                nbr_buf.clear();
+                match &self.adj {
+                    Adjacency::UnitDeg4(adj4) => {
+                        for &entry in &adj4[u] {
+                            let v = (entry & INDEX_MASK_U32) as usize;
+                            if !visited[v] {
+                                nbr_buf.push(v);
+                            }
+                        }
+                    }
+                    Adjacency::Csr {
+                        offsets, nbr_idx, ..
+                    } => {
+                        let lo = offsets[u] as usize;
+                        let hi = offsets[u + 1] as usize;
+                        for &v_u32 in &nbr_idx[lo..hi] {
+                            let v = v_u32 as usize;
+                            if !visited[v] {
+                                nbr_buf.push(v);
+                            }
+                        }
+                    }
+                }
+                if nbr_buf.len() > 1 {
+                    nbr_buf.sort_unstable_by(|&a, &b| {
+                        degrees[a].cmp(&degrees[b]).then_with(|| a.cmp(&b))
+                    });
+                }
+                for &v in &nbr_buf {
+                    visited[v] = true;
+                    comp.push(v);
+                }
+            }
+
+            comp.reverse();
+            rcm_order.extend_from_slice(&comp);
+        }
+
+        debug_assert_eq!(rcm_order.len(), n);
+
+        let mut vertex_color = vec![0usize; n];
+        for (c, verts) in coloring.colors().iter().enumerate() {
+            for &u in verts {
+                vertex_color[u as usize] = c;
+            }
+        }
+
+        let mut color_buckets: Vec<Vec<usize>> = coloring
+            .colors()
+            .iter()
+            .map(|verts| Vec::with_capacity(verts.len()))
+            .collect();
+        for &old_u in &rcm_order {
+            color_buckets[vertex_color[old_u]].push(old_u);
+        }
+
+        let mut new_to_old = Vec::with_capacity(n);
+        for bucket in &color_buckets {
+            new_to_old.extend_from_slice(bucket);
+        }
+        debug_assert_eq!(new_to_old.len(), n);
+
+        let mut old_to_new = vec![0u32; n];
+        for (new_u, &old_u) in new_to_old.iter().enumerate() {
+            old_to_new[old_u] = new_u as u32;
+        }
+        (new_to_old, old_to_new)
+    }
+
+    pub fn reorder_color_contiguous_rcm(&self) -> (Graph, Vec<usize>) {
+        let n = self.num_nodes;
+        if n == 0 {
+            return (self.clone(), Vec::new());
+        }
+        let coloring = VertexColoring::compute(self);
+        let (new_to_old, old_to_new) = self.compute_color_contiguous_rcm_order(&coloring);
+
+        let mut new_edges = Vec::with_capacity(self.edges.len());
+        for &(u, v, w) in &self.edges {
+            let nu = old_to_new[u as usize];
+            let nv = old_to_new[v as usize];
+            if nu < nv {
+                new_edges.push((nu, nv, w));
+            } else {
+                new_edges.push((nv, nu, w));
+            }
+        }
+
+        let new_fields = if self.fields.is_empty() {
+            Vec::new()
+        } else {
+            new_to_old.iter().map(|&old_u| self.fields[old_u]).collect()
+        };
+
+        let allow_unit_deg4 = matches!(self.adj, Adjacency::UnitDeg4(_));
+        let reordered = Graph::from_edges_inner(n, new_edges, new_fields, allow_unit_deg4)
+            .expect("reordered graph must be valid");
+        (reordered, new_to_old)
+    }
+
+    pub fn into_reordered_color_contiguous_rcm_guarded(
+        mut self,
+        coloring: &VertexColoring,
+    ) -> (Graph, Option<Vec<usize>>) {
+        if !self.should_rcm_reorder(coloring) {
+            return (self, None);
+        }
+        let n = self.num_nodes;
+        let (new_to_old, old_to_new) = self.compute_color_contiguous_rcm_order(coloring);
+        let orig_span = self.mean_neighbor_span();
+        let rcm_span = self.projected_mean_neighbor_span(&old_to_new);
+        if !Self::should_apply_rcm_for_span(orig_span, rcm_span) {
+            return (self, None);
+        }
+
+        let allow_unit_deg4 = matches!(self.adj, Adjacency::UnitDeg4(_));
+        self.adj = Adjacency::UnitDeg4(Vec::new());
+
+        let mut edges = std::mem::take(&mut self.edges);
+        for (u, v, _) in &mut edges {
+            let nu = old_to_new[*u as usize];
+            let nv = old_to_new[*v as usize];
+            if nu < nv {
+                *u = nu;
+                *v = nv;
+            } else {
+                *u = nv;
+                *v = nu;
+            }
+        }
+
+        let old_fields = std::mem::take(&mut self.fields);
+        let new_fields = if old_fields.is_empty() {
+            Vec::new()
+        } else {
+            new_to_old.iter().map(|&old_u| old_fields[old_u]).collect()
+        };
+        drop(old_fields);
+        drop(old_to_new);
+
+        let reordered = Graph::from_edges_inner(n, edges, new_fields, allow_unit_deg4)
+            .expect("reordered graph must be valid");
+        (reordered, Some(new_to_old))
+    }
+}
+
+pub fn permute_bits_old_to_new(
+    old_bits: &[u64],
+    new_to_old: &[usize],
+    last_word_mask: u64,
+) -> Vec<u64> {
+    let n = new_to_old.len();
+    let num_words = n.div_ceil(64);
+    assert!(old_bits.len() >= num_words);
+    let mut out = vec![0u64; num_words];
+    for (new_u, &old_u) in new_to_old.iter().enumerate() {
+        let bit = (old_bits[old_u >> 6] >> (old_u & 63)) & 1;
+        out[new_u >> 6] |= bit << (new_u & 63);
+    }
+    if let Some(last) = out.last_mut() {
+        *last &= last_word_mask;
+    }
+    out
+}
+
+pub fn permute_bits_new_to_old(
+    new_bits: &[u64],
+    new_to_old: &[usize],
+    last_word_mask: u64,
+) -> Vec<u64> {
+    let n = new_to_old.len();
+    let num_words = n.div_ceil(64);
+    assert!(new_bits.len() >= num_words);
+    let mut out = vec![0u64; num_words];
+    for (new_u, &old_u) in new_to_old.iter().enumerate() {
+        let bit = (new_bits[new_u >> 6] >> (new_u & 63)) & 1;
+        out[old_u >> 6] |= bit << (old_u & 63);
+    }
+    if let Some(last) = out.last_mut() {
+        *last &= last_word_mask;
+    }
+    out
 }
 
 pub fn load_gset_file(path: &Path) -> Result<Graph, String> {
@@ -611,6 +958,19 @@ impl VertexColoring {
     #[inline]
     pub fn colors(&self) -> &[Vec<u32>] {
         &self.colors
+    }
+
+    pub fn is_contiguous(&self, num_nodes: usize) -> bool {
+        let mut expected = 0usize;
+        for verts in &self.colors {
+            for &u in verts {
+                if u as usize != expected {
+                    return false;
+                }
+                expected += 1;
+            }
+        }
+        expected == num_nodes
     }
 }
 
