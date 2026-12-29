@@ -1,6 +1,6 @@
 use phaseloom::factorized::{
-    butterfly2_recombine_binary_pair, solve_factorized, ButterflyWorkspace, FactorizedIsing,
-    FactorizedKernel, FactorizedSolveConfig,
+    butterfly2_recombine_binary_pair, solve_factorized, ButterflyWorkspace, FactorizedBatchS1F32,
+    FactorizedBatchS3F32, FactorizedIsing, FactorizedKernel, FactorizedSolveConfig,
 };
 use phaseloom::rgcx::PairSchedule;
 use rand::{Rng, SeedableRng};
@@ -512,6 +512,7 @@ fn synthetic_16x16_5view_binary_tomography_recovery() {
             time_limit_s: None,
             seed: 42,
             cores: 2,
+            ..Default::default()
         };
         let res = solve_factorized(&model, &cfg).expect("solve succeeded");
         let mut inter = 0usize;
@@ -585,6 +586,7 @@ fn plf_binary_roundtrip_and_seq_par_determinism() {
             time_limit_s: None,
             seed: 77,
             cores: 1,
+            ..Default::default()
         };
         let mut cfg_par = cfg_seq.clone();
         cfg_par.cores = 4;
@@ -855,6 +857,7 @@ fn sa_time_limit_validation_and_generous_timeout_matches_no_limit() {
             time_limit_s: None,
             seed: 55,
             cores: 1,
+            ..Default::default()
         };
         let mut cfg_generous = cfg_none.clone();
         cfg_generous.time_limit_s = Some(60.0);
@@ -1274,6 +1277,7 @@ fn balanced_graph_bisection_end_to_end_benchmark() {
             time_limit_s: None,
             seed: 11,
             cores: 1,
+            ..Default::default()
         };
         let mut cfg_par = cfg_seq.clone();
         cfg_par.cores = 2;
@@ -1347,6 +1351,7 @@ fn balanced_graph_bisection_end_to_end_benchmark() {
             time_limit_s: None,
             seed: 19,
             cores: 2,
+            ..Default::default()
         };
         let res = solve_factorized(&comm_model, &cfg).expect("2-community solve succeeded");
         assert_eq!(
@@ -1445,4 +1450,350 @@ fn pair_flip_delta_and_apply_pair_flip_match_exact_energy() {
         }
         assert!((cur_e - model.eval_binary(&x)).abs() < 1e-9);
     }
+}
+
+#[test]
+fn factorized_f32_w8_local_field_unit_norm_and_descent_parity() {
+    let model = build_random_factorized(50, 6, 7, 0.9, 0.55, 2027);
+    assert!(model.f32_ready());
+    let explicit = model.to_explicit_ising_qubo();
+    let n = model.num_vars();
+    let m = model.num_meas();
+    let mut rng = ChaCha8Rng::seed_from_u64(8080);
+
+    let mut u_lanes: Vec<Vec<[f64; 2]>> = (0..8)
+        .map(|_| {
+            (0..n)
+                .map(|_| {
+                    let ang = rng.random_range(0.0_f64..(2.0 * std::f64::consts::PI));
+                    let (s, c) = ang.sin_cos();
+                    [c, s]
+                })
+                .collect()
+        })
+        .collect();
+    let mut b_s1 = FactorizedBatchS1F32::new(n, m, 8, 9001);
+    {
+        let refs: Vec<&[[f64; 2]]> = u_lanes.iter().map(|v| v.as_slice()).collect();
+        b_s1.pack_from_slices(&model, &refs);
+    }
+    let gamma_test = 0.35_f32;
+    for i in 0..n {
+        let f_simd0 = b_s1.local_field_lanes(&model, i, 0.0);
+        let f_simd_g = b_s1.local_field_lanes(&model, i, gamma_test);
+        for l in 0..8 {
+            let f_ex = explicit.local_field_s1(&u_lanes[l], i);
+            let scale = f_ex[0].abs().max(f_ex[1].abs()).max(1.0);
+            for (c, &ex_c) in f_ex.iter().enumerate() {
+                let err = (f64::from(f_simd0[l][c]) - ex_c).abs();
+                assert!(
+                    err < 1e-4 * scale,
+                    "S1 W8 local field mismatch i={} l={} c={}: simd={} ex={} err={}",
+                    i,
+                    l,
+                    c,
+                    f_simd0[l][c],
+                    ex_c,
+                    err
+                );
+            }
+            let expected_g0 = f_ex[0] + f64::from(gamma_test) * u_lanes[l][i][0];
+            let err_g = (f64::from(f_simd_g[l][0]) - expected_g0).abs();
+            assert!(
+                err_g < 1e-4 * scale.max(expected_g0.abs()),
+                "S1 W8 pole-pin field shift mismatch i={} l={}: err={}",
+                i,
+                l,
+                err_g
+            );
+        }
+    }
+
+    let eval_s1_cont = |u: &[[f64; 2]]| -> f64 {
+        let mut e = explicit.const_offset;
+        for &(a, b, w) in &explicit.edges {
+            let ua = u[a as usize];
+            let ub = u[b as usize];
+            e += w * (ua[0] * ub[0] + ua[1] * ub[1]);
+        }
+        for (i, &h) in explicit.fields.iter().enumerate() {
+            e -= h * u[i][0];
+        }
+        e
+    };
+    let e_s1_before: Vec<f64> = u_lanes.iter().map(|u| eval_s1_cont(u)).collect();
+    b_s1.step_sweeps(&model, 17, 0, 17, 30.0_f64.to_radians(), 0.0);
+    {
+        let mut refs: Vec<&mut [[f64; 2]]> = u_lanes.iter_mut().map(|v| v.as_mut_slice()).collect();
+        b_s1.unpack_into_slices(&mut refs);
+    }
+    for (l, lane) in u_lanes.iter().enumerate() {
+        for u in lane {
+            let nrm = u[0].hypot(u[1]);
+            assert!(
+                (nrm - 1.0).abs() < 1e-5,
+                "S1 W8 norm violation: |nrm-1|={}",
+                (nrm - 1.0).abs()
+            );
+        }
+        let e_after = eval_s1_cont(lane);
+        assert!(
+            e_after < e_s1_before[l],
+            "S1 W8 lane {} did not descend: before={} after={}",
+            l,
+            e_s1_before[l],
+            e_after
+        );
+    }
+
+    let mut q_lanes: Vec<Vec<[f64; 4]>> = (0..8)
+        .map(|_| {
+            (0..n)
+                .map(|_| {
+                    let v: [f64; 4] = [
+                        StandardNormal.sample(&mut rng),
+                        StandardNormal.sample(&mut rng),
+                        StandardNormal.sample(&mut rng),
+                        StandardNormal.sample(&mut rng),
+                    ];
+                    let inv = 1.0 / (v[0] * v[0] + v[1] * v[1] + v[2] * v[2] + v[3] * v[3]).sqrt();
+                    [v[0] * inv, v[1] * inv, v[2] * inv, v[3] * inv]
+                })
+                .collect()
+        })
+        .collect();
+    let mut b_s3 = FactorizedBatchS3F32::new(n, m, 8, 9002);
+    {
+        let refs: Vec<&[[f64; 4]]> = q_lanes.iter().map(|v| v.as_slice()).collect();
+        b_s3.pack_from_slices(&model, &refs);
+    }
+    for i in 0..n {
+        let f_simd0 = b_s3.local_field_lanes(&model, i, 0.0);
+        let f_simd_g = b_s3.local_field_lanes(&model, i, gamma_test);
+        for l in 0..8 {
+            let f_ex = explicit.local_field_s3(&q_lanes[l], i);
+            let scale = f_ex
+                .iter()
+                .map(|v| v.abs())
+                .fold(1.0_f64, f64::max);
+            for (c, &ex_c) in f_ex.iter().enumerate() {
+                let err = (f64::from(f_simd0[l][c]) - ex_c).abs();
+                assert!(
+                    err < 1e-4 * scale,
+                    "S3 W8 local field mismatch i={} l={} c={}: simd={} ex={} err={}",
+                    i,
+                    l,
+                    c,
+                    f_simd0[l][c],
+                    ex_c,
+                    err
+                );
+            }
+            let expected_g0 = f_ex[0] + f64::from(gamma_test) * q_lanes[l][i][0];
+            let err_g = (f64::from(f_simd_g[l][0]) - expected_g0).abs();
+            assert!(err_g < 1e-4 * scale.max(expected_g0.abs()));
+        }
+    }
+
+    let eval_s3_cont = |q: &[[f64; 4]]| -> f64 {
+        let mut e = explicit.const_offset;
+        for &(a, b, w) in &explicit.edges {
+            let qa = q[a as usize];
+            let qb = q[b as usize];
+            e += w * (qa[0] * qb[0] + qa[1] * qb[1] + qa[2] * qb[2] + qa[3] * qb[3]);
+        }
+        for (i, &h) in explicit.fields.iter().enumerate() {
+            e -= h * q[i][0];
+        }
+        e
+    };
+    let e_s3_before: Vec<f64> = q_lanes.iter().map(|q| eval_s3_cont(q)).collect();
+    b_s3.step_sweeps(&model, 17, 0, 17, 30.0_f64.to_radians(), 0.0);
+    {
+        let mut refs: Vec<&mut [[f64; 4]]> = q_lanes.iter_mut().map(|v| v.as_mut_slice()).collect();
+        b_s3.unpack_into_slices(&mut refs);
+    }
+    for (l, lane) in q_lanes.iter().enumerate() {
+        for q in lane {
+            let nrm = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
+            assert!(
+                (nrm - 1.0).abs() < 1e-5,
+                "S3 W8 norm violation: |nrm-1|={}",
+                (nrm - 1.0).abs()
+            );
+        }
+        let e_after = eval_s3_cont(lane);
+        assert!(
+            e_after < e_s3_before[l],
+            "S3 W8 lane {} did not descend: before={} after={}",
+            l,
+            e_s3_before[l],
+            e_after
+        );
+    }
+}
+
+#[test]
+fn factorized_f32_w8_and_exact_f64_determinism_across_cores_and_pole_pin_validation() {
+    let model = build_random_factorized(45, 5, 6, 0.8, 0.4, 5150);
+
+    for bad_pin in [-0.1, f64::NAN, f64::INFINITY] {
+        let cfg_bad = FactorizedSolveConfig {
+            kernel: FactorizedKernel::S1,
+            pole_pin: bad_pin,
+            ..Default::default()
+        };
+        assert!(solve_factorized(&model, &cfg_bad).is_err());
+    }
+
+    for kernel in [FactorizedKernel::S1, FactorizedKernel::S3] {
+        for (replicas, exact_f64) in [(16usize, false), (10usize, false), (8usize, true)] {
+            let cfg1 = FactorizedSolveConfig {
+                kernel,
+                replicas,
+                sweeps: 48,
+                warmup: 16,
+                interval: 16,
+                quench: true,
+                no_rgcx: false,
+                pair_schedule: PairSchedule::Butterfly2,
+                seed: 123,
+                cores: 1,
+                pole_pin: 0.25,
+                exact_f64,
+                ..Default::default()
+            };
+            let mut cfg4 = cfg1.clone();
+            cfg4.cores = 4;
+
+            let r1 = solve_factorized(&model, &cfg1).expect("cores=1 solve");
+            let r4 = solve_factorized(&model, &cfg4).expect("cores=4 solve");
+            assert_eq!(r1.f32_simd_used, !exact_f64);
+            assert_eq!(r4.f32_simd_used, !exact_f64);
+            assert_eq!(r1.best_x, r4.best_x);
+            assert!((r1.best_energy - r4.best_energy).abs() < 1e-12);
+            assert_eq!(r1.rgcx_stats, r4.rgcx_stats);
+            assert_eq!(r1.quench_flips, r4.quench_flips);
+            assert!((r1.best_energy - model.eval_binary(&r1.best_x)).abs() < 1e-10);
+        }
+    }
+}
+
+#[test]
+fn factorized_pole_pinning_homotopy_drives_spins_away_from_equator() {
+    let n = 32usize;
+    let mut reg_edges = Vec::new();
+    for i in 0..n {
+        reg_edges.push((i as u32, ((i + 1) % n) as u32, 0.5));
+    }
+    let model = FactorizedIsing::new(
+        1,
+        n,
+        vec![0u32; n + 1],
+        Vec::new(),
+        Vec::new(),
+        vec![0.0],
+        1.0,
+        reg_edges,
+        Vec::new(),
+    )
+    .expect("zero-field ring model");
+
+    let mut rng = ChaCha8Rng::seed_from_u64(7777);
+    let init_s1: Vec<Vec<[f64; 2]>> = (0..8)
+        .map(|_| {
+            (0..n)
+                .map(|_| {
+                    let c = rng.random_range(-0.15_f64..0.15_f64);
+                    let s = (1.0 - c * c).sqrt() * if rng.random::<bool>() { 1.0 } else { -1.0 };
+                    [c, s]
+                })
+                .collect()
+        })
+        .collect();
+
+    let mut b_s1_off = FactorizedBatchS1F32::new(n, 1, 8, 1234);
+    let mut b_s1_on = FactorizedBatchS1F32::new(n, 1, 8, 1234);
+    {
+        let refs: Vec<&[[f64; 2]]> = init_s1.iter().map(|v| v.as_slice()).collect();
+        b_s1_off.pack_from_slices(&model, &refs);
+        b_s1_on.pack_from_slices(&model, &refs);
+    }
+    b_s1_off.step_sweeps(&model, 32, 0, 32, 25.0_f64.to_radians(), 0.0);
+    b_s1_on.step_sweeps(&model, 32, 0, 32, 25.0_f64.to_radians(), 1.5);
+
+    let mut out_off = vec![vec![[0.0_f64; 2]; n]; 8];
+    let mut out_on = vec![vec![[0.0_f64; 2]; n]; 8];
+    {
+        let mut r_off: Vec<&mut [[f64; 2]]> =
+            out_off.iter_mut().map(|v| v.as_mut_slice()).collect();
+        let mut r_on: Vec<&mut [[f64; 2]]> = out_on.iter_mut().map(|v| v.as_mut_slice()).collect();
+        b_s1_off.unpack_into_slices(&mut r_off);
+        b_s1_on.unpack_into_slices(&mut r_on);
+    }
+    let mean_abs_off: f64 = out_off
+        .iter()
+        .flat_map(|lane| lane.iter().map(|u| u[0].abs()))
+        .sum::<f64>()
+        / ((8 * n) as f64);
+    let mean_abs_on: f64 = out_on
+        .iter()
+        .flat_map(|lane| lane.iter().map(|u| u[0].abs()))
+        .sum::<f64>()
+        / ((8 * n) as f64);
+    assert!(
+        mean_abs_on > mean_abs_off + 0.3 && mean_abs_on > 0.9,
+        "S1 pole pinning did not pull spins to poles: off={:.4} on={:.4}",
+        mean_abs_off,
+        mean_abs_on
+    );
+
+    let init_s3: Vec<Vec<[f64; 4]>> = (0..8)
+        .map(|_| {
+            (0..n)
+                .map(|_| {
+                    let q0 = rng.random_range(-0.15_f64..0.15_f64);
+                    let r1: f64 = StandardNormal.sample(&mut rng);
+                    let r2: f64 = StandardNormal.sample(&mut rng);
+                    let r3: f64 = StandardNormal.sample(&mut rng);
+                    let rem = ((1.0 - q0 * q0) / (r1 * r1 + r2 * r2 + r3 * r3).max(1e-12)).sqrt();
+                    [q0, r1 * rem, r2 * rem, r3 * rem]
+                })
+                .collect()
+        })
+        .collect();
+    let mut b_s3_off = FactorizedBatchS3F32::new(n, 1, 8, 5678);
+    let mut b_s3_on = FactorizedBatchS3F32::new(n, 1, 8, 5678);
+    {
+        let refs: Vec<&[[f64; 4]]> = init_s3.iter().map(|v| v.as_slice()).collect();
+        b_s3_off.pack_from_slices(&model, &refs);
+        b_s3_on.pack_from_slices(&model, &refs);
+    }
+    b_s3_off.step_sweeps(&model, 32, 0, 32, 25.0_f64.to_radians(), 0.0);
+    b_s3_on.step_sweeps(&model, 32, 0, 32, 25.0_f64.to_radians(), 1.5);
+
+    let mut q_off = vec![vec![[0.0_f64; 4]; n]; 8];
+    let mut q_on = vec![vec![[0.0_f64; 4]; n]; 8];
+    {
+        let mut r_off: Vec<&mut [[f64; 4]]> = q_off.iter_mut().map(|v| v.as_mut_slice()).collect();
+        let mut r_on: Vec<&mut [[f64; 4]]> = q_on.iter_mut().map(|v| v.as_mut_slice()).collect();
+        b_s3_off.unpack_into_slices(&mut r_off);
+        b_s3_on.unpack_into_slices(&mut r_on);
+    }
+    let q_mean_off: f64 = q_off
+        .iter()
+        .flat_map(|lane| lane.iter().map(|q| q[0].abs()))
+        .sum::<f64>()
+        / ((8 * n) as f64);
+    let q_mean_on: f64 = q_on
+        .iter()
+        .flat_map(|lane| lane.iter().map(|q| q[0].abs()))
+        .sum::<f64>()
+        / ((8 * n) as f64);
+    assert!(
+        q_mean_on > q_mean_off + 0.3 && q_mean_on > 0.9,
+        "S3 pole pinning did not pull spins to poles: off={:.4} on={:.4}",
+        q_mean_off,
+        q_mean_on
+    );
 }
