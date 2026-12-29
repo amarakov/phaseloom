@@ -896,6 +896,7 @@ impl<V: VecF64> S3State<V> {
         }
 
         let mut phases = Vec::with_capacity(num_nodes);
+        #[allow(clippy::needless_range_loop)]
         for i in 0..num_nodes {
             let mut node = [V::splat(0.0); 4];
             for (coord, slot) in node.iter_mut().enumerate() {
@@ -1478,6 +1479,7 @@ impl<V: VecF32> S3StateF32<V> {
         }
 
         let mut phases = Vec::with_capacity(num_nodes);
+        #[allow(clippy::needless_range_loop)]
         for i in 0..num_nodes {
             let mut node = [V::splat(0.0); 4];
             for (coord, slot) in node.iter_mut().enumerate() {

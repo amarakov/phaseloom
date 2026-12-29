@@ -2667,9 +2667,7 @@ impl FactorizedBatchS1F32 {
     pub fn refresh_ray_residual_f64(&mut self, model: &FactorizedIsing) {
         assert_eq!(self.u.len(), model.num_vars);
         assert_eq!(self.ray_res.len(), model.num_meas);
-        for slot in &mut self.ray_res_f64 {
-            *slot = [[0.0_f64; 8]; 2];
-        }
+        self.ray_res_f64.fill([[0.0_f64; 8]; 2]);
         for (i, node) in self.u.iter_mut().enumerate() {
             let mut a0 = [0.0_f32; 8];
             let mut a1 = [0.0_f32; 8];
@@ -2938,9 +2936,7 @@ impl FactorizedBatchS3F32 {
     pub fn refresh_ray_residual_f64(&mut self, model: &FactorizedIsing) {
         assert_eq!(self.q.len(), model.num_vars);
         assert_eq!(self.ray_res.len(), model.num_meas);
-        for slot in &mut self.ray_res_f64 {
-            *slot = [[0.0_f64; 8]; 4];
-        }
+        self.ray_res_f64.fill([[0.0_f64; 8]; 4]);
         for (i, node) in self.q.iter_mut().enumerate() {
             let mut a = [[0.0_f32; 8]; 4];
             for c in 0..4 {
@@ -3356,8 +3352,8 @@ fn pair_recombine_factorized(
             head += 1;
             let rlo = model.reg_offsets[i] as usize;
             let rhi = model.reg_offsets[i + 1] as usize;
-            for e in rlo..rhi {
-                let j = model.reg_nbr[e] as usize;
+            for &nbr in &model.reg_nbr[rlo..rhi] {
+                let j = nbr as usize;
                 if ws.disagree[j] != 0 && ws.visit_stamp[j] != v_stamp {
                     ws.visit_stamp[j] = v_stamp;
                     ws.member_stamp[j] = m_stamp;
