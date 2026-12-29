@@ -8,7 +8,7 @@ use crate::rgcx::{
     best_cut_and_idx, PairSchedule, RgcxEngine, RgcxPassStats, RgcxReplica, S1Replica,
     S3ReplicaF64, ScratchPool,
 };
-use crate::s1::{S1ColorGraph, S1StateW8};
+use crate::s1::{S1ColorGraph, S1StateW16, S1StateW8};
 use crate::s3::{
     align_and_binarize_s3_emergent_plane, S3AlignScratch, S3ColorGraph, S3StateF64, S3StateF64W4,
 };
@@ -342,6 +342,98 @@ pub fn run_single_trial(
     }
 }
 
+enum S1Batches {
+    W16(Vec<S1StateW16>),
+    W8(Vec<S1StateW8>),
+}
+
+fn pack_s1_batches(batches: &mut S1Batches, replicas: &[RgcxReplica<S1Replica>], parallel: bool) {
+    match batches {
+        S1Batches::W16(vec) => {
+            if parallel && vec.len() > 1 {
+                vec.par_iter_mut()
+                    .zip(replicas.par_chunks(16))
+                    .for_each(|(batch, rep_chunk)| {
+                        let src: [&[u16]; 16] = [
+                            rep_chunk[0].cont.0.as_slice(),
+                            rep_chunk[1].cont.0.as_slice(),
+                            rep_chunk[2].cont.0.as_slice(),
+                            rep_chunk[3].cont.0.as_slice(),
+                            rep_chunk[4].cont.0.as_slice(),
+                            rep_chunk[5].cont.0.as_slice(),
+                            rep_chunk[6].cont.0.as_slice(),
+                            rep_chunk[7].cont.0.as_slice(),
+                            rep_chunk[8].cont.0.as_slice(),
+                            rep_chunk[9].cont.0.as_slice(),
+                            rep_chunk[10].cont.0.as_slice(),
+                            rep_chunk[11].cont.0.as_slice(),
+                            rep_chunk[12].cont.0.as_slice(),
+                            rep_chunk[13].cont.0.as_slice(),
+                            rep_chunk[14].cont.0.as_slice(),
+                            rep_chunk[15].cont.0.as_slice(),
+                        ];
+                        batch.pack_from(&src);
+                    });
+            } else {
+                for (batch, rep_chunk) in vec.iter_mut().zip(replicas.chunks(16)) {
+                    let src: [&[u16]; 16] = [
+                        rep_chunk[0].cont.0.as_slice(),
+                        rep_chunk[1].cont.0.as_slice(),
+                        rep_chunk[2].cont.0.as_slice(),
+                        rep_chunk[3].cont.0.as_slice(),
+                        rep_chunk[4].cont.0.as_slice(),
+                        rep_chunk[5].cont.0.as_slice(),
+                        rep_chunk[6].cont.0.as_slice(),
+                        rep_chunk[7].cont.0.as_slice(),
+                        rep_chunk[8].cont.0.as_slice(),
+                        rep_chunk[9].cont.0.as_slice(),
+                        rep_chunk[10].cont.0.as_slice(),
+                        rep_chunk[11].cont.0.as_slice(),
+                        rep_chunk[12].cont.0.as_slice(),
+                        rep_chunk[13].cont.0.as_slice(),
+                        rep_chunk[14].cont.0.as_slice(),
+                        rep_chunk[15].cont.0.as_slice(),
+                    ];
+                    batch.pack_from(&src);
+                }
+            }
+        }
+        S1Batches::W8(vec) => {
+            if parallel && vec.len() > 1 {
+                vec.par_iter_mut()
+                    .zip(replicas.par_chunks(8))
+                    .for_each(|(batch, rep_chunk)| {
+                        let src: [&[u16]; 8] = [
+                            rep_chunk[0].cont.0.as_slice(),
+                            rep_chunk[1].cont.0.as_slice(),
+                            rep_chunk[2].cont.0.as_slice(),
+                            rep_chunk[3].cont.0.as_slice(),
+                            rep_chunk[4].cont.0.as_slice(),
+                            rep_chunk[5].cont.0.as_slice(),
+                            rep_chunk[6].cont.0.as_slice(),
+                            rep_chunk[7].cont.0.as_slice(),
+                        ];
+                        batch.pack_from(&src);
+                    });
+            } else {
+                for (batch, rep_chunk) in vec.iter_mut().zip(replicas.chunks(8)) {
+                    let src: [&[u16]; 8] = [
+                        rep_chunk[0].cont.0.as_slice(),
+                        rep_chunk[1].cont.0.as_slice(),
+                        rep_chunk[2].cont.0.as_slice(),
+                        rep_chunk[3].cont.0.as_slice(),
+                        rep_chunk[4].cont.0.as_slice(),
+                        rep_chunk[5].cont.0.as_slice(),
+                        rep_chunk[6].cont.0.as_slice(),
+                        rep_chunk[7].cont.0.as_slice(),
+                    ];
+                    batch.pack_from(&src);
+                }
+            }
+        }
+    }
+}
+
 fn run_s1_trial(
     prepared: &PreparedSolver,
     cfg: &SolveConfig,
@@ -356,18 +448,33 @@ fn run_s1_trial(
     let s1_graph = prepared.s1_graph.as_ref().expect("s1_graph prepared");
     let n = graph.num_nodes();
     let r = cfg.replicas;
-    let num_batches = r / 8;
     let alpha_rad = cfg.alpha_deg.to_radians();
 
-    let mut batches: Vec<S1StateW8> = (0..num_batches)
-        .map(|b| {
-            let mut bseeds = [0u64; 8];
-            for (l, slot) in bseeds.iter_mut().enumerate() {
-                *slot = seed.wrapping_add((b * 8 + l) as u64);
-            }
-            S1StateW8::new(n, &bseeds)
-        })
-        .collect();
+    let mut batches = if r % 16 == 0 {
+        let nb = r / 16;
+        let vec = (0..nb)
+            .map(|b| {
+                let mut bseeds = [0u64; 16];
+                for (l, slot) in bseeds.iter_mut().enumerate() {
+                    *slot = seed.wrapping_add((b * 16 + l) as u64);
+                }
+                S1StateW16::new(n, &bseeds)
+            })
+            .collect();
+        S1Batches::W16(vec)
+    } else {
+        let nb = r / 8;
+        let vec = (0..nb)
+            .map(|b| {
+                let mut bseeds = [0u64; 8];
+                for (l, slot) in bseeds.iter_mut().enumerate() {
+                    *slot = seed.wrapping_add((b * 8 + l) as u64);
+                }
+                S1StateW8::new(n, &bseeds)
+            })
+            .collect();
+        S1Batches::W8(vec)
+    };
 
     let mut replicas: Vec<RgcxReplica<S1Replica>> = (0..r)
         .map(|_| RgcxReplica::new(vec![0u64; graph.num_words()], i64::MIN, S1Replica(vec![0u16; n])))
@@ -391,21 +498,53 @@ fn run_s1_trial(
                 } else {
                     0
                 };
-                for (rep_chunk, batch) in replicas.chunks_mut(8).zip(batches.iter()) {
-                    let [r0, r1, r2, r3, r4, r5, r6, r7] = rep_chunk else {
-                        unreachable!()
-                    };
-                    let mut dst_slices = [
-                        r0.cont.0.as_mut_slice(),
-                        r1.cont.0.as_mut_slice(),
-                        r2.cont.0.as_mut_slice(),
-                        r3.cont.0.as_mut_slice(),
-                        r4.cont.0.as_mut_slice(),
-                        r5.cont.0.as_mut_slice(),
-                        r6.cont.0.as_mut_slice(),
-                        r7.cont.0.as_mut_slice(),
-                    ];
-                    batch.unpack_into(&mut dst_slices);
+                match &batches {
+                    S1Batches::W16(vec) => {
+                        for (rep_chunk, batch) in replicas.chunks_mut(16).zip(vec.iter()) {
+                            let [r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, r13, r14, r15] =
+                                rep_chunk
+                            else {
+                                unreachable!()
+                            };
+                            let mut dst_slices = [
+                                r0.cont.0.as_mut_slice(),
+                                r1.cont.0.as_mut_slice(),
+                                r2.cont.0.as_mut_slice(),
+                                r3.cont.0.as_mut_slice(),
+                                r4.cont.0.as_mut_slice(),
+                                r5.cont.0.as_mut_slice(),
+                                r6.cont.0.as_mut_slice(),
+                                r7.cont.0.as_mut_slice(),
+                                r8.cont.0.as_mut_slice(),
+                                r9.cont.0.as_mut_slice(),
+                                r10.cont.0.as_mut_slice(),
+                                r11.cont.0.as_mut_slice(),
+                                r12.cont.0.as_mut_slice(),
+                                r13.cont.0.as_mut_slice(),
+                                r14.cont.0.as_mut_slice(),
+                                r15.cont.0.as_mut_slice(),
+                            ];
+                            batch.unpack_into(&mut dst_slices);
+                        }
+                    }
+                    S1Batches::W8(vec) => {
+                        for (rep_chunk, batch) in replicas.chunks_mut(8).zip(vec.iter()) {
+                            let [r0, r1, r2, r3, r4, r5, r6, r7] = rep_chunk else {
+                                unreachable!()
+                            };
+                            let mut dst_slices = [
+                                r0.cont.0.as_mut_slice(),
+                                r1.cont.0.as_mut_slice(),
+                                r2.cont.0.as_mut_slice(),
+                                r3.cont.0.as_mut_slice(),
+                                r4.cont.0.as_mut_slice(),
+                                r5.cont.0.as_mut_slice(),
+                                r6.cont.0.as_mut_slice(),
+                                r7.cont.0.as_mut_slice(),
+                            ];
+                            batch.unpack_into(&mut dst_slices);
+                        }
+                    }
                 }
 
                 let kw_seed = prepared.kw_seed_bits.as_deref();
@@ -454,72 +593,94 @@ fn run_s1_trial(
                     }
                 }
 
-                if parallel && num_batches > 1 {
-                    batches
-                        .par_iter_mut()
-                        .zip(replicas.par_chunks(8))
-                        .for_each(|(batch, rep_chunk)| {
-                            let src: [&[u16]; 8] = [
-                                rep_chunk[0].cont.0.as_slice(),
-                                rep_chunk[1].cont.0.as_slice(),
-                                rep_chunk[2].cont.0.as_slice(),
-                                rep_chunk[3].cont.0.as_slice(),
-                                rep_chunk[4].cont.0.as_slice(),
-                                rep_chunk[5].cont.0.as_slice(),
-                                rep_chunk[6].cont.0.as_slice(),
-                                rep_chunk[7].cont.0.as_slice(),
-                            ];
-                            batch.pack_from(&src);
-                        });
-                } else {
-                    for (batch, rep_chunk) in batches.iter_mut().zip(replicas.chunks(8)) {
-                        let src: [&[u16]; 8] = [
-                            rep_chunk[0].cont.0.as_slice(),
-                            rep_chunk[1].cont.0.as_slice(),
-                            rep_chunk[2].cont.0.as_slice(),
-                            rep_chunk[3].cont.0.as_slice(),
-                            rep_chunk[4].cont.0.as_slice(),
-                            rep_chunk[5].cont.0.as_slice(),
-                            rep_chunk[6].cont.0.as_slice(),
-                            rep_chunk[7].cont.0.as_slice(),
-                        ];
-                        batch.pack_from(&src);
-                    }
-                }
+                pack_s1_batches(&mut batches, &replicas, parallel);
             }
         }
     }
     if !kw_injected {
         if let Some(kw_bits) = prepared.kw_seed_bits.as_deref() {
-            let [r0, r1, r2, r3, r4, r5, r6, r7] = &mut replicas[..8] else {
-                unreachable!()
-            };
-            let mut dst_slices = [
-                r0.cont.0.as_mut_slice(),
-                r1.cont.0.as_mut_slice(),
-                r2.cont.0.as_mut_slice(),
-                r3.cont.0.as_mut_slice(),
-                r4.cont.0.as_mut_slice(),
-                r5.cont.0.as_mut_slice(),
-                r6.cont.0.as_mut_slice(),
-                r7.cont.0.as_mut_slice(),
-            ];
-            batches[0].unpack_into(&mut dst_slices);
-            for (u, phase_slot) in replicas[0].cont.0.iter_mut().enumerate() {
-                let bit = (kw_bits[u >> 6] >> (u & 63)) & 1;
-                *phase_slot = if bit != 0 { pos_phase } else { neg_phase };
+            match &mut batches {
+                S1Batches::W16(vec) => {
+                    let [r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, r13, r14, r15] =
+                        &mut replicas[..16]
+                    else {
+                        unreachable!()
+                    };
+                    let mut dst_slices = [
+                        r0.cont.0.as_mut_slice(),
+                        r1.cont.0.as_mut_slice(),
+                        r2.cont.0.as_mut_slice(),
+                        r3.cont.0.as_mut_slice(),
+                        r4.cont.0.as_mut_slice(),
+                        r5.cont.0.as_mut_slice(),
+                        r6.cont.0.as_mut_slice(),
+                        r7.cont.0.as_mut_slice(),
+                        r8.cont.0.as_mut_slice(),
+                        r9.cont.0.as_mut_slice(),
+                        r10.cont.0.as_mut_slice(),
+                        r11.cont.0.as_mut_slice(),
+                        r12.cont.0.as_mut_slice(),
+                        r13.cont.0.as_mut_slice(),
+                        r14.cont.0.as_mut_slice(),
+                        r15.cont.0.as_mut_slice(),
+                    ];
+                    vec[0].unpack_into(&mut dst_slices);
+                    for (u, phase_slot) in replicas[0].cont.0.iter_mut().enumerate() {
+                        let bit = (kw_bits[u >> 6] >> (u & 63)) & 1;
+                        *phase_slot = if bit != 0 { pos_phase } else { neg_phase };
+                    }
+                    let src: [&[u16]; 16] = [
+                        replicas[0].cont.0.as_slice(),
+                        replicas[1].cont.0.as_slice(),
+                        replicas[2].cont.0.as_slice(),
+                        replicas[3].cont.0.as_slice(),
+                        replicas[4].cont.0.as_slice(),
+                        replicas[5].cont.0.as_slice(),
+                        replicas[6].cont.0.as_slice(),
+                        replicas[7].cont.0.as_slice(),
+                        replicas[8].cont.0.as_slice(),
+                        replicas[9].cont.0.as_slice(),
+                        replicas[10].cont.0.as_slice(),
+                        replicas[11].cont.0.as_slice(),
+                        replicas[12].cont.0.as_slice(),
+                        replicas[13].cont.0.as_slice(),
+                        replicas[14].cont.0.as_slice(),
+                        replicas[15].cont.0.as_slice(),
+                    ];
+                    vec[0].pack_from(&src);
+                }
+                S1Batches::W8(vec) => {
+                    let [r0, r1, r2, r3, r4, r5, r6, r7] = &mut replicas[..8] else {
+                        unreachable!()
+                    };
+                    let mut dst_slices = [
+                        r0.cont.0.as_mut_slice(),
+                        r1.cont.0.as_mut_slice(),
+                        r2.cont.0.as_mut_slice(),
+                        r3.cont.0.as_mut_slice(),
+                        r4.cont.0.as_mut_slice(),
+                        r5.cont.0.as_mut_slice(),
+                        r6.cont.0.as_mut_slice(),
+                        r7.cont.0.as_mut_slice(),
+                    ];
+                    vec[0].unpack_into(&mut dst_slices);
+                    for (u, phase_slot) in replicas[0].cont.0.iter_mut().enumerate() {
+                        let bit = (kw_bits[u >> 6] >> (u & 63)) & 1;
+                        *phase_slot = if bit != 0 { pos_phase } else { neg_phase };
+                    }
+                    let src: [&[u16]; 8] = [
+                        replicas[0].cont.0.as_slice(),
+                        replicas[1].cont.0.as_slice(),
+                        replicas[2].cont.0.as_slice(),
+                        replicas[3].cont.0.as_slice(),
+                        replicas[4].cont.0.as_slice(),
+                        replicas[5].cont.0.as_slice(),
+                        replicas[6].cont.0.as_slice(),
+                        replicas[7].cont.0.as_slice(),
+                    ];
+                    vec[0].pack_from(&src);
+                }
             }
-            let src: [&[u16]; 8] = [
-                replicas[0].cont.0.as_slice(),
-                replicas[1].cont.0.as_slice(),
-                replicas[2].cont.0.as_slice(),
-                replicas[3].cont.0.as_slice(),
-                replicas[4].cont.0.as_slice(),
-                replicas[5].cont.0.as_slice(),
-                replicas[6].cont.0.as_slice(),
-                replicas[7].cont.0.as_slice(),
-            ];
-            batches[0].pack_from(&src);
         }
     }
 
@@ -554,61 +715,151 @@ fn run_s1_trial(
         sweep += step_len;
 
         let t0 = Instant::now();
-        if parallel && num_batches > 1 {
-            batches.par_iter_mut().for_each(|batch| {
-                batch.step_sweeps(s1_graph, step_len, alpha_rad);
-            });
-        } else {
-            for batch in batches.iter_mut() {
-                batch.step_sweeps(s1_graph, step_len, alpha_rad);
+        match &mut batches {
+            S1Batches::W16(vec) => {
+                if parallel && vec.len() > 1 {
+                    vec.par_iter_mut().for_each(|batch| {
+                        batch.step_sweeps(s1_graph, step_len, alpha_rad);
+                    });
+                } else {
+                    for batch in vec.iter_mut() {
+                        batch.step_sweeps(s1_graph, step_len, alpha_rad);
+                    }
+                }
+            }
+            S1Batches::W8(vec) => {
+                if parallel && vec.len() > 1 {
+                    vec.par_iter_mut().for_each(|batch| {
+                        batch.step_sweeps(s1_graph, step_len, alpha_rad);
+                    });
+                } else {
+                    for batch in vec.iter_mut() {
+                        batch.step_sweeps(s1_graph, step_len, alpha_rad);
+                    }
+                }
             }
         }
         timing.dynamics_s += t0.elapsed().as_secs_f64();
 
         let t1 = Instant::now();
-        let align_batch = |(batch, rep_chunk): (&S1StateW8, &mut [RgcxReplica<S1Replica>])| {
-            let [r0, r1, r2, r3, r4, r5, r6, r7] = rep_chunk else {
-                unreachable!()
-            };
-            let mut p_slices = [
-                r0.cont.0.as_mut_slice(),
-                r1.cont.0.as_mut_slice(),
-                r2.cont.0.as_mut_slice(),
-                r3.cont.0.as_mut_slice(),
-                r4.cont.0.as_mut_slice(),
-                r5.cont.0.as_mut_slice(),
-                r6.cont.0.as_mut_slice(),
-                r7.cont.0.as_mut_slice(),
-            ];
-            let mut b_slices = [
-                r0.bits.as_mut_slice(),
-                r1.bits.as_mut_slice(),
-                r2.bits.as_mut_slice(),
-                r3.bits.as_mut_slice(),
-                r4.bits.as_mut_slice(),
-                r5.bits.as_mut_slice(),
-                r6.bits.as_mut_slice(),
-                r7.bits.as_mut_slice(),
-            ];
-            let cuts = if graph.has_fields() {
-                batch.unpack_and_binarize_pinned_axis(graph, &mut p_slices, &mut b_slices)
-            } else {
-                batch.align_and_binarize_bisector64(graph, &mut p_slices, &mut b_slices)
-            };
-            for (rep, &cut) in rep_chunk.iter_mut().zip(cuts.iter()) {
-                rep.cut = cut;
-                rep.cont_flipped = false;
+        match &batches {
+            S1Batches::W16(vec) => {
+                let align_batch =
+                    |(batch, rep_chunk): (&S1StateW16, &mut [RgcxReplica<S1Replica>])| {
+                        let [r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, r13, r14, r15] =
+                            rep_chunk
+                        else {
+                            unreachable!()
+                        };
+                        let mut p_slices = [
+                            r0.cont.0.as_mut_slice(),
+                            r1.cont.0.as_mut_slice(),
+                            r2.cont.0.as_mut_slice(),
+                            r3.cont.0.as_mut_slice(),
+                            r4.cont.0.as_mut_slice(),
+                            r5.cont.0.as_mut_slice(),
+                            r6.cont.0.as_mut_slice(),
+                            r7.cont.0.as_mut_slice(),
+                            r8.cont.0.as_mut_slice(),
+                            r9.cont.0.as_mut_slice(),
+                            r10.cont.0.as_mut_slice(),
+                            r11.cont.0.as_mut_slice(),
+                            r12.cont.0.as_mut_slice(),
+                            r13.cont.0.as_mut_slice(),
+                            r14.cont.0.as_mut_slice(),
+                            r15.cont.0.as_mut_slice(),
+                        ];
+                        let mut b_slices = [
+                            r0.bits.as_mut_slice(),
+                            r1.bits.as_mut_slice(),
+                            r2.bits.as_mut_slice(),
+                            r3.bits.as_mut_slice(),
+                            r4.bits.as_mut_slice(),
+                            r5.bits.as_mut_slice(),
+                            r6.bits.as_mut_slice(),
+                            r7.bits.as_mut_slice(),
+                            r8.bits.as_mut_slice(),
+                            r9.bits.as_mut_slice(),
+                            r10.bits.as_mut_slice(),
+                            r11.bits.as_mut_slice(),
+                            r12.bits.as_mut_slice(),
+                            r13.bits.as_mut_slice(),
+                            r14.bits.as_mut_slice(),
+                            r15.bits.as_mut_slice(),
+                        ];
+                        let cuts = if graph.has_fields() {
+                            batch.unpack_and_binarize_pinned_axis(
+                                graph,
+                                &mut p_slices,
+                                &mut b_slices,
+                            )
+                        } else {
+                            batch.align_and_binarize_bisector64(graph, &mut p_slices, &mut b_slices)
+                        };
+                        for (rep, &cut) in rep_chunk.iter_mut().zip(cuts.iter()) {
+                            rep.cut = cut;
+                            rep.cont_flipped = false;
+                        }
+                    };
+                if parallel && vec.len() > 1 {
+                    vec.par_iter()
+                        .zip(replicas.par_chunks_mut(16))
+                        .for_each(align_batch);
+                } else {
+                    for pair in vec.iter().zip(replicas.chunks_mut(16)) {
+                        align_batch(pair);
+                    }
+                }
             }
-        };
-
-        if parallel && num_batches > 1 {
-            batches
-                .par_iter()
-                .zip(replicas.par_chunks_mut(8))
-                .for_each(align_batch);
-        } else {
-            for pair in batches.iter().zip(replicas.chunks_mut(8)) {
-                align_batch(pair);
+            S1Batches::W8(vec) => {
+                let align_batch =
+                    |(batch, rep_chunk): (&S1StateW8, &mut [RgcxReplica<S1Replica>])| {
+                        let [r0, r1, r2, r3, r4, r5, r6, r7] = rep_chunk else {
+                            unreachable!()
+                        };
+                        let mut p_slices = [
+                            r0.cont.0.as_mut_slice(),
+                            r1.cont.0.as_mut_slice(),
+                            r2.cont.0.as_mut_slice(),
+                            r3.cont.0.as_mut_slice(),
+                            r4.cont.0.as_mut_slice(),
+                            r5.cont.0.as_mut_slice(),
+                            r6.cont.0.as_mut_slice(),
+                            r7.cont.0.as_mut_slice(),
+                        ];
+                        let mut b_slices = [
+                            r0.bits.as_mut_slice(),
+                            r1.bits.as_mut_slice(),
+                            r2.bits.as_mut_slice(),
+                            r3.bits.as_mut_slice(),
+                            r4.bits.as_mut_slice(),
+                            r5.bits.as_mut_slice(),
+                            r6.bits.as_mut_slice(),
+                            r7.bits.as_mut_slice(),
+                        ];
+                        let cuts = if graph.has_fields() {
+                            batch.unpack_and_binarize_pinned_axis(
+                                graph,
+                                &mut p_slices,
+                                &mut b_slices,
+                            )
+                        } else {
+                            batch.align_and_binarize_bisector64(graph, &mut p_slices, &mut b_slices)
+                        };
+                        for (rep, &cut) in rep_chunk.iter_mut().zip(cuts.iter()) {
+                            rep.cut = cut;
+                            rep.cont_flipped = false;
+                        }
+                    };
+                if parallel && vec.len() > 1 {
+                    vec.par_iter()
+                        .zip(replicas.par_chunks_mut(8))
+                        .for_each(align_batch);
+                } else {
+                    for pair in vec.iter().zip(replicas.chunks_mut(8)) {
+                        align_batch(pair);
+                    }
+                }
             }
         }
         timing.align_s += t1.elapsed().as_secs_f64();
@@ -675,38 +926,7 @@ fn run_s1_trial(
 
         if sweep < total_sweeps && !cfg.no_rgcx {
             let t3 = Instant::now();
-            if parallel && num_batches > 1 {
-                batches
-                    .par_iter_mut()
-                    .zip(replicas.par_chunks(8))
-                    .for_each(|(batch, rep_chunk)| {
-                        let src: [&[u16]; 8] = [
-                            rep_chunk[0].cont.0.as_slice(),
-                            rep_chunk[1].cont.0.as_slice(),
-                            rep_chunk[2].cont.0.as_slice(),
-                            rep_chunk[3].cont.0.as_slice(),
-                            rep_chunk[4].cont.0.as_slice(),
-                            rep_chunk[5].cont.0.as_slice(),
-                            rep_chunk[6].cont.0.as_slice(),
-                            rep_chunk[7].cont.0.as_slice(),
-                        ];
-                        batch.pack_from(&src);
-                    });
-            } else {
-                for (batch, rep_chunk) in batches.iter_mut().zip(replicas.chunks(8)) {
-                    let src: [&[u16]; 8] = [
-                        rep_chunk[0].cont.0.as_slice(),
-                        rep_chunk[1].cont.0.as_slice(),
-                        rep_chunk[2].cont.0.as_slice(),
-                        rep_chunk[3].cont.0.as_slice(),
-                        rep_chunk[4].cont.0.as_slice(),
-                        rep_chunk[5].cont.0.as_slice(),
-                        rep_chunk[6].cont.0.as_slice(),
-                        rep_chunk[7].cont.0.as_slice(),
-                    ];
-                    batch.pack_from(&src);
-                }
-            }
+            pack_s1_batches(&mut batches, &replicas, parallel);
             timing.align_s += t3.elapsed().as_secs_f64();
         }
     }
@@ -1455,6 +1675,9 @@ fn run_general_metropolis_trial(
         };
     let mut rgcx_calls = 0usize;
 
+    let mut h_effs: Vec<Vec<i64>> = (0..r).map(|_| vec![0i64; graph.num_nodes()]).collect();
+    let mut fields_dirty = true;
+
     let mut sweep = 0usize;
     let total_sweeps = cfg.sweeps;
     let mut first_chunk = true;
@@ -1473,14 +1696,20 @@ fn run_general_metropolis_trial(
         let do_quench = cfg.quench && sweep >= total_sweeps;
 
         let t0 = Instant::now();
+        let need_init = fields_dirty;
         if parallel && r > 1 {
             replicas
                 .par_iter_mut()
                 .zip(rngs.par_iter_mut())
-                .for_each(|(rep, rng)| {
+                .zip(h_effs.par_iter_mut())
+                .for_each(|((rep, rng), h_eff)| {
+                    if need_init {
+                        metro_graph.init_local_fields(&rep.bits, h_eff);
+                    }
                     let delta = if sa_cooling {
-                        metro_graph.run_sweeps_schedule_single(
+                        metro_graph.run_sweeps_schedule_with_fields(
                             &mut rep.bits,
+                            h_eff,
                             rng,
                             temp,
                             t_final,
@@ -1489,20 +1718,28 @@ fn run_general_metropolis_trial(
                             step_len,
                         )
                     } else {
-                        metro_graph.run_sweeps_single(&mut rep.bits, rng, temp, step_len)
+                        metro_graph.run_sweeps_with_fields(&mut rep.bits, h_eff, rng, temp, step_len)
                     };
                     rep.cut += delta;
                     if do_quench {
-                        rep.cut += metro_graph.quench_single(&mut rep.bits);
+                        rep.cut += metro_graph.quench_with_fields(&mut rep.bits, h_eff);
                     }
                     rep.cont_flipped = false;
                     debug_assert_eq!(rep.cut, graph.calculate_cut_bits(&rep.bits));
                 });
         } else {
-            for (rep, rng) in replicas.iter_mut().zip(rngs.iter_mut()) {
+            for ((rep, rng), h_eff) in replicas
+                .iter_mut()
+                .zip(rngs.iter_mut())
+                .zip(h_effs.iter_mut())
+            {
+                if need_init {
+                    metro_graph.init_local_fields(&rep.bits, h_eff);
+                }
                 let delta = if sa_cooling {
-                    metro_graph.run_sweeps_schedule_single(
+                    metro_graph.run_sweeps_schedule_with_fields(
                         &mut rep.bits,
+                        h_eff,
                         rng,
                         temp,
                         t_final,
@@ -1511,16 +1748,17 @@ fn run_general_metropolis_trial(
                         step_len,
                     )
                 } else {
-                    metro_graph.run_sweeps_single(&mut rep.bits, rng, temp, step_len)
+                    metro_graph.run_sweeps_with_fields(&mut rep.bits, h_eff, rng, temp, step_len)
                 };
                 rep.cut += delta;
                 if do_quench {
-                    rep.cut += metro_graph.quench_single(&mut rep.bits);
+                    rep.cut += metro_graph.quench_with_fields(&mut rep.bits, h_eff);
                 }
                 rep.cont_flipped = false;
                 debug_assert_eq!(rep.cut, graph.calculate_cut_bits(&rep.bits));
             }
         }
+        fields_dirty = false;
         timing.dynamics_s += t0.elapsed().as_secs_f64();
 
         let (post_dyn_best, post_dyn_idx) = best_cut_and_idx(&replicas);
@@ -1547,6 +1785,7 @@ fn run_general_metropolis_trial(
             rgcx_calls += 1;
             pass_stats.accumulate(cur_pass);
             timing.rgcx_s += t2.elapsed().as_secs_f64();
+            fields_dirty = true;
         }
 
         let (post_rgcx_best, post_rgcx_idx) = best_cut_and_idx(&replicas);
