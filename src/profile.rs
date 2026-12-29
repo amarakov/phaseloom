@@ -250,7 +250,7 @@ impl SolveConfig {
                         certify_torus: true,
                         certify_attempts: 1,
                         warm_start_mwpm: true,
-                        warm_start_jitter_deg: 15.0,
+                        warm_start_jitter_deg: 5.0,
                         warm_start_random_frac: 0.50,
                         kw_windows: 0,
                         enable_rcm_reorder,
@@ -272,7 +272,7 @@ impl SolveConfig {
                         certify_torus: false,
                         certify_attempts: 1,
                         warm_start_mwpm: false,
-                        warm_start_jitter_deg: 15.0,
+                        warm_start_jitter_deg: 5.0,
                         warm_start_random_frac: 0.50,
                         kw_windows: 0,
                         enable_rcm_reorder,
@@ -305,7 +305,7 @@ impl SolveConfig {
                     certify_torus: false,
                     certify_attempts: 1,
                     warm_start_mwpm: false,
-                    warm_start_jitter_deg: 15.0,
+                    warm_start_jitter_deg: 5.0,
                     warm_start_random_frac: 0.50,
                     kw_windows: 0,
                     enable_rcm_reorder,
@@ -327,7 +327,7 @@ impl SolveConfig {
                 certify_torus: false,
                 certify_attempts: 1,
                 warm_start_mwpm: false,
-                warm_start_jitter_deg: 15.0,
+                warm_start_jitter_deg: 5.0,
                 warm_start_random_frac: 0.50,
                 kw_windows: 0,
                 enable_rcm_reorder,
@@ -359,7 +359,7 @@ impl SolveConfig {
                         certify_torus: false,
                         certify_attempts: 1,
                         warm_start_mwpm: false,
-                        warm_start_jitter_deg: 15.0,
+                        warm_start_jitter_deg: 5.0,
                         warm_start_random_frac: 0.50,
                         kw_windows: 0,
                         enable_rcm_reorder,
@@ -388,7 +388,7 @@ impl SolveConfig {
                         certify_torus: false,
                         certify_attempts: 1,
                         warm_start_mwpm: false,
-                        warm_start_jitter_deg: 15.0,
+                        warm_start_jitter_deg: 5.0,
                         warm_start_random_frac: 0.50,
                         kw_windows: 0,
                         enable_rcm_reorder,
@@ -422,7 +422,7 @@ impl SolveConfig {
                         certify_torus: false,
                         certify_attempts: 1,
                         warm_start_mwpm: false,
-                        warm_start_jitter_deg: 15.0,
+                        warm_start_jitter_deg: 5.0,
                         warm_start_random_frac: 0.50,
                         kw_windows: 0,
                         enable_rcm_reorder,
@@ -454,7 +454,7 @@ impl SolveConfig {
                     certify_torus: false,
                     certify_attempts: 1,
                     warm_start_mwpm: false,
-                    warm_start_jitter_deg: 15.0,
+                    warm_start_jitter_deg: 5.0,
                     warm_start_random_frac: 0.50,
                     kw_windows: 0,
                     enable_rcm_reorder,
@@ -543,7 +543,7 @@ mod tests {
         assert_eq!(c2.alpha_deg, 3.5);
         assert!(c2.certify_torus);
         assert!(c2.warm_start_mwpm);
-        assert_eq!(c2.warm_start_jitter_deg, 15.0);
+        assert_eq!(c2.warm_start_jitter_deg, 5.0);
         assert_eq!(c2.warm_start_random_frac, 0.50);
 
         let c2_nc = SolveConfig::auto_for(&p2, false);
@@ -551,6 +551,7 @@ mod tests {
         assert_eq!(c2_nc.alpha_deg, 1.5);
         assert!(!c2_nc.certify_torus);
         assert!(!c2_nc.warm_start_mwpm);
+        assert_eq!(c2_nc.warm_start_jitter_deg, 5.0);
 
         let (n3, e3) = generate_torus_edges(TorusDim::D3, 6, 1).unwrap();
         let g3 = Graph::from_edges(n3, e3).unwrap();
@@ -563,6 +564,7 @@ mod tests {
         assert_eq!(c3.interval, 128);
         assert_eq!(c3.warmup_sweeps, 256);
         assert_eq!(c3.alpha_deg, 7.0);
+        assert_eq!(c3.warm_start_jitter_deg, 5.0);
 
         let weighted = Graph::from_edges(4, vec![(0, 1, 2), (1, 2, -1), (2, 3, -2), (3, 0, 1)]).unwrap();
         let vcw = VertexColoring::compute(&weighted);
@@ -574,6 +576,7 @@ mod tests {
         assert_eq!(cw.interval, 128);
         assert_eq!(cw.warmup_sweeps, 256);
         assert_eq!(cw.alpha_deg, 0.5);
+        assert_eq!(cw.warm_start_jitter_deg, 5.0);
 
         let (nf, ef) = generate_torus_edges(TorusDim::D2, 8, 7).unwrap();
         let mut fields = vec![0i32; nf];
@@ -591,6 +594,7 @@ mod tests {
         assert!(!cf.certify_torus);
         assert!(!cf.warm_start_mwpm);
         assert_eq!(cf.kernel, KernelKind::S1);
+        assert_eq!(cf.warm_start_jitter_deg, 5.0);
         let pf_json = serde_json::to_string(&pf).unwrap();
         assert!(pf_json.contains("\"has_fields\":true"));
         assert!(pf_json.contains("\"field_ising\""));
@@ -609,6 +613,7 @@ mod tests {
         assert!(!cs.warm_start_mwpm);
         assert_eq!(cs.kernel, KernelKind::S3);
         assert!((cs.alpha_deg - 0.002).abs() < 1e-12);
+        assert_eq!(cs.warm_start_jitter_deg, 5.0);
     }
 
     #[test]
@@ -659,6 +664,7 @@ mod tests {
         let c_pm1 = SolveConfig::auto_for(&p_pm1, false);
         assert_eq!(c_pm1.kernel, KernelKind::S1);
         assert!((c_pm1.alpha_deg - 1.5).abs() < 1e-12);
+        assert_eq!(c_pm1.warm_start_jitter_deg, 5.0);
 
         let mut edges_heavy = Vec::new();
         for i in 0..12u32 {
@@ -710,5 +716,6 @@ mod tests {
             .min(4.0 / 250_000.0)
             .min(30.0 / 2_250_000.0);
         assert!((c_velox.alpha_deg - expected_velox_alpha).abs() < 1e-12);
+        assert_eq!(c_velox.warm_start_jitter_deg, 5.0);
     }
 }
