@@ -1,10 +1,15 @@
 use clap::{Parser, Subcommand};
 use phaseloom::bit_torus::{write_cert_bundle, BitPackedTorus, CertBundleSha256};
+use phaseloom::factorized::{
+    format_binary_spins, solve_factorized, FactorizedIsing, FactorizedKernel, FactorizedRgcxStats,
+    FactorizedSolveConfig,
+};
 use phaseloom::graph::{load_gset_file, write_torus_gset, TorusDim, VertexColoring};
 use phaseloom::kw_window::{solve_kw_from_repair_with_warm, KwWindowRecord};
 use phaseloom::profile::{GraphProfile, KernelKind, ParallelMode, SolveConfig};
 use phaseloom::rgcx::PairSchedule;
-use phaseloom::solver::{run_solve_batch, BatchRunOptions};
+use phaseloom::s3::{solve_s3_f32_w8, S3FastConfig, S3RetractionMode};
+use phaseloom::solver::{bits_to_spin_string, run_solve_batch, BatchRunOptions};
 use phaseloom::torus_cert::certify_torus_graph_with_options;
 use serde::Serialize;
 use std::fs;
@@ -23,8 +28,10 @@ struct Cli {
 struct SolveArgs {
     #[arg(help = "Path to GSET graph file")]
     path: PathBuf,
-    #[arg(long, default_value = "auto", help = "Kernel: auto, s1, s3, metropolis, or metropolis-msc")]
+    #[arg(long, default_value = "auto", help = "Kernel: auto, s1, s3, s3-f32, metropolis, or metropolis-msc")]
     kernel: String,
+    #[arg(long, default_value = "cayley", help = "S3 f32 retraction mode: cayley or projective")]
+    s3_retraction: String,
     #[arg(long, default_value_t = false, help = "Disable 2D torus warpblossom certification")]
     no_certify: bool,
     #[arg(long, default_value_t = false, help = "Disable 50/50 shifted-seam MWPM warm-start")]
@@ -73,10 +80,52 @@ struct SolveArgs {
     json_out: Option<PathBuf>,
 }
 
+#[derive(clap::Args)]
+struct FactorizedArgs {
+    #[arg(help = "Path to PLF binary factorized instance file")]
+    path: PathBuf,
+    #[arg(long, default_value = "s1", help = "Kernel: s1, s3, or sa")]
+    kernel: String,
+    #[arg(short = 'R', long, default_value_t = 16, help = "Replica count R")]
+    replicas: usize,
+    #[arg(short = 's', long, default_value_t = 128, help = "Total sweeps per replica")]
+    sweeps: usize,
+    #[arg(long, default_value_t = 32, help = "Warmup sweeps before first Butterfly2 pass")]
+    warmup: usize,
+    #[arg(short = 'k', long, default_value_t = 32, help = "Sweeps between Butterfly2 passes")]
+    interval: usize,
+    #[arg(long, help = "Fixed step angle alpha in degrees for S1/S3")]
+    alpha: Option<f64>,
+    #[arg(long, default_value_t = false, help = "Use scalar f64 trig dynamics instead of f32 W8 NEON projective retraction")]
+    exact_f64: bool,
+    #[arg(short = 'T', long, help = "Initial temperature T for SA")]
+    temperature: Option<f64>,
+    #[arg(long, help = "Final temperature for geometric SA cooling")]
+    temp_final: Option<f64>,
+    #[arg(long, default_value_t = false, help = "Run exact 0-T greedy quench at end of solve")]
+    quench: bool,
+    #[arg(long, default_value_t = false, help = "Disable Butterfly2 cluster recombination")]
+    no_rgcx: bool,
+    #[arg(long, default_value = "butterfly2", help = "Pair schedule: butterfly2 or all")]
+    pair_schedule: String,
+    #[arg(long, help = "Optional wall-clock time limit in seconds")]
+    time_limit: Option<f64>,
+    #[arg(long, default_value_t = 1, help = "Base random seed")]
+    seed: u64,
+    #[arg(long, help = "CPU worker threads (default: logical cores)")]
+    cores: Option<usize>,
+    #[arg(long, default_value_t = false, help = "Include best binary vector (0/1 string of length N) in JSON output")]
+    emit_spins: bool,
+    #[arg(long, help = "Write full JSON solve report to PATH")]
+    json_out: Option<PathBuf>,
+}
+
 #[derive(Subcommand)]
 enum Commands {
     #[command(about = "Solve a GSET MaxCut instance using auto-routed or explicit kernel settings")]
     Solve(Box<SolveArgs>),
+    #[command(about = "Solve a matrix-free factorized binary inverse problem (0.5*||mu*A*x - b||^2 + reg + linear)")]
+    Factorized(Box<FactorizedArgs>),
     #[command(about = "Inspect graph topology and print auto-selected SolveConfig")]
     Profile {
         #[arg(help = "Path to GSET graph file")]
@@ -186,6 +235,41 @@ struct TorusCertOutput {
     sha256: Option<CertBundleSha256>,
 }
 
+#[derive(Serialize)]
+struct FactorizedCliOutput {
+    kernel: FactorizedKernel,
+    replicas: usize,
+    sweeps_executed: usize,
+    rgcx_enabled: bool,
+    pair_schedule: PairSchedule,
+    quench: bool,
+    seed: u64,
+    cores: usize,
+    alpha_deg_used: f64,
+    f32_simd_used: bool,
+    temp_init_used: f64,
+    temp_final_used: f64,
+    num_vars: usize,
+    num_meas: usize,
+    nnz_a: usize,
+    num_reg_edges: usize,
+    best_energy: f64,
+    best_data_energy: f64,
+    best_reg_energy: f64,
+    best_linear_energy: f64,
+    best_rel_residual: f64,
+    load_s: f64,
+    wall_s: f64,
+    dynamics_s: f64,
+    rgcx_s: f64,
+    quench_s: f64,
+    rgcx_passes: usize,
+    rgcx_stats: FactorizedRgcxStats,
+    quench_flips: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    best_spins: Option<String>,
+}
+
 fn format_alpha_deg(alpha_deg: f64) -> String {
     if alpha_deg.abs() >= 0.01 {
         format!("{:.2}deg", alpha_deg)
@@ -201,6 +285,7 @@ fn run() -> Result<(), String> {
             let SolveArgs {
                 path,
                 kernel,
+                s3_retraction,
                 no_certify,
                 no_warm_start,
                 replicas,
@@ -229,6 +314,126 @@ fn run() -> Result<(), String> {
             let coloring = VertexColoring::compute(&graph);
             let profile = GraphProfile::analyze(&graph, &coloring);
             let mut cfg = SolveConfig::auto_for(&profile, !no_certify);
+
+            let lower_kernel = kernel.to_ascii_lowercase();
+            if matches!(lower_kernel.as_str(), "s3-f32" | "s3-cayley" | "s3-fast") {
+                let retraction = S3RetractionMode::parse(&s3_retraction)?;
+                let ps = PairSchedule::parse(&pair_schedule)?;
+                let n_cores = cores.unwrap_or_else(num_cpus::get).max(1);
+                let r_eff = replicas.unwrap_or(48);
+                let s_eff = sweeps.unwrap_or(cfg.sweeps);
+                let s0_eff = warmup.unwrap_or(cfg.warmup_sweeps);
+                let k_eff = match interval {
+                    Some(0) => 1,
+                    Some(v) => v,
+                    None => cfg.interval,
+                };
+                let no_rgcx_eff = no_rgcx || interval == Some(0);
+                let alpha_eff = alpha.unwrap_or(cfg.alpha_deg);
+                let t_batch = Instant::now();
+                let mut best_cut = i64::MIN;
+                let mut best_ising = i64::MAX;
+                let mut best_bits: Vec<u64> = Vec::new();
+                let mut sum_cut = 0i128;
+                let mut min_cut = i64::MAX;
+                let mut hits = 0usize;
+                let mut trial_outputs = Vec::with_capacity(trials.max(1));
+                for t in 0..trials.max(1) {
+                    let t_seed = seed.wrapping_add((t as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                    let fcfg = S3FastConfig {
+                        replicas: r_eff,
+                        sweeps: s_eff,
+                        warmup_sweeps: s0_eff,
+                        interval: k_eff,
+                        alpha_deg: alpha_eff,
+                        retraction,
+                        no_rgcx: no_rgcx_eff,
+                        pair_schedule: ps,
+                        s3_random_cuts: cfg.s3_random_cuts,
+                        seed: t_seed,
+                        cores: n_cores,
+                    };
+                    let res = solve_s3_f32_w8(&graph, &coloring, &fcfg)?;
+                    if res.best_cut > best_cut {
+                        best_cut = res.best_cut;
+                        best_ising = res.best_ising_energy;
+                        best_bits.clone_from(&res.best_bits);
+                    }
+                    if res.best_cut < min_cut {
+                        min_cut = res.best_cut;
+                    }
+                    sum_cut += i128::from(res.best_cut);
+                    if let Some(tgt) = target {
+                        if res.best_cut >= tgt {
+                            hits += 1;
+                        }
+                    }
+                    trial_outputs.push(res);
+                }
+                let batch_s = t_batch.elapsed().as_secs_f64();
+                let mean_cut = (sum_cut as f64) / (trial_outputs.len() as f64);
+                let mean_trial_s = trial_outputs.iter().map(|r| r.wall_s).sum::<f64>()
+                    / (trial_outputs.len() as f64);
+                let sched_label = if no_rgcx_eff { "none" } else { ps.as_str() };
+                println!(
+                    "graph={} N={} M={} colors={} kernel=s3-f32({}) R={} k={} s0={} alpha={} sched={}",
+                    path.display(),
+                    profile.num_nodes,
+                    profile.num_edges,
+                    profile.vertex_colors,
+                    retraction.as_str(),
+                    r_eff,
+                    k_eff,
+                    s0_eff,
+                    format_alpha_deg(alpha_eff),
+                    sched_label,
+                );
+                println!(
+                    "hits={}/{} best={} ising_E={} mean={:.2} min={} mean_trial_s={:.4} batch_s={:.4}",
+                    hits,
+                    trial_outputs.len(),
+                    best_cut,
+                    best_ising,
+                    mean_cut,
+                    min_cut,
+                    mean_trial_s,
+                    batch_s,
+                );
+                if let Some(out_path) = json_out {
+                    if let Some(parent) = out_path.parent() {
+                        if !parent.as_os_str().is_empty() {
+                            fs::create_dir_all(parent).map_err(|e| {
+                                format!("failed to create dir '{}': {}", parent.display(), e)
+                            })?;
+                        }
+                    }
+                    let spins_str = if emit_spins && !best_bits.is_empty() {
+                        Some(bits_to_spin_string(&best_bits, graph.num_nodes()))
+                    } else {
+                        None
+                    };
+                    let report = serde_json::json!({
+                        "executed_kernel": format!("s3-f32-{}", retraction.as_str()),
+                        "replicas": r_eff,
+                        "sweeps": s_eff,
+                        "best_cut": best_cut,
+                        "best_ising_energy": best_ising,
+                        "mean_cut": mean_cut,
+                        "min_cut": min_cut,
+                        "hits": hits,
+                        "trials": trial_outputs.len(),
+                        "mean_trial_wall_s": mean_trial_s,
+                        "batch_wall_s": batch_s,
+                        "best_spins": spins_str,
+                        "trial_results": trial_outputs,
+                    });
+                    let body = serde_json::to_string_pretty(&report)
+                        .map_err(|e| format!("failed to serialize s3-f32 report: {}", e))?;
+                    fs::write(&out_path, body)
+                        .map_err(|e| format!("failed to write '{}': {}", out_path.display(), e))?;
+                }
+                return Ok(());
+            }
 
             if let Some(explicit_k) = KernelKind::parse_explicit(&kernel)? {
                 cfg.kernel = explicit_k;
@@ -661,6 +866,126 @@ fn run() -> Result<(), String> {
                 }
                 let body = serde_json::to_string_pretty(&out)
                     .map_err(|e| format!("failed to serialize torus-cert output: {}", e))?;
+                fs::write(&out_path, body)
+                    .map_err(|e| format!("failed to write '{}': {}", out_path.display(), e))?;
+            }
+            Ok(())
+        }
+        Commands::Factorized(args) => {
+            let FactorizedArgs {
+                path,
+                kernel,
+                replicas,
+                sweeps,
+                warmup,
+                interval,
+                alpha,
+                exact_f64,
+                temperature,
+                temp_final,
+                quench,
+                no_rgcx,
+                pair_schedule,
+                time_limit,
+                seed,
+                cores,
+                emit_spins,
+                json_out,
+            } = *args;
+            let k = FactorizedKernel::parse(&kernel)?;
+            let ps = PairSchedule::parse(&pair_schedule)?;
+            let n_cores = cores.unwrap_or_else(num_cpus::get).max(1);
+            let t_load = Instant::now();
+            let model = FactorizedIsing::load_plf_file(&path)?;
+            let load_s = t_load.elapsed().as_secs_f64();
+
+            let cfg = FactorizedSolveConfig {
+                kernel: k,
+                replicas,
+                sweeps,
+                warmup,
+                interval: if interval == 0 { 1 } else { interval },
+                alpha_deg: alpha,
+                temperature,
+                temp_final,
+                quench,
+                no_rgcx: no_rgcx || interval == 0,
+                pair_schedule: ps,
+                time_limit_s: time_limit,
+                seed,
+                cores: n_cores,
+                exact_f64,
+            };
+            let res = solve_factorized(&model, &cfg)?;
+            let spins = if emit_spins {
+                Some(format_binary_spins(&res.best_x))
+            } else {
+                None
+            };
+            println!(
+                "factorized={} N={} M={} nnz={} reg_edges={} R={} sweeps={} rgcx={} quench={} best_E={:.6} data_E={:.6} reg_E={:.6} rel_res={:.5} wall_s={:.4} (dyn={:.4} rgcx={:.4} q={:.4}) exchanged={}/{}",
+                res.kernel.as_str(),
+                res.num_vars,
+                res.num_meas,
+                res.nnz_a,
+                res.num_reg_edges,
+                res.replicas,
+                res.sweeps_executed,
+                res.rgcx_enabled,
+                res.quench,
+                res.best_energy,
+                res.best_data_energy,
+                res.best_reg_energy,
+                res.best_rel_residual,
+                res.wall_s,
+                res.dynamics_s,
+                res.rgcx_s,
+                res.quench_s,
+                res.rgcx_stats.exchanged_clusters,
+                res.rgcx_stats.total_clusters,
+            );
+            if let Some(out_path) = json_out {
+                if let Some(parent) = out_path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        fs::create_dir_all(parent).map_err(|e| {
+                            format!("failed to create dir '{}': {}", parent.display(), e)
+                        })?;
+                    }
+                }
+                let out = FactorizedCliOutput {
+                    kernel: res.kernel,
+                    replicas: res.replicas,
+                    sweeps_executed: res.sweeps_executed,
+                    rgcx_enabled: res.rgcx_enabled,
+                    pair_schedule: res.pair_schedule,
+                    quench: res.quench,
+                    seed: res.seed,
+                    cores: res.cores,
+                    alpha_deg_used: res.alpha_deg_used,
+                    f32_simd_used: res.f32_simd_used,
+                    temp_init_used: res.temp_init_used,
+                    temp_final_used: res.temp_final_used,
+                    num_vars: res.num_vars,
+                    num_meas: res.num_meas,
+                    nnz_a: res.nnz_a,
+                    num_reg_edges: res.num_reg_edges,
+                    best_energy: res.best_energy,
+                    best_data_energy: res.best_data_energy,
+                    best_reg_energy: res.best_reg_energy,
+                    best_linear_energy: res.best_linear_energy,
+                    best_rel_residual: res.best_rel_residual,
+                    load_s,
+                    wall_s: res.wall_s,
+                    dynamics_s: res.dynamics_s,
+                    rgcx_s: res.rgcx_s,
+                    quench_s: res.quench_s,
+                    rgcx_passes: res.rgcx_passes,
+                    rgcx_stats: res.rgcx_stats,
+                    quench_flips: res.quench_flips,
+                    best_spins: spins,
+                };
+                let body = serde_json::to_string_pretty(&out)
+                    .map_err(|e| format!("failed to serialize factorized output: {}", e))?;
                 fs::write(&out_path, body)
                     .map_err(|e| format!("failed to write '{}': {}", out_path.display(), e))?;
             }

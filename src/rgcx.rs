@@ -498,23 +498,23 @@ pub fn build_butterfly_rounds(r: usize, coarse_to_fine: bool) -> Vec<Vec<(usize,
     rounds
 }
 
-struct ScratchPool<T> {
+pub(crate) struct ScratchPool<T> {
     items: Mutex<Vec<T>>,
 }
 
-struct ScratchGuard<'a, T> {
+pub(crate) struct ScratchGuard<'a, T> {
     pool: &'a ScratchPool<T>,
     item: Option<T>,
 }
 
 impl<T> ScratchPool<T> {
-    fn new(items: Vec<T>) -> Self {
+    pub(crate) fn new(items: Vec<T>) -> Self {
         Self {
             items: Mutex::new(items),
         }
     }
 
-    fn checkout(&self, fallback: impl FnOnce() -> T) -> ScratchGuard<'_, T> {
+    pub(crate) fn checkout(&self, fallback: impl FnOnce() -> T) -> ScratchGuard<'_, T> {
         let item = self
             .items
             .lock()
@@ -527,7 +527,7 @@ impl<T> ScratchPool<T> {
         }
     }
 
-    fn into_inner(self) -> Vec<T> {
+    pub(crate) fn into_inner(self) -> Vec<T> {
         self.items
             .into_inner()
             .unwrap_or_else(|e| e.into_inner())
