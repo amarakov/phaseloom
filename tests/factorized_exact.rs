@@ -1453,13 +1453,28 @@ fn pair_flip_delta_and_apply_pair_flip_match_exact_energy() {
 }
 
 #[test]
-fn factorized_f32_w8_local_field_unit_norm_and_descent_parity() {
+fn factorized_f32_w8_fixed_potential_gradient_unit_norm_and_monotone_descent() {
     let model = build_random_factorized(50, 6, 7, 0.9, 0.55, 2027);
     assert!(model.f32_ready());
-    let explicit = model.to_explicit_ising_qubo();
     let n = model.num_vars();
     let m = model.num_meas();
     let mut rng = ChaCha8Rng::seed_from_u64(8080);
+
+    let diag_offset = 0.125 * model.mu() * model.mu() * model.col_norm_sq().iter().sum::<f64>();
+    for _ in 0..10 {
+        let x: Vec<u8> = (0..n).map(|_| u8::from(rng.random::<bool>())).collect();
+        let e_bin = model.eval_binary(&x);
+        let u_bin: Vec<[f64; 2]> = x
+            .iter()
+            .map(|&b| [if b != 0 { 1.0 } else { -1.0 }, 0.0])
+            .collect();
+        let q_bin: Vec<[f64; 4]> = x
+            .iter()
+            .map(|&b| [if b != 0 { 1.0 } else { -1.0 }, 0.0, 0.0, 0.0])
+            .collect();
+        assert!((model.eval_fixed_potential_s1(&u_bin) + diag_offset - e_bin).abs() < 1e-10);
+        assert!((model.eval_fixed_potential_s3(&q_bin) + diag_offset - e_bin).abs() < 1e-10);
+    }
 
     let mut u_lanes: Vec<Vec<[f64; 2]>> = (0..8)
         .map(|_| {
@@ -1472,78 +1487,93 @@ fn factorized_f32_w8_local_field_unit_norm_and_descent_parity() {
                 .collect()
         })
         .collect();
+
+    let ray_s1_0 = model.compute_ray_residual_s1(&u_lanes[0]);
+    let eps_fd = 1e-6_f64;
+    for i in 0..n.min(8) {
+        let f_ana = model.local_field_fixed_s1(&u_lanes[0], &ray_s1_0, i);
+        for (c, &fa) in f_ana.iter().enumerate() {
+            let mut u_plus = u_lanes[0].clone();
+            let mut u_minus = u_lanes[0].clone();
+            u_plus[i][c] += eps_fd;
+            u_minus[i][c] -= eps_fd;
+            let fd = -(model.eval_fixed_potential_s1(&u_plus)
+                - model.eval_fixed_potential_s1(&u_minus))
+                / (2.0 * eps_fd);
+            let scale = fa.abs().max(1.0);
+            assert!(
+                (fa - fd).abs() < 1e-5 * scale,
+                "S1 fixed potential grad mismatch i={} c={}: ana={} fd={}",
+                i,
+                c,
+                fa,
+                fd
+            );
+        }
+    }
+
     let mut b_s1 = FactorizedBatchS1F32::new(n, m, 8, 9001);
     {
         let refs: Vec<&[[f64; 2]]> = u_lanes.iter().map(|v| v.as_slice()).collect();
         b_s1.pack_from_slices(&model, &refs);
     }
-    let gamma_test = 0.35_f32;
+    let ray_s1_all: Vec<Vec<[f64; 2]>> = u_lanes
+        .iter()
+        .map(|u| model.compute_ray_residual_s1(u))
+        .collect();
     for i in 0..n {
-        let f_simd0 = b_s1.local_field_lanes(&model, i, 0.0);
-        let f_simd_g = b_s1.local_field_lanes(&model, i, gamma_test);
+        let f_simd = b_s1.local_field_lanes(&model, i);
         for l in 0..8 {
-            let f_ex = explicit.local_field_s1(&u_lanes[l], i);
+            let f_ex = model.local_field_fixed_s1(&u_lanes[l], &ray_s1_all[l], i);
             let scale = f_ex[0].abs().max(f_ex[1].abs()).max(1.0);
             for (c, &ex_c) in f_ex.iter().enumerate() {
-                let err = (f64::from(f_simd0[l][c]) - ex_c).abs();
+                let err = (f64::from(f_simd[l][c]) - ex_c).abs();
                 assert!(
                     err < 1e-4 * scale,
                     "S1 W8 local field mismatch i={} l={} c={}: simd={} ex={} err={}",
                     i,
                     l,
                     c,
-                    f_simd0[l][c],
+                    f_simd[l][c],
                     ex_c,
                     err
                 );
             }
-            let expected_g0 = f_ex[0] + f64::from(gamma_test) * u_lanes[l][i][0];
-            let err_g = (f64::from(f_simd_g[l][0]) - expected_g0).abs();
-            assert!(
-                err_g < 1e-4 * scale.max(expected_g0.abs()),
-                "S1 W8 pole-pin field shift mismatch i={} l={}: err={}",
-                i,
-                l,
-                err_g
-            );
         }
     }
 
-    let eval_s1_cont = |u: &[[f64; 2]]| -> f64 {
-        let mut e = explicit.const_offset;
-        for &(a, b, w) in &explicit.edges {
-            let ua = u[a as usize];
-            let ub = u[b as usize];
-            e += w * (ua[0] * ub[0] + ua[1] * ub[1]);
+    let mut prev_e_s1: Vec<f64> = u_lanes
+        .iter()
+        .map(|u| model.eval_fixed_potential_s1(u))
+        .collect();
+    for sw in 0..17 {
+        b_s1.step_sweeps(&model, 1, 20.0_f64.to_radians());
+        {
+            let mut refs: Vec<&mut [[f64; 2]]> =
+                u_lanes.iter_mut().map(|v| v.as_mut_slice()).collect();
+            b_s1.unpack_into_slices(&mut refs);
         }
-        for (i, &h) in explicit.fields.iter().enumerate() {
-            e -= h * u[i][0];
-        }
-        e
-    };
-    let e_s1_before: Vec<f64> = u_lanes.iter().map(|u| eval_s1_cont(u)).collect();
-    b_s1.step_sweeps(&model, 17, 0, 17, 30.0_f64.to_radians(), 0.0);
-    {
-        let mut refs: Vec<&mut [[f64; 2]]> = u_lanes.iter_mut().map(|v| v.as_mut_slice()).collect();
-        b_s1.unpack_into_slices(&mut refs);
-    }
-    for (l, lane) in u_lanes.iter().enumerate() {
-        for u in lane {
-            let nrm = u[0].hypot(u[1]);
+        for (l, lane) in u_lanes.iter().enumerate() {
+            for u in lane {
+                let nrm = u[0].hypot(u[1]);
+                assert!(
+                    (nrm - 1.0).abs() < 1e-5,
+                    "S1 W8 norm violation at sweep {}: |nrm-1|={}",
+                    sw,
+                    (nrm - 1.0).abs()
+                );
+            }
+            let e_cur = model.eval_fixed_potential_s1(lane);
             assert!(
-                (nrm - 1.0).abs() < 1e-5,
-                "S1 W8 norm violation: |nrm-1|={}",
-                (nrm - 1.0).abs()
+                e_cur <= prev_e_s1[l] + 1e-3,
+                "S1 W8 lane {} fixed potential increased at sweep {}: prev={} cur={}",
+                l,
+                sw,
+                prev_e_s1[l],
+                e_cur
             );
+            prev_e_s1[l] = e_cur;
         }
-        let e_after = eval_s1_cont(lane);
-        assert!(
-            e_after < e_s1_before[l],
-            "S1 W8 lane {} did not descend: before={} after={}",
-            l,
-            e_s1_before[l],
-            e_after
-        );
     }
 
     let mut q_lanes: Vec<Vec<[f64; 4]>> = (0..8)
@@ -1562,89 +1592,98 @@ fn factorized_f32_w8_local_field_unit_norm_and_descent_parity() {
                 .collect()
         })
         .collect();
+
+    let ray_s3_0 = model.compute_ray_residual_s3(&q_lanes[0]);
+    for i in 0..n.min(8) {
+        let f_ana = model.local_field_fixed_s3(&q_lanes[0], &ray_s3_0, i);
+        for (c, &fa) in f_ana.iter().enumerate() {
+            let mut q_plus = q_lanes[0].clone();
+            let mut q_minus = q_lanes[0].clone();
+            q_plus[i][c] += eps_fd;
+            q_minus[i][c] -= eps_fd;
+            let fd = -(model.eval_fixed_potential_s3(&q_plus)
+                - model.eval_fixed_potential_s3(&q_minus))
+                / (2.0 * eps_fd);
+            let scale = fa.abs().max(1.0);
+            assert!(
+                (fa - fd).abs() < 1e-5 * scale,
+                "S3 fixed potential grad mismatch i={} c={}: ana={} fd={}",
+                i,
+                c,
+                fa,
+                fd
+            );
+        }
+    }
+
     let mut b_s3 = FactorizedBatchS3F32::new(n, m, 8, 9002);
     {
         let refs: Vec<&[[f64; 4]]> = q_lanes.iter().map(|v| v.as_slice()).collect();
         b_s3.pack_from_slices(&model, &refs);
     }
+    let ray_s3_all: Vec<Vec<[f64; 4]>> = q_lanes
+        .iter()
+        .map(|q| model.compute_ray_residual_s3(q))
+        .collect();
     for i in 0..n {
-        let f_simd0 = b_s3.local_field_lanes(&model, i, 0.0);
-        let f_simd_g = b_s3.local_field_lanes(&model, i, gamma_test);
+        let f_simd = b_s3.local_field_lanes(&model, i);
         for l in 0..8 {
-            let f_ex = explicit.local_field_s3(&q_lanes[l], i);
-            let scale = f_ex
-                .iter()
-                .map(|v| v.abs())
-                .fold(1.0_f64, f64::max);
+            let f_ex = model.local_field_fixed_s3(&q_lanes[l], &ray_s3_all[l], i);
+            let scale = f_ex.iter().map(|v| v.abs()).fold(1.0_f64, f64::max);
             for (c, &ex_c) in f_ex.iter().enumerate() {
-                let err = (f64::from(f_simd0[l][c]) - ex_c).abs();
+                let err = (f64::from(f_simd[l][c]) - ex_c).abs();
                 assert!(
                     err < 1e-4 * scale,
                     "S3 W8 local field mismatch i={} l={} c={}: simd={} ex={} err={}",
                     i,
                     l,
                     c,
-                    f_simd0[l][c],
+                    f_simd[l][c],
                     ex_c,
                     err
                 );
             }
-            let expected_g0 = f_ex[0] + f64::from(gamma_test) * q_lanes[l][i][0];
-            let err_g = (f64::from(f_simd_g[l][0]) - expected_g0).abs();
-            assert!(err_g < 1e-4 * scale.max(expected_g0.abs()));
         }
     }
 
-    let eval_s3_cont = |q: &[[f64; 4]]| -> f64 {
-        let mut e = explicit.const_offset;
-        for &(a, b, w) in &explicit.edges {
-            let qa = q[a as usize];
-            let qb = q[b as usize];
-            e += w * (qa[0] * qb[0] + qa[1] * qb[1] + qa[2] * qb[2] + qa[3] * qb[3]);
+    let mut prev_e_s3: Vec<f64> = q_lanes
+        .iter()
+        .map(|q| model.eval_fixed_potential_s3(q))
+        .collect();
+    for sw in 0..17 {
+        b_s3.step_sweeps(&model, 1, 20.0_f64.to_radians());
+        {
+            let mut refs: Vec<&mut [[f64; 4]]> =
+                q_lanes.iter_mut().map(|v| v.as_mut_slice()).collect();
+            b_s3.unpack_into_slices(&mut refs);
         }
-        for (i, &h) in explicit.fields.iter().enumerate() {
-            e -= h * q[i][0];
-        }
-        e
-    };
-    let e_s3_before: Vec<f64> = q_lanes.iter().map(|q| eval_s3_cont(q)).collect();
-    b_s3.step_sweeps(&model, 17, 0, 17, 30.0_f64.to_radians(), 0.0);
-    {
-        let mut refs: Vec<&mut [[f64; 4]]> = q_lanes.iter_mut().map(|v| v.as_mut_slice()).collect();
-        b_s3.unpack_into_slices(&mut refs);
-    }
-    for (l, lane) in q_lanes.iter().enumerate() {
-        for q in lane {
-            let nrm = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
+        for (l, lane) in q_lanes.iter().enumerate() {
+            for q in lane {
+                let nrm = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
+                assert!(
+                    (nrm - 1.0).abs() < 1e-5,
+                    "S3 W8 norm violation at sweep {}: |nrm-1|={}",
+                    sw,
+                    (nrm - 1.0).abs()
+                );
+            }
+            let e_cur = model.eval_fixed_potential_s3(lane);
             assert!(
-                (nrm - 1.0).abs() < 1e-5,
-                "S3 W8 norm violation: |nrm-1|={}",
-                (nrm - 1.0).abs()
+                e_cur <= prev_e_s3[l] + 1e-3,
+                "S3 W8 lane {} fixed potential increased at sweep {}: prev={} cur={}",
+                l,
+                sw,
+                prev_e_s3[l],
+                e_cur
             );
+            prev_e_s3[l] = e_cur;
         }
-        let e_after = eval_s3_cont(lane);
-        assert!(
-            e_after < e_s3_before[l],
-            "S3 W8 lane {} did not descend: before={} after={}",
-            l,
-            e_s3_before[l],
-            e_after
-        );
     }
 }
 
 #[test]
-fn factorized_f32_w8_and_exact_f64_determinism_across_cores_and_pole_pin_validation() {
+fn factorized_f32_w8_and_exact_f64_determinism_across_cores() {
     let model = build_random_factorized(45, 5, 6, 0.8, 0.4, 5150);
-
-    for bad_pin in [-0.1, f64::NAN, f64::INFINITY] {
-        let cfg_bad = FactorizedSolveConfig {
-            kernel: FactorizedKernel::S1,
-            pole_pin: bad_pin,
-            ..Default::default()
-        };
-        assert!(solve_factorized(&model, &cfg_bad).is_err());
-    }
 
     for kernel in [FactorizedKernel::S1, FactorizedKernel::S3] {
         for (replicas, exact_f64) in [(16usize, false), (10usize, false), (8usize, true)] {
@@ -1659,7 +1698,6 @@ fn factorized_f32_w8_and_exact_f64_determinism_across_cores_and_pole_pin_validat
                 pair_schedule: PairSchedule::Butterfly2,
                 seed: 123,
                 cores: 1,
-                pole_pin: 0.25,
                 exact_f64,
                 ..Default::default()
             };
@@ -1680,27 +1718,35 @@ fn factorized_f32_w8_and_exact_f64_determinism_across_cores_and_pole_pin_validat
 }
 
 #[test]
-fn factorized_pole_pinning_homotopy_drives_spins_away_from_equator() {
+fn factorized_fixed_transverse_potential_eliminates_equatorial_null_space() {
     let n = 32usize;
-    let mut reg_edges = Vec::new();
+    let m = 4usize;
+    let mut col_offsets = Vec::with_capacity(n + 1);
+    let mut row_idx = Vec::with_capacity(n);
+    let mut values = Vec::with_capacity(n);
+    col_offsets.push(0u32);
     for i in 0..n {
-        reg_edges.push((i as u32, ((i + 1) % n) as u32, 0.5));
+        row_idx.push((i % m) as u32);
+        values.push(1.0_f64);
+        col_offsets.push(row_idx.len() as u32);
     }
+    let mu = 1.0_f64;
+    let b = vec![0.5 * mu * ((n / m) as f64); m];
     let model = FactorizedIsing::new(
-        1,
+        m,
         n,
-        vec![0u32; n + 1],
+        col_offsets,
+        row_idx,
+        values,
+        b,
+        mu,
         Vec::new(),
-        Vec::new(),
-        vec![0.0],
-        1.0,
-        reg_edges,
         Vec::new(),
     )
-    .expect("zero-field ring model");
+    .expect("underdetermined null-space model");
 
     let mut rng = ChaCha8Rng::seed_from_u64(7777);
-    let init_s1: Vec<Vec<[f64; 2]>> = (0..8)
+    let mut u_lanes: Vec<Vec<[f64; 2]>> = (0..8)
         .map(|_| {
             (0..n)
                 .map(|_| {
@@ -1711,44 +1757,36 @@ fn factorized_pole_pinning_homotopy_drives_spins_away_from_equator() {
                 .collect()
         })
         .collect();
-
-    let mut b_s1_off = FactorizedBatchS1F32::new(n, 1, 8, 1234);
-    let mut b_s1_on = FactorizedBatchS1F32::new(n, 1, 8, 1234);
-    {
-        let refs: Vec<&[[f64; 2]]> = init_s1.iter().map(|v| v.as_slice()).collect();
-        b_s1_off.pack_from_slices(&model, &refs);
-        b_s1_on.pack_from_slices(&model, &refs);
-    }
-    b_s1_off.step_sweeps(&model, 32, 0, 32, 25.0_f64.to_radians(), 0.0);
-    b_s1_on.step_sweeps(&model, 32, 0, 32, 25.0_f64.to_radians(), 1.5);
-
-    let mut out_off = vec![vec![[0.0_f64; 2]; n]; 8];
-    let mut out_on = vec![vec![[0.0_f64; 2]; n]; 8];
-    {
-        let mut r_off: Vec<&mut [[f64; 2]]> =
-            out_off.iter_mut().map(|v| v.as_mut_slice()).collect();
-        let mut r_on: Vec<&mut [[f64; 2]]> = out_on.iter_mut().map(|v| v.as_mut_slice()).collect();
-        b_s1_off.unpack_into_slices(&mut r_off);
-        b_s1_on.unpack_into_slices(&mut r_on);
-    }
-    let mean_abs_off: f64 = out_off
+    let init_mean_u0: f64 = u_lanes
         .iter()
         .flat_map(|lane| lane.iter().map(|u| u[0].abs()))
         .sum::<f64>()
         / ((8 * n) as f64);
-    let mean_abs_on: f64 = out_on
+    assert!(init_mean_u0 < 0.15);
+
+    let mut b_s1 = FactorizedBatchS1F32::new(n, m, 8, 1234);
+    {
+        let refs: Vec<&[[f64; 2]]> = u_lanes.iter().map(|v| v.as_slice()).collect();
+        b_s1.pack_from_slices(&model, &refs);
+    }
+    b_s1.step_sweeps(&model, 64, 30.0_f64.to_radians());
+    {
+        let mut refs: Vec<&mut [[f64; 2]]> = u_lanes.iter_mut().map(|v| v.as_mut_slice()).collect();
+        b_s1.unpack_into_slices(&mut refs);
+    }
+    let final_mean_u0: f64 = u_lanes
         .iter()
         .flat_map(|lane| lane.iter().map(|u| u[0].abs()))
         .sum::<f64>()
         / ((8 * n) as f64);
     assert!(
-        mean_abs_on > mean_abs_off + 0.3 && mean_abs_on > 0.9,
-        "S1 pole pinning did not pull spins to poles: off={:.4} on={:.4}",
-        mean_abs_off,
-        mean_abs_on
+        final_mean_u0 > 0.9,
+        "S1 fixed potential did not leave equatorial null space: init={:.4} final={:.4}",
+        init_mean_u0,
+        final_mean_u0
     );
 
-    let init_s3: Vec<Vec<[f64; 4]>> = (0..8)
+    let mut q_lanes: Vec<Vec<[f64; 4]>> = (0..8)
         .map(|_| {
             (0..n)
                 .map(|_| {
@@ -1762,38 +1800,32 @@ fn factorized_pole_pinning_homotopy_drives_spins_away_from_equator() {
                 .collect()
         })
         .collect();
-    let mut b_s3_off = FactorizedBatchS3F32::new(n, 1, 8, 5678);
-    let mut b_s3_on = FactorizedBatchS3F32::new(n, 1, 8, 5678);
-    {
-        let refs: Vec<&[[f64; 4]]> = init_s3.iter().map(|v| v.as_slice()).collect();
-        b_s3_off.pack_from_slices(&model, &refs);
-        b_s3_on.pack_from_slices(&model, &refs);
-    }
-    b_s3_off.step_sweeps(&model, 32, 0, 32, 25.0_f64.to_radians(), 0.0);
-    b_s3_on.step_sweeps(&model, 32, 0, 32, 25.0_f64.to_radians(), 1.5);
-
-    let mut q_off = vec![vec![[0.0_f64; 4]; n]; 8];
-    let mut q_on = vec![vec![[0.0_f64; 4]; n]; 8];
-    {
-        let mut r_off: Vec<&mut [[f64; 4]]> = q_off.iter_mut().map(|v| v.as_mut_slice()).collect();
-        let mut r_on: Vec<&mut [[f64; 4]]> = q_on.iter_mut().map(|v| v.as_mut_slice()).collect();
-        b_s3_off.unpack_into_slices(&mut r_off);
-        b_s3_on.unpack_into_slices(&mut r_on);
-    }
-    let q_mean_off: f64 = q_off
+    let init_mean_q0: f64 = q_lanes
         .iter()
         .flat_map(|lane| lane.iter().map(|q| q[0].abs()))
         .sum::<f64>()
         / ((8 * n) as f64);
-    let q_mean_on: f64 = q_on
+    assert!(init_mean_q0 < 0.15);
+
+    let mut b_s3 = FactorizedBatchS3F32::new(n, m, 8, 5678);
+    {
+        let refs: Vec<&[[f64; 4]]> = q_lanes.iter().map(|v| v.as_slice()).collect();
+        b_s3.pack_from_slices(&model, &refs);
+    }
+    b_s3.step_sweeps(&model, 64, 30.0_f64.to_radians());
+    {
+        let mut refs: Vec<&mut [[f64; 4]]> = q_lanes.iter_mut().map(|v| v.as_mut_slice()).collect();
+        b_s3.unpack_into_slices(&mut refs);
+    }
+    let final_mean_q0: f64 = q_lanes
         .iter()
         .flat_map(|lane| lane.iter().map(|q| q[0].abs()))
         .sum::<f64>()
         / ((8 * n) as f64);
     assert!(
-        q_mean_on > q_mean_off + 0.3 && q_mean_on > 0.9,
-        "S3 pole pinning did not pull spins to poles: off={:.4} on={:.4}",
-        q_mean_off,
-        q_mean_on
+        final_mean_q0 > 0.9,
+        "S3 fixed potential did not leave equatorial null space: init={:.4} final={:.4}",
+        init_mean_q0,
+        final_mean_q0
     );
 }

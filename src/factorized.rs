@@ -12,7 +12,6 @@ use std::time::Instant;
 pub const PLF_MAGIC: &[u8; 8] = b"PLFACT01";
 const REFRESH_PERIOD: usize = 16;
 const F32_REFRESH_PERIOD: usize = 8;
-const DEFAULT_POLE_PIN: f64 = 0.15;
 const MAX_PLF_ELEMS: u64 = 1_000_000_000;
 
 #[cfg(target_arch = "aarch64")]
@@ -1377,6 +1376,82 @@ impl FactorizedIsing {
         [f0, f1]
     }
 
+    #[inline]
+    pub fn local_field_fixed_s1(
+        &self,
+        u: &[[f64; 2]],
+        ray_res: &[[f64; 2]],
+        i: usize,
+    ) -> [f64; 2] {
+        let lo = self.col_offsets[i] as usize;
+        let hi = self.col_offsets[i + 1] as usize;
+        let mut dot0 = 0.0_f64;
+        let mut dot1 = 0.0_f64;
+        for idx in lo..hi {
+            let m = self.row_idx[idx] as usize;
+            let a = self.values[idx];
+            let rm = ray_res[m];
+            dot0 = a.mul_add(rm[0], dot0);
+            dot1 = a.mul_add(rm[1], dot1);
+        }
+        let coeff = -0.25 * self.mu * self.mu;
+        let di = self.col_norm_sq[i];
+        let ui = u[i];
+        let mut f0 = coeff * (dot0 - di * ui[0]) + self.ising_field[i];
+        let mut f1 = coeff * dot1;
+        let rlo = self.reg_offsets[i] as usize;
+        let rhi = self.reg_offsets[i + 1] as usize;
+        for e in rlo..rhi {
+            let j = self.reg_nbr[e] as usize;
+            let w_half = 0.5 * self.reg_w[e];
+            let uj = u[j];
+            f0 = w_half.mul_add(uj[0], f0);
+            f1 = w_half.mul_add(uj[1], f1);
+        }
+        [f0, f1]
+    }
+
+    pub fn eval_fixed_potential_s1(&self, u: &[[f64; 2]]) -> f64 {
+        assert_eq!(u.len(), self.num_vars);
+        let mut r0 = Vec::with_capacity(self.num_meas);
+        for &bm in &self.b {
+            r0.push(-bm);
+        }
+        let mut r1 = vec![0.0_f64; self.num_meas];
+        let mu = self.mu;
+        let mut diag_u0_sq = 0.0_f64;
+        let mut lin = 0.0_f64;
+        for (i, ui) in u.iter().enumerate() {
+            let x0 = 0.5 * (1.0 + ui[0]);
+            let mu_x0 = mu * x0;
+            let u1 = ui[1];
+            diag_u0_sq = self.col_norm_sq[i].mul_add(ui[0] * ui[0], diag_u0_sq);
+            lin = self.linear[i].mul_add(x0, lin);
+            let lo = self.col_offsets[i] as usize;
+            let hi = self.col_offsets[i + 1] as usize;
+            for idx in lo..hi {
+                let m = self.row_idx[idx] as usize;
+                let a = self.values[idx];
+                r0[m] = a.mul_add(mu_x0, r0[m]);
+                r1[m] = a.mul_add(u1, r1[m]);
+            }
+        }
+        let mut r0_sq = 0.0_f64;
+        let mut r1_sq = 0.0_f64;
+        for (&a, &b) in r0.iter().zip(r1.iter()) {
+            r0_sq = a.mul_add(a, r0_sq);
+            r1_sq = b.mul_add(b, r1_sq);
+        }
+        let mut reg = 0.0_f64;
+        for &(a, b, w) in &self.reg_edges {
+            let ua = u[a as usize];
+            let ub = u[b as usize];
+            let dot = ua[0].mul_add(ub[0], ua[1] * ub[1]);
+            reg += 0.5 * w * (1.0 - dot);
+        }
+        0.5 * r0_sq - 0.125 * mu * mu * diag_u0_sq + 0.125 * mu * mu * r1_sq + reg + lin
+    }
+
     pub fn compute_ray_residual_s3(&self, q: &[[f64; 4]]) -> Vec<[f64; 4]> {
         assert_eq!(q.len(), self.num_vars);
         let mut ray_res = vec![[0.0_f64; 4]; self.num_meas];
@@ -1448,6 +1523,94 @@ impl FactorizedIsing {
             f3 = w_half.mul_add(qj[3], f3);
         }
         [f0, f1, f2, f3]
+    }
+
+    #[inline]
+    pub fn local_field_fixed_s3(
+        &self,
+        q: &[[f64; 4]],
+        ray_res: &[[f64; 4]],
+        i: usize,
+    ) -> [f64; 4] {
+        let lo = self.col_offsets[i] as usize;
+        let hi = self.col_offsets[i + 1] as usize;
+        let mut d0 = 0.0_f64;
+        let mut d1 = 0.0_f64;
+        let mut d2 = 0.0_f64;
+        let mut d3 = 0.0_f64;
+        for idx in lo..hi {
+            let m = self.row_idx[idx] as usize;
+            let a = self.values[idx];
+            let rm = ray_res[m];
+            d0 = a.mul_add(rm[0], d0);
+            d1 = a.mul_add(rm[1], d1);
+            d2 = a.mul_add(rm[2], d2);
+            d3 = a.mul_add(rm[3], d3);
+        }
+        let coeff = -0.25 * self.mu * self.mu;
+        let di = self.col_norm_sq[i];
+        let qi = q[i];
+        let mut f0 = coeff * (d0 - di * qi[0]) + self.ising_field[i];
+        let mut f1 = coeff * d1;
+        let mut f2 = coeff * d2;
+        let mut f3 = coeff * d3;
+        let rlo = self.reg_offsets[i] as usize;
+        let rhi = self.reg_offsets[i + 1] as usize;
+        for e in rlo..rhi {
+            let j = self.reg_nbr[e] as usize;
+            let w_half = 0.5 * self.reg_w[e];
+            let qj = q[j];
+            f0 = w_half.mul_add(qj[0], f0);
+            f1 = w_half.mul_add(qj[1], f1);
+            f2 = w_half.mul_add(qj[2], f2);
+            f3 = w_half.mul_add(qj[3], f3);
+        }
+        [f0, f1, f2, f3]
+    }
+
+    pub fn eval_fixed_potential_s3(&self, q: &[[f64; 4]]) -> f64 {
+        assert_eq!(q.len(), self.num_vars);
+        let mut r0 = Vec::with_capacity(self.num_meas);
+        for &bm in &self.b {
+            r0.push(-bm);
+        }
+        let mut r_perp = vec![[0.0_f64; 3]; self.num_meas];
+        let mu = self.mu;
+        let mut diag_q0_sq = 0.0_f64;
+        let mut lin = 0.0_f64;
+        for (i, qi) in q.iter().enumerate() {
+            let x0 = 0.5 * (1.0 + qi[0]);
+            let mu_x0 = mu * x0;
+            diag_q0_sq = self.col_norm_sq[i].mul_add(qi[0] * qi[0], diag_q0_sq);
+            lin = self.linear[i].mul_add(x0, lin);
+            let lo = self.col_offsets[i] as usize;
+            let hi = self.col_offsets[i + 1] as usize;
+            for idx in lo..hi {
+                let m = self.row_idx[idx] as usize;
+                let a = self.values[idx];
+                r0[m] = a.mul_add(mu_x0, r0[m]);
+                let rp = &mut r_perp[m];
+                rp[0] = a.mul_add(qi[1], rp[0]);
+                rp[1] = a.mul_add(qi[2], rp[1]);
+                rp[2] = a.mul_add(qi[3], rp[2]);
+            }
+        }
+        let mut r0_sq = 0.0_f64;
+        let mut rp_sq = 0.0_f64;
+        for (&a, rp) in r0.iter().zip(r_perp.iter()) {
+            r0_sq = a.mul_add(a, r0_sq);
+            rp_sq = rp[0].mul_add(rp[0], rp_sq);
+            rp_sq = rp[1].mul_add(rp[1], rp_sq);
+            rp_sq = rp[2].mul_add(rp[2], rp_sq);
+        }
+        let mut reg = 0.0_f64;
+        for &(a, b, w) in &self.reg_edges {
+            let qa = q[a as usize];
+            let qb = q[b as usize];
+            let dot = qa[0] * qb[0] + qa[1] * qb[1] + qa[2] * qb[2] + qa[3] * qb[3];
+            reg += 0.5 * w * (1.0 - dot);
+        }
+        0.5 * r0_sq - 0.125 * mu * mu * diag_q0_sq + 0.125 * mu * mu * rp_sq + reg + lin
     }
 
     pub fn eval_cluster_delta(
@@ -2141,16 +2304,7 @@ impl FactorizedReplica {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn step_s1_sweeps(
-        &mut self,
-        model: &FactorizedIsing,
-        num_sweeps: usize,
-        start_sweep: usize,
-        total_sweeps: usize,
-        alpha_rad: f64,
-        pole_pin: f64,
-    ) {
+    fn step_s1_sweeps(&mut self, model: &FactorizedIsing, num_sweeps: usize, alpha_rad: f64) {
         if let ContState::S1 {
             u,
             ray_res,
@@ -2167,14 +2321,7 @@ impl FactorizedReplica {
             }
             let alpha_eff = alpha_rad / model.field_scale.max(1e-15);
             let n = model.num_vars;
-            let denom = total_sweeps.saturating_sub(1).max(1) as f64;
             for step_pos in 0..num_sweeps {
-                let frac = if total_sweeps <= 1 {
-                    1.0
-                } else {
-                    ((start_sweep + step_pos) as f64 / denom).clamp(0.0, 1.0)
-                };
-                let gamma = pole_pin * model.field_scale * frac;
                 let len = self.order.len();
                 for i in (1..len).rev() {
                     let j = self.rng.random_range(0..=i);
@@ -2183,8 +2330,7 @@ impl FactorizedReplica {
                 for &idx_u32 in &self.order {
                     let i = idx_u32 as usize;
                     let old_u = u[i];
-                    let mut f = model.local_field_s1(u, ray_res, i);
-                    f[0] = gamma.mul_add(old_u[0], f[0]);
+                    let f = model.local_field_fixed_s1(u, ray_res, i);
                     let f_dot_u = f[0].mul_add(old_u[0], f[1] * old_u[1]);
                     let tau = old_u[0].mul_add(f[1], -old_u[1] * f[0]);
                     let abs_tau = tau.abs();
@@ -2252,16 +2398,7 @@ impl FactorizedReplica {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn step_s3_sweeps(
-        &mut self,
-        model: &FactorizedIsing,
-        num_sweeps: usize,
-        start_sweep: usize,
-        total_sweeps: usize,
-        alpha_rad: f64,
-        pole_pin: f64,
-    ) {
+    fn step_s3_sweeps(&mut self, model: &FactorizedIsing, num_sweeps: usize, alpha_rad: f64) {
         if let ContState::S3 {
             q,
             ray_res,
@@ -2278,14 +2415,7 @@ impl FactorizedReplica {
             }
             let alpha_eff = alpha_rad / model.field_scale.max(1e-15);
             let n = model.num_vars;
-            let denom = total_sweeps.saturating_sub(1).max(1) as f64;
             for step_pos in 0..num_sweeps {
-                let frac = if total_sweeps <= 1 {
-                    1.0
-                } else {
-                    ((start_sweep + step_pos) as f64 / denom).clamp(0.0, 1.0)
-                };
-                let gamma = pole_pin * model.field_scale * frac;
                 let len = self.order.len();
                 for i in (1..len).rev() {
                     let j = self.rng.random_range(0..=i);
@@ -2294,8 +2424,7 @@ impl FactorizedReplica {
                 for &idx_u32 in &self.order {
                     let i = idx_u32 as usize;
                     let old_q = q[i];
-                    let mut f = model.local_field_s3(q, ray_res, i);
-                    f[0] = gamma.mul_add(old_q[0], f[0]);
+                    let f = model.local_field_fixed_s3(q, ray_res, i);
                     let f_dot_q = f[0] * old_q[0]
                         + f[1] * old_q[1]
                         + f[2] * old_q[2]
@@ -2591,7 +2720,7 @@ impl FactorizedBatchS1F32 {
         }
     }
 
-    pub fn local_field_lanes(&self, model: &FactorizedIsing, i: usize, gamma: f32) -> [[f32; 2]; 8] {
+    pub fn local_field_lanes(&self, model: &FactorizedIsing, i: usize) -> [[f32; 2]; 8] {
         let zero = F32x8::splat(0.0);
         let coeff_v = F32x8::splat((-0.25 * model.mu * model.mu) as f32);
         let old_u = self.u[i];
@@ -2609,7 +2738,7 @@ impl FactorizedBatchS1F32 {
         let di = F32x8::splat(model.col_norm_sq_f32[i]);
         let h_i = F32x8::splat(model.ising_field_f32[i]);
         let mut f0 = h_i.fma(coeff_v, dot0.fms(di, old_u[0]));
-        let mut f1 = coeff_v.mul(dot1.fms(di, old_u[1]));
+        let mut f1 = coeff_v.mul(dot1);
         let rlo = model.reg_offsets[i] as usize;
         let rhi = model.reg_offsets[i + 1] as usize;
         for e in rlo..rhi {
@@ -2619,7 +2748,6 @@ impl FactorizedBatchS1F32 {
             f0 = f0.fma(wh, uj[0]);
             f1 = f1.fma(wh, uj[1]);
         }
-        f0 = f0.fma(F32x8::splat(gamma), old_u[0]);
         let mut out0 = [0.0_f32; 8];
         let mut out1 = [0.0_f32; 8];
         f0.store(&mut out0);
@@ -2631,15 +2759,7 @@ impl FactorizedBatchS1F32 {
         res
     }
 
-    pub fn step_sweeps(
-        &mut self,
-        model: &FactorizedIsing,
-        num_sweeps: usize,
-        start_sweep: usize,
-        total_sweeps: usize,
-        alpha_rad: f64,
-        pole_pin: f64,
-    ) {
+    pub fn step_sweeps(&mut self, model: &FactorizedIsing, num_sweeps: usize, alpha_rad: f64) {
         assert_eq!(self.u.len(), model.num_vars);
         assert_eq!(self.ray_res.len(), model.num_meas);
         if num_sweeps == 0 {
@@ -2656,16 +2776,8 @@ impl FactorizedBatchS1F32 {
         let one_v = F32x8::splat(1.0);
         let zero_v = F32x8::splat(0.0);
         let eps_sq_v = F32x8::splat(1e-12);
-        let denom = total_sweeps.saturating_sub(1).max(1) as f64;
 
         for local_sw in 0..num_sweeps {
-            let frac = if total_sweeps <= 1 {
-                1.0
-            } else {
-                ((start_sweep + local_sw) as f64 / denom).clamp(0.0, 1.0)
-            };
-            let gamma_v = F32x8::splat((pole_pin * model.field_scale * frac) as f32);
-
             let len = self.order.len();
             for i in (1..len).rev() {
                 let j = self.rng.random_range(0..=i);
@@ -2689,7 +2801,7 @@ impl FactorizedBatchS1F32 {
                 let di = F32x8::splat(model.col_norm_sq_f32[i]);
                 let h_i = F32x8::splat(model.ising_field_f32[i]);
                 let mut f0 = h_i.fma(coeff_v, dot0.fms(di, old_u[0]));
-                let mut f1 = coeff_v.mul(dot1.fms(di, old_u[1]));
+                let mut f1 = coeff_v.mul(dot1);
                 let rlo = model.reg_offsets[i] as usize;
                 let rhi = model.reg_offsets[i + 1] as usize;
                 for e in rlo..rhi {
@@ -2699,7 +2811,6 @@ impl FactorizedBatchS1F32 {
                     f0 = f0.fma(wh, uj[0]);
                     f1 = f1.fma(wh, uj[1]);
                 }
-                f0 = f0.fma(gamma_v, old_u[0]);
 
                 let f_dot_u = f0.mul(old_u[0]).fma(f1, old_u[1]);
                 let t0 = f0.fms(f_dot_u, old_u[0]);
@@ -2887,7 +2998,7 @@ impl FactorizedBatchS3F32 {
         }
     }
 
-    pub fn local_field_lanes(&self, model: &FactorizedIsing, i: usize, gamma: f32) -> [[f32; 4]; 8] {
+    pub fn local_field_lanes(&self, model: &FactorizedIsing, i: usize) -> [[f32; 4]; 8] {
         let zero = F32x8::splat(0.0);
         let coeff_v = F32x8::splat((-0.25 * model.mu * model.mu) as f32);
         let old_q = self.q[i];
@@ -2909,9 +3020,9 @@ impl FactorizedBatchS3F32 {
         let di = F32x8::splat(model.col_norm_sq_f32[i]);
         let h_i = F32x8::splat(model.ising_field_f32[i]);
         let mut f0 = h_i.fma(coeff_v, d0.fms(di, old_q[0]));
-        let mut f1 = coeff_v.mul(d1.fms(di, old_q[1]));
-        let mut f2 = coeff_v.mul(d2.fms(di, old_q[2]));
-        let mut f3 = coeff_v.mul(d3.fms(di, old_q[3]));
+        let mut f1 = coeff_v.mul(d1);
+        let mut f2 = coeff_v.mul(d2);
+        let mut f3 = coeff_v.mul(d3);
         let rlo = model.reg_offsets[i] as usize;
         let rhi = model.reg_offsets[i + 1] as usize;
         for e in rlo..rhi {
@@ -2923,7 +3034,6 @@ impl FactorizedBatchS3F32 {
             f2 = f2.fma(wh, qj[2]);
             f3 = f3.fma(wh, qj[3]);
         }
-        f0 = f0.fma(F32x8::splat(gamma), old_q[0]);
         let mut o0 = [0.0_f32; 8];
         let mut o1 = [0.0_f32; 8];
         let mut o2 = [0.0_f32; 8];
@@ -2939,15 +3049,7 @@ impl FactorizedBatchS3F32 {
         res
     }
 
-    pub fn step_sweeps(
-        &mut self,
-        model: &FactorizedIsing,
-        num_sweeps: usize,
-        start_sweep: usize,
-        total_sweeps: usize,
-        alpha_rad: f64,
-        pole_pin: f64,
-    ) {
+    pub fn step_sweeps(&mut self, model: &FactorizedIsing, num_sweeps: usize, alpha_rad: f64) {
         assert_eq!(self.q.len(), model.num_vars);
         assert_eq!(self.ray_res.len(), model.num_meas);
         if num_sweeps == 0 {
@@ -2964,16 +3066,8 @@ impl FactorizedBatchS3F32 {
         let one_v = F32x8::splat(1.0);
         let zero_v = F32x8::splat(0.0);
         let eps_sq_v = F32x8::splat(1e-12);
-        let denom = total_sweeps.saturating_sub(1).max(1) as f64;
 
         for local_sw in 0..num_sweeps {
-            let frac = if total_sweeps <= 1 {
-                1.0
-            } else {
-                ((start_sweep + local_sw) as f64 / denom).clamp(0.0, 1.0)
-            };
-            let gamma_v = F32x8::splat((pole_pin * model.field_scale * frac) as f32);
-
             let len = self.order.len();
             for i in (1..len).rev() {
                 let j = self.rng.random_range(0..=i);
@@ -3001,9 +3095,9 @@ impl FactorizedBatchS3F32 {
                 let di = F32x8::splat(model.col_norm_sq_f32[i]);
                 let h_i = F32x8::splat(model.ising_field_f32[i]);
                 let mut f0 = h_i.fma(coeff_v, d0.fms(di, old_q[0]));
-                let mut f1 = coeff_v.mul(d1.fms(di, old_q[1]));
-                let mut f2 = coeff_v.mul(d2.fms(di, old_q[2]));
-                let mut f3 = coeff_v.mul(d3.fms(di, old_q[3]));
+                let mut f1 = coeff_v.mul(d1);
+                let mut f2 = coeff_v.mul(d2);
+                let mut f3 = coeff_v.mul(d3);
                 let rlo = model.reg_offsets[i] as usize;
                 let rhi = model.reg_offsets[i + 1] as usize;
                 for e in rlo..rhi {
@@ -3015,7 +3109,6 @@ impl FactorizedBatchS3F32 {
                     f2 = f2.fma(wh, qj[2]);
                     f3 = f3.fma(wh, qj[3]);
                 }
-                f0 = f0.fma(gamma_v, old_q[0]);
 
                 let f_dot_q = f0
                     .mul(old_q[0])
@@ -4033,10 +4126,6 @@ fn run_disjoint_rounds(
     stats
 }
 
-fn default_pole_pin() -> f64 {
-    DEFAULT_POLE_PIN
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FactorizedSolveConfig {
     pub kernel: FactorizedKernel,
@@ -4053,8 +4142,6 @@ pub struct FactorizedSolveConfig {
     pub time_limit_s: Option<f64>,
     pub seed: u64,
     pub cores: usize,
-    #[serde(default = "default_pole_pin")]
-    pub pole_pin: f64,
     #[serde(default)]
     pub exact_f64: bool,
 }
@@ -4076,7 +4163,6 @@ impl Default for FactorizedSolveConfig {
             time_limit_s: None,
             seed: 1,
             cores: 1,
-            pole_pin: DEFAULT_POLE_PIN,
             exact_f64: false,
         }
     }
@@ -4093,7 +4179,6 @@ pub struct FactorizedSolveResult {
     pub seed: u64,
     pub cores: usize,
     pub alpha_deg_used: f64,
-    pub pole_pin_used: f64,
     pub f32_simd_used: bool,
     pub temp_init_used: f64,
     pub temp_final_used: f64,
@@ -4124,9 +4209,6 @@ pub fn solve_factorized(
     if cfg.replicas == 0 {
         return Err("replicas must be >= 1".to_string());
     }
-    if !cfg.pole_pin.is_finite() || cfg.pole_pin < 0.0 {
-        return Err("pole_pin must be finite and >= 0".to_string());
-    }
     if let Some(limit) = cfg.time_limit_s {
         if !limit.is_finite() || limit <= 0.0 {
             return Err("time_limit_s must be finite and > 0".to_string());
@@ -4151,13 +4233,10 @@ pub fn solve_factorized(
     let t_final = t_final.min(t_init);
 
     let alpha_eff_f64 = alpha_rad / model.field_scale.max(1e-15);
-    let pole_pin_max = cfg.pole_pin * model.field_scale;
     let use_f32_w8 = !cfg.exact_f64
         && model.f32_ready
         && alpha_eff_f64.is_finite()
         && alpha_eff_f64 <= 1e6
-        && pole_pin_max.is_finite()
-        && pole_pin_max <= 1e12
         && matches!(cfg.kernel, FactorizedKernel::S1 | FactorizedKernel::S3);
 
     let pool = rayon::ThreadPoolBuilder::new()
@@ -4309,14 +4388,7 @@ pub fn solve_factorized(
                             if need_pack {
                                 pack_s1_batch_from_replicas(model, batch, rep_chunk);
                             }
-                            batch.step_sweeps(
-                                model,
-                                step_len,
-                                sweep,
-                                cfg.sweeps,
-                                alpha_rad,
-                                cfg.pole_pin,
-                            );
+                            batch.step_sweeps(model, step_len, alpha_rad);
                             unpack_s1_batch_into_replicas(model, batch, rep_chunk);
                         };
                         if parallel && s1_batches.len() > 1 {
@@ -4331,25 +4403,11 @@ pub fn solve_factorized(
                         }
                     } else if parallel {
                         replicas.par_iter_mut().for_each(|rep| {
-                            rep.step_s1_sweeps(
-                                model,
-                                step_len,
-                                sweep,
-                                cfg.sweeps,
-                                alpha_rad,
-                                cfg.pole_pin,
-                            );
+                            rep.step_s1_sweeps(model, step_len, alpha_rad);
                         });
                     } else {
                         for rep in &mut replicas {
-                            rep.step_s1_sweeps(
-                                model,
-                                step_len,
-                                sweep,
-                                cfg.sweeps,
-                                alpha_rad,
-                                cfg.pole_pin,
-                            );
+                            rep.step_s1_sweeps(model, step_len, alpha_rad);
                         }
                     }
                 }
@@ -4365,14 +4423,7 @@ pub fn solve_factorized(
                             if need_pack {
                                 pack_s3_batch_from_replicas(model, batch, rep_chunk);
                             }
-                            batch.step_sweeps(
-                                model,
-                                step_len,
-                                sweep,
-                                cfg.sweeps,
-                                alpha_rad,
-                                cfg.pole_pin,
-                            );
+                            batch.step_sweeps(model, step_len, alpha_rad);
                             unpack_s3_batch_into_replicas(model, batch, rep_chunk);
                         };
                         if parallel && s3_batches.len() > 1 {
@@ -4387,25 +4438,11 @@ pub fn solve_factorized(
                         }
                     } else if parallel {
                         replicas.par_iter_mut().for_each(|rep| {
-                            rep.step_s3_sweeps(
-                                model,
-                                step_len,
-                                sweep,
-                                cfg.sweeps,
-                                alpha_rad,
-                                cfg.pole_pin,
-                            );
+                            rep.step_s3_sweeps(model, step_len, alpha_rad);
                         });
                     } else {
                         for rep in &mut replicas {
-                            rep.step_s3_sweeps(
-                                model,
-                                step_len,
-                                sweep,
-                                cfg.sweeps,
-                                alpha_rad,
-                                cfg.pole_pin,
-                            );
+                            rep.step_s3_sweeps(model, step_len, alpha_rad);
                         }
                     }
                 }
@@ -4531,7 +4568,6 @@ pub fn solve_factorized(
         seed: cfg.seed,
         cores: effective_cores,
         alpha_deg_used: alpha_deg,
-        pole_pin_used: cfg.pole_pin,
         f32_simd_used: use_f32_w8,
         temp_init_used: t_init,
         temp_final_used: t_final,

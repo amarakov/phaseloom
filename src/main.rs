@@ -94,8 +94,6 @@ struct FactorizedArgs {
     interval: usize,
     #[arg(long, help = "Fixed step angle alpha in degrees for S1/S3")]
     alpha: Option<f64>,
-    #[arg(long, default_value_t = 0.15, help = "Pole-pinning homotopy max strength in units of field_scale (0 disables)")]
-    pole_pin: f64,
     #[arg(long, default_value_t = false, help = "Use scalar f64 trig dynamics instead of f32 W8 NEON projective retraction")]
     exact_f64: bool,
     #[arg(short = 'T', long, help = "Initial temperature T for SA")]
@@ -246,7 +244,6 @@ struct FactorizedCliOutput {
     seed: u64,
     cores: usize,
     alpha_deg_used: f64,
-    pole_pin_used: f64,
     f32_simd_used: bool,
     temp_init_used: f64,
     temp_final_used: f64,
@@ -877,7 +874,6 @@ fn run() -> Result<(), String> {
                 warmup,
                 interval,
                 alpha,
-                pole_pin,
                 exact_f64,
                 temperature,
                 temp_final,
@@ -912,7 +908,6 @@ fn run() -> Result<(), String> {
                 time_limit_s: time_limit,
                 seed,
                 cores: n_cores,
-                pole_pin,
                 exact_f64,
             };
             let res = solve_factorized(&model, &cfg)?;
@@ -961,7 +956,6 @@ fn run() -> Result<(), String> {
                     seed: res.seed,
                     cores: res.cores,
                     alpha_deg_used: res.alpha_deg_used,
-                    pole_pin_used: res.pole_pin_used,
                     f32_simd_used: res.f32_simd_used,
                     temp_init_used: res.temp_init_used,
                     temp_final_used: res.temp_final_used,
