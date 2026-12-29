@@ -1877,7 +1877,7 @@ pub fn solve_s3_f32_w8(
 
                 if !cfg.no_rgcx && r >= 2 {
                     let t2 = Instant::now();
-                    let cur_pass =
+                    let (cur_pass, _) =
                         engine.run_pass(graph, &mut replicas, parallel, cfg.pair_schedule);
                     rgcx_calls += 1;
                     pass_stats.accumulate(cur_pass);
