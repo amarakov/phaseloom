@@ -3,6 +3,8 @@ use crate::s1::U16_HALF_TURN;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::marker::PhantomData;
+use std::ops::{Deref, DerefMut};
+use std::sync::Mutex;
 
 pub trait ContinuousReplica: Send {
     fn global_flip(&mut self);
@@ -496,6 +498,65 @@ pub fn build_butterfly_rounds(r: usize, coarse_to_fine: bool) -> Vec<Vec<(usize,
     rounds
 }
 
+struct ScratchPool<T> {
+    items: Mutex<Vec<T>>,
+}
+
+struct ScratchGuard<'a, T> {
+    pool: &'a ScratchPool<T>,
+    item: Option<T>,
+}
+
+impl<T> ScratchPool<T> {
+    fn new(items: Vec<T>) -> Self {
+        Self {
+            items: Mutex::new(items),
+        }
+    }
+
+    fn checkout(&self, fallback: impl FnOnce() -> T) -> ScratchGuard<'_, T> {
+        let item = self
+            .items
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop()
+            .unwrap_or_else(fallback);
+        ScratchGuard {
+            pool: self,
+            item: Some(item),
+        }
+    }
+
+    fn into_inner(self) -> Vec<T> {
+        self.items
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl<T> Deref for ScratchGuard<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &Self::Target {
+        self.item.as_ref().expect("scratch guard occupied")
+    }
+}
+
+impl<T> DerefMut for ScratchGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.item.as_mut().expect("scratch guard occupied")
+    }
+}
+
+impl<T> Drop for ScratchGuard<'_, T> {
+    fn drop(&mut self) {
+        if let Some(item) = self.item.take() {
+            if let Ok(mut guard) = self.pool.items.lock() {
+                guard.push(item);
+            }
+        }
+    }
+}
+
 type PairRef<'a, C> = (
     usize,
     usize,
@@ -608,8 +669,8 @@ impl<C: ContinuousReplica> RgcxEngine<C> {
         order: &[usize],
         round: &[(usize, usize)],
         refs: &mut [Option<&'a mut RgcxReplica<C>>],
-        workspaces: &mut [RgcxWorkspace],
-        buckets: &mut [Vec<PairRef<'a, C>>],
+        pool: &ScratchPool<RgcxWorkspace>,
+        pairs: &mut Vec<PairRef<'a, C>>,
         dirty: &mut [bool],
     ) -> RgcxPassStats {
         let mut stats = RgcxPassStats::default();
@@ -622,7 +683,8 @@ impl<C: ContinuousReplica> RgcxEngine<C> {
             let idx_b = order[q];
             let ra = refs[idx_a].take().expect("disjoint replica a");
             let rb = refs[idx_b].take().expect("disjoint replica b");
-            let ps = pair_exchange(graph, &mut workspaces[0], ra, rb);
+            let mut ws = pool.checkout(|| RgcxWorkspace::new(graph));
+            let ps = pair_exchange(graph, &mut ws, ra, rb);
             stats.merge(ps);
             if ps.exchanged_clusters > 0 {
                 dirty[idx_a] = true;
@@ -633,37 +695,30 @@ impl<C: ContinuousReplica> RgcxEngine<C> {
             return stats;
         }
 
-        let num_buckets = round.len().min(workspaces.len()).min(buckets.len()).max(1);
-        for bucket in buckets.iter_mut().take(num_buckets) {
-            bucket.clear();
-        }
-        for (k, &(p, q)) in round.iter().enumerate() {
+        pairs.clear();
+        for &(p, q) in round {
             let idx_a = order[p];
             let idx_b = order[q];
             let ra = refs[idx_a].take().expect("disjoint replica a");
             let rb = refs[idx_b].take().expect("disjoint replica b");
-            buckets[k % num_buckets].push((idx_a, idx_b, ra, rb, PairExchangeStats::default()));
+            pairs.push((idx_a, idx_b, ra, rb, PairExchangeStats::default()));
         }
 
-        buckets[..num_buckets]
-            .par_iter_mut()
-            .zip(workspaces[..num_buckets].par_iter_mut())
-            .for_each(|(bucket, ws)| {
-                for (_, _, ra, rb, ps) in bucket.iter_mut() {
-                    *ps = pair_exchange(graph, ws, ra, rb);
-                }
-            });
+        pairs.par_iter_mut().for_each_init(
+            || pool.checkout(|| RgcxWorkspace::new(graph)),
+            |ws, (_, _, ra, rb, ps)| {
+                *ps = pair_exchange(graph, ws, ra, rb);
+            },
+        );
 
-        for bucket in buckets[..num_buckets].iter_mut() {
-            for (idx_a, idx_b, ra, rb, ps) in bucket.drain(..) {
-                stats.merge(ps);
-                if ps.exchanged_clusters > 0 {
-                    dirty[idx_a] = true;
-                    dirty[idx_b] = true;
-                }
-                refs[idx_a] = Some(ra);
-                refs[idx_b] = Some(rb);
+        for (idx_a, idx_b, ra, rb, ps) in pairs.drain(..) {
+            stats.merge(ps);
+            if ps.exchanged_clusters > 0 {
+                dirty[idx_a] = true;
+                dirty[idx_b] = true;
             }
+            refs[idx_a] = Some(ra);
+            refs[idx_b] = Some(rb);
         }
         stats
     }
@@ -726,13 +781,10 @@ impl<C: ContinuousReplica> RgcxEngine<C> {
             return (stats, dirty);
         }
 
-        let num_ws = self.workspaces.len();
-        let cap_per_bucket = (r / 2).div_ceil(num_ws).max(1);
+        let pool = ScratchPool::new(std::mem::take(&mut self.workspaces));
         {
             let mut refs: Vec<Option<&mut RgcxReplica<C>>> = replicas.iter_mut().map(Some).collect();
-            let mut buckets: Vec<Vec<PairRef<'_, C>>> = (0..num_ws)
-                .map(|_| Vec::with_capacity(cap_per_bucket))
-                .collect();
+            let mut pairs: Vec<PairRef<'_, C>> = Vec::with_capacity(r / 2);
 
             Self::sort_order_by_cut_refs(&mut self.order, &refs);
             for round in &self.rounds_down {
@@ -741,8 +793,8 @@ impl<C: ContinuousReplica> RgcxEngine<C> {
                     &self.order,
                     round,
                     &mut refs,
-                    &mut self.workspaces,
-                    &mut buckets,
+                    &pool,
+                    &mut pairs,
                     &mut dirty,
                 ));
             }
@@ -754,12 +806,13 @@ impl<C: ContinuousReplica> RgcxEngine<C> {
                     &self.order,
                     round,
                     &mut refs,
-                    &mut self.workspaces,
-                    &mut buckets,
+                    &pool,
+                    &mut pairs,
                     &mut dirty,
                 ));
             }
         }
+        self.workspaces = pool.into_inner();
 
         self.flush_all_lazy_flips(replicas, true);
         (stats, dirty)
@@ -802,15 +855,12 @@ impl<C: ContinuousReplica> RgcxEngine<C> {
 
         let mut stats = RgcxPassStats::default();
         let max_diag = 2 * r - 3;
-        let num_ws = self.workspaces.len();
-        let cap_per_bucket = (r / 2).div_ceil(num_ws).max(1);
         let mut diag_round: Vec<(usize, usize)> = Vec::with_capacity(r / 2);
+        let pool = ScratchPool::new(std::mem::take(&mut self.workspaces));
 
         {
             let mut refs: Vec<Option<&mut RgcxReplica<C>>> = replicas.iter_mut().map(Some).collect();
-            let mut buckets: Vec<Vec<PairRef<'_, C>>> = (0..num_ws)
-                .map(|_| Vec::with_capacity(cap_per_bucket))
-                .collect();
+            let mut pairs: Vec<PairRef<'_, C>> = Vec::with_capacity(r / 2);
 
             for diag in 1..=max_diag {
                 let p_min = diag.saturating_sub(r - 1);
@@ -827,12 +877,13 @@ impl<C: ContinuousReplica> RgcxEngine<C> {
                     &self.order,
                     &diag_round,
                     &mut refs,
-                    &mut self.workspaces,
-                    &mut buckets,
+                    &pool,
+                    &mut pairs,
                     &mut dirty,
                 ));
             }
         }
+        self.workspaces = pool.into_inner();
 
         self.flush_all_lazy_flips(replicas, true);
         (stats, dirty)

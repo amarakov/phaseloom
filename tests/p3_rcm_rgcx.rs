@@ -1,6 +1,6 @@
 use phaseloom::graph::{
     generate_torus_edges, permute_bits_new_to_old, permute_bits_old_to_new, Adjacency, Graph,
-    TorusDim, VertexColoring, RCM_MIN_NODES,
+    TorusDim, VertexColoring, RCM_MAX_SPAN_INFLATION_RATIO, RCM_MIN_NODES,
 };
 use phaseloom::profile::{GraphProfile, KernelKind, ParallelMode, SolveConfig};
 use phaseloom::rgcx::{
@@ -525,4 +525,75 @@ fn zero_move_rgcx_matches_reference_bit_for_bit_and_tracks_exact_dirty_mask() {
         assert!(d_s.iter().all(|&d| !d));
         assert_eq!(d_s, d_p);
     }
+}
+
+#[test]
+fn rcm_span_inflation_guard_skips_tight_multicolor_and_reorders_scrambled_copy() {
+    let n = 2048usize;
+    let bandwidth = 10usize;
+    let mut edges = Vec::with_capacity(n * bandwidth);
+    for u in 0..n {
+        for d in 1..=bandwidth {
+            let v = u + d;
+            if v < n {
+                let w = if ((u + v) & 1) == 0 { 3 } else { -5 };
+                edges.push((u as u32, v as u32, w));
+            }
+        }
+    }
+    let g_tight = Graph::from_edges(n, edges.clone()).unwrap();
+    let vc_tight = VertexColoring::compute(&g_tight);
+    let prof_tight = GraphProfile::analyze(&g_tight, &vc_tight);
+    assert!(vc_tight.num_colors() >= 11);
+    assert!(g_tight.should_rcm_reorder(&vc_tight));
+
+    let (reord_tight, _) = g_tight.reorder_color_contiguous_rcm();
+    let orig_span = g_tight.mean_neighbor_span();
+    let rcm_span = reord_tight.mean_neighbor_span();
+    assert!(rcm_span > orig_span * RCM_MAX_SPAN_INFLATION_RATIO);
+    assert!(!Graph::should_apply_rcm_for_span(orig_span, rcm_span));
+
+    let prep_tight = PreparedSolver::build_with_rcm(
+        g_tight,
+        vc_tight,
+        prof_tight,
+        KernelKind::S1,
+        None,
+        true,
+    )
+    .unwrap();
+    assert!(prep_tight.new_to_old.is_none());
+
+    let mut perm: Vec<u32> = (0..n as u32).collect();
+    let mut rng = ChaCha8Rng::seed_from_u64(4242);
+    for i in (1..n).rev() {
+        let j = rng.random_range(0..=i);
+        perm.swap(i, j);
+    }
+    let mut scram_edges = Vec::with_capacity(edges.len());
+    for (u, v, w) in edges {
+        let nu = perm[u as usize];
+        let nv = perm[v as usize];
+        if nu < nv {
+            scram_edges.push((nu, nv, w));
+        } else {
+            scram_edges.push((nv, nu, w));
+        }
+    }
+    let g_scram = Graph::from_edges(n, scram_edges).unwrap();
+    let vc_scram = VertexColoring::compute(&g_scram);
+    let prof_scram = GraphProfile::analyze(&g_scram, &vc_scram);
+    assert!(g_scram.should_rcm_reorder(&vc_scram));
+
+    let prep_scram = PreparedSolver::build_with_rcm(
+        g_scram,
+        vc_scram,
+        prof_scram,
+        KernelKind::S1,
+        None,
+        true,
+    )
+    .unwrap();
+    assert!(prep_scram.new_to_old.is_some());
+    assert!(prep_scram.coloring.is_contiguous(n));
 }

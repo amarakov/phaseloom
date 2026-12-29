@@ -198,14 +198,19 @@ impl PreparedSolver {
         torus_repair: Option<TorusMatchingRepair>,
         enable_rcm_reorder: bool,
     ) -> Result<Self, String> {
-        let (graph, coloring, new_to_old) =
-            if enable_rcm_reorder && graph.should_rcm_reorder(&coloring) {
-                let (reordered, map) = graph.reorder_color_contiguous_rcm();
-                let reordered_coloring = VertexColoring::compute(&reordered);
-                (reordered, reordered_coloring, Some(map))
+        let (graph, coloring, new_to_old) = if enable_rcm_reorder {
+            let (maybe_reordered, map) =
+                graph.into_reordered_color_contiguous_rcm_guarded(&coloring);
+            if let Some(map) = map {
+                drop(coloring);
+                let reordered_coloring = VertexColoring::compute(&maybe_reordered);
+                (maybe_reordered, reordered_coloring, Some(map))
             } else {
-                (graph, coloring, None)
-            };
+                (maybe_reordered, coloring, None)
+            }
+        } else {
+            (graph, coloring, None)
+        };
 
         let s1_graph = if kernel == KernelKind::S1 {
             Some(S1ColorGraph::from_graph(&graph, &coloring))
