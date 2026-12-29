@@ -945,3 +945,504 @@ fn field_scale_not_shift_inflated_and_all_pairs_schedule_exact() {
     let exact_e = model.eval_binary(&res.best_x);
     assert!((res.best_energy - exact_e).abs() < 1e-10);
 }
+
+fn build_balanced_model(
+    n: usize,
+    mu: f64,
+    reg_edges: Vec<(u32, u32, f64)>,
+    linear: Vec<f64>,
+) -> FactorizedIsing {
+    assert_eq!(n % 2, 0);
+    let col_offsets: Vec<u32> = (0..=(n as u32)).collect();
+    let row_idx = vec![0u32; n];
+    let values = vec![1.0_f64; n];
+    let b = vec![mu * ((n / 2) as f64)];
+    FactorizedIsing::new(1, n, col_offsets, row_idx, values, b, mu, reg_edges, linear)
+        .expect("valid balanced bisection model")
+}
+
+#[test]
+fn balanced_bisection_rgcx_pair_and_asymmetric_multicluster_exact() {
+    let reg_a = vec![
+        (0u32, 4u32, 2.0),
+        (0, 5, 2.0),
+        (0, 6, 2.0),
+        (1, 8, 2.0),
+        (1, 9, 2.0),
+        (1, 10, 2.0),
+        (2, 8, 2.0),
+        (2, 9, 2.0),
+        (2, 10, 2.0),
+        (2, 11, 2.0),
+        (3, 4, 2.0),
+        (3, 5, 2.0),
+        (3, 6, 2.0),
+        (3, 7, 2.0),
+    ];
+    let lin_a = vec![
+        -0.5, 0.5, 0.25, -0.25, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    ];
+    let model_a = build_balanced_model(12, 100.0, reg_a, lin_a);
+    let mut x_t = vec![0u8, 1, 0, 1, 1, 1, 1, 1, 0, 0, 0, 0];
+    let mut x_u = vec![1u8, 0, 1, 0, 1, 1, 1, 1, 0, 0, 0, 0];
+    let mut res_t = model_a.compute_scalar_residual(&x_t);
+    let mut res_u = model_a.compute_scalar_residual(&x_u);
+    let mut e_t = model_a.eval_binary(&x_t);
+    let mut e_u = model_a.eval_binary(&x_u);
+    assert!((e_t - 12.25).abs() < 1e-10);
+    assert!((e_u - 15.75).abs() < 1e-10);
+    let best_before_a = e_t.min(e_u);
+    let mut ws_a = ButterflyWorkspace::new(&model_a);
+
+    let stats_a = butterfly2_recombine_binary_pair(
+        &model_a,
+        &mut ws_a,
+        &mut x_t,
+        &mut res_t,
+        &mut e_t,
+        &mut x_u,
+        &mut res_u,
+        &mut e_u,
+    );
+
+    assert_eq!(stats_a.exchanged_clusters, 2);
+    assert!((e_t - (-0.75)).abs() < 1e-9);
+    assert!((e_u - 28.75).abs() < 1e-9);
+    assert!((e_t - model_a.eval_binary(&x_t)).abs() < 1e-9);
+    assert!((e_u - model_a.eval_binary(&x_u)).abs() < 1e-9);
+    assert_eq!(x_t.iter().map(|&v| v as usize).sum::<usize>(), 6);
+    assert_eq!(x_u.iter().map(|&v| v as usize).sum::<usize>(), 6);
+    let fresh_rt = model_a.compute_scalar_residual(&x_t);
+    let fresh_ru = model_a.compute_scalar_residual(&x_u);
+    assert!((res_t[0] - fresh_rt[0]).abs() < 1e-10);
+    assert!((res_u[0] - fresh_ru[0]).abs() < 1e-10);
+    assert!((stats_a.total_energy_gain - (best_before_a - e_t.min(e_u))).abs() < 1e-9);
+
+    let reg_b = vec![
+        (0u32, 1u32, 3.0),
+        (0, 6, 2.5),
+        (0, 7, 2.5),
+        (1, 8, 2.5),
+        (1, 9, 2.5),
+        (2, 6, 1.0),
+        (3, 7, 1.0),
+        (4, 11, 2.0),
+        (4, 12, 2.0),
+        (5, 8, 2.5),
+        (5, 9, 2.5),
+    ];
+    let mut lin_b = vec![0.0_f64; 16];
+    lin_b[0] = -0.2;
+    lin_b[1] = -0.3;
+    lin_b[2] = -0.25;
+    lin_b[3] = -0.25;
+    let model_b = build_balanced_model(16, 100.0, reg_b, lin_b);
+    let mut x_bt = vec![0u8, 0, 1, 1, 0, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0];
+    let mut x_bu = vec![1u8, 1, 0, 0, 1, 0, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0];
+    let mut res_bt = model_b.compute_scalar_residual(&x_bt);
+    let mut res_bu = model_b.compute_scalar_residual(&x_bu);
+    let mut e_bt = model_b.eval_binary(&x_bt);
+    let mut e_bu = model_b.eval_binary(&x_bu);
+    assert!(e_bt < e_bu);
+    let best_before_b = e_bt.min(e_bu);
+    let mut ws_b = ButterflyWorkspace::new(&model_b);
+
+    let stats_b = butterfly2_recombine_binary_pair(
+        &model_b,
+        &mut ws_b,
+        &mut x_bt,
+        &mut res_bt,
+        &mut e_bt,
+        &mut x_bu,
+        &mut res_bu,
+        &mut e_bu,
+    );
+
+    assert_eq!(stats_b.exchanged_clusters, 3);
+    assert!((e_bt - (best_before_b - 8.0)).abs() < 1e-9);
+    assert!((e_bt - model_b.eval_binary(&x_bt)).abs() < 1e-9);
+    assert!((e_bu - model_b.eval_binary(&x_bu)).abs() < 1e-9);
+    assert_eq!(x_bt.iter().map(|&v| v as usize).sum::<usize>(), 8);
+    assert_eq!(x_bu.iter().map(|&v| v as usize).sum::<usize>(), 8);
+    let fresh_rbt = model_b.compute_scalar_residual(&x_bt);
+    let fresh_rbu = model_b.compute_scalar_residual(&x_bu);
+    assert!((res_bt[0] - fresh_rbt[0]).abs() < 1e-10);
+    assert!((res_bu[0] - fresh_rbu[0]).abs() < 1e-10);
+    assert!((stats_b.total_energy_gain - (best_before_b - e_bt.min(e_bu))).abs() < 1e-9);
+
+    let reg_bridge = vec![
+        (0u32, 1u32, 3.0),
+        (0, 11, 0.5),
+        (2, 11, 2.0),
+        (3, 12, 2.0),
+        (4, 13, 3.0),
+        (5, 6, 3.0),
+    ];
+    let model_bridge = build_balanced_model(16, 100.0, reg_bridge, Vec::new());
+    let mut x_br_t = vec![0u8, 0, 1, 1, 0, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0];
+    let mut x_br_u = vec![1u8, 1, 0, 0, 1, 0, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0];
+    let mut res_br_t = model_bridge.compute_scalar_residual(&x_br_t);
+    let mut res_br_u = model_bridge.compute_scalar_residual(&x_br_u);
+    let mut e_br_t = model_bridge.eval_binary(&x_br_t);
+    let mut e_br_u = model_bridge.eval_binary(&x_br_u);
+    let before_br = e_br_t.min(e_br_u);
+    let mut ws_br = ButterflyWorkspace::new(&model_bridge);
+    let stats_br = butterfly2_recombine_binary_pair(
+        &model_bridge,
+        &mut ws_br,
+        &mut x_br_t,
+        &mut res_br_t,
+        &mut e_br_t,
+        &mut x_br_u,
+        &mut res_br_u,
+        &mut e_br_u,
+    );
+    assert_eq!(stats_br.exchanged_clusters, 3);
+    assert!((e_br_t - (before_br - 3.5)).abs() < 1e-9);
+    assert!((e_br_t - model_bridge.eval_binary(&x_br_t)).abs() < 1e-9);
+    assert!((e_br_u - model_bridge.eval_binary(&x_br_u)).abs() < 1e-9);
+    assert_eq!(x_br_t.iter().map(|&v| v as usize).sum::<usize>(), 8);
+    assert_eq!(x_br_u.iter().map(|&v| v as usize).sum::<usize>(), 8);
+
+    let mut rng = ChaCha8Rng::seed_from_u64(4242);
+    let n_rand = 32usize;
+    let mut reg_r = Vec::new();
+    for u in 0..n_rand {
+        for v in (u + 1)..n_rand {
+            if rng.random::<f64>() < 0.14 {
+                reg_r.push((u as u32, v as u32, rng.random_range(0.5_f64..3.0_f64)));
+            }
+        }
+    }
+    let lin_r: Vec<f64> = (0..n_rand).map(|_| rng.random_range(-1.0..1.0)).collect();
+    let model_r = build_balanced_model(n_rand, 100.0, reg_r, lin_r);
+    let mut ws_r = ButterflyWorkspace::new(&model_r);
+    let mut total_exchanged_rand = 0usize;
+    for trial in 0..30 {
+        let mut perm_a: Vec<usize> = (0..n_rand).collect();
+        let mut perm_b: Vec<usize> = (0..n_rand).collect();
+        for i in (1..n_rand).rev() {
+            let j1 = rng.random_range(0..=i);
+            perm_a.swap(i, j1);
+            let j2 = rng.random_range(0..=i);
+            perm_b.swap(i, j2);
+        }
+        let mut xa = vec![0u8; n_rand];
+        let mut xb = vec![0u8; n_rand];
+        for k in 0..(n_rand / 2) {
+            xa[perm_a[k]] = 1;
+            xb[perm_b[k]] = 1;
+        }
+        let mut ra = model_r.compute_scalar_residual(&xa);
+        let mut rb = model_r.compute_scalar_residual(&xb);
+        let mut ea = model_r.eval_binary(&xa);
+        let mut eb = model_r.eval_binary(&xb);
+        let before = ea.min(eb);
+        let st = butterfly2_recombine_binary_pair(
+            &model_r,
+            &mut ws_r,
+            &mut xa,
+            &mut ra,
+            &mut ea,
+            &mut xb,
+            &mut rb,
+            &mut eb,
+        );
+        total_exchanged_rand += st.exchanged_clusters;
+        assert!((ea - model_r.eval_binary(&xa)).abs() < 1e-9, "trial {}", trial);
+        assert!((eb - model_r.eval_binary(&xb)).abs() < 1e-9, "trial {}", trial);
+        assert!(ea.min(eb) <= before + 1e-10, "trial {}", trial);
+        assert_eq!(xa.iter().map(|&v| v as usize).sum::<usize>(), n_rand / 2);
+        assert_eq!(xb.iter().map(|&v| v as usize).sum::<usize>(), n_rand / 2);
+        let fra = model_r.compute_scalar_residual(&xa);
+        let frb = model_r.compute_scalar_residual(&xb);
+        assert!((ra[0] - fra[0]).abs() < 1e-10);
+        assert!((rb[0] - frb[0]).abs() < 1e-10);
+        assert!((st.total_energy_gain - (before - ea.min(eb))).abs() < 1e-9);
+    }
+    assert!(total_exchanged_rand > 0);
+}
+
+#[test]
+fn balanced_bisection_quench_escapes_one_flip_trap_non_adjacent_and_adjacent() {
+    let mut reg_nonadj = Vec::new();
+    for u in 0..4u32 {
+        for v in (u + 1)..4u32 {
+            reg_nonadj.push((u, v, 2.0));
+            reg_nonadj.push((u + 4, v + 4, 2.0));
+        }
+    }
+    let model_nonadj = build_balanced_model(8, 100.0, reg_nonadj, Vec::new());
+    let mut x1 = vec![1u8, 1, 1, 0, 1, 0, 0, 0];
+    let mut res1 = model_nonadj.compute_scalar_residual(&x1);
+    let e1_before = model_nonadj.eval_binary(&x1);
+    assert!((e1_before - 12.0).abs() < 1e-10);
+    for i in 0..8 {
+        assert!(model_nonadj.single_flip_delta(&x1, &res1, i) > 4990.0);
+    }
+    let (e1_after, flips1) = model_nonadj.quench_binary(&mut x1, &mut res1, 16);
+    assert!(flips1 >= 2);
+    assert!(e1_after < 1e-9, "expected 0.0 cut, got {}", e1_after);
+    assert!((e1_after - model_nonadj.eval_binary(&x1)).abs() < 1e-10);
+    assert_eq!(x1.iter().map(|&v| v as usize).sum::<usize>(), 4);
+    assert!(res1[0].abs() < 1e-10);
+
+    let reg_adj = vec![
+        (0u32, 1u32, 3.0),
+        (0, 2, 3.0),
+        (1, 2, 3.0),
+        (3, 4, 3.0),
+        (3, 5, 3.0),
+        (4, 5, 3.0),
+        (2, 3, 1.0),
+    ];
+    let model_adj = build_balanced_model(6, 100.0, reg_adj, Vec::new());
+    let mut x2 = vec![1u8, 1, 0, 1, 0, 0];
+    let mut res2 = model_adj.compute_scalar_residual(&x2);
+    let e2_before = model_adj.eval_binary(&x2);
+    assert!((e2_before - 13.0).abs() < 1e-10);
+    for i in 0..6 {
+        assert!(model_adj.single_flip_delta(&x2, &res2, i) > 4990.0);
+    }
+    let (e2_after, flips2) = model_adj.quench_binary(&mut x2, &mut res2, 16);
+    assert!(flips2 >= 2);
+    assert!((e2_after - 1.0).abs() < 1e-9, "expected 1.0 cut, got {}", e2_after);
+    assert!((e2_after - model_adj.eval_binary(&x2)).abs() < 1e-10);
+    assert_eq!(x2.iter().map(|&v| v as usize).sum::<usize>(), 3);
+    assert!(res2[0].abs() < 1e-10);
+
+    let model_signed = FactorizedIsing::new(
+        1,
+        4,
+        vec![0, 1, 2, 2, 2],
+        vec![0, 0],
+        vec![1.0, -1.0],
+        vec![0.0],
+        100.0,
+        Vec::new(),
+        vec![-2.0, -2.0, 0.0, 0.0],
+    )
+    .expect("valid signed equality constraint model");
+    let mut x3 = vec![0u8, 0, 0, 0];
+    let mut res3 = model_signed.compute_scalar_residual(&x3);
+    for i in 0..4 {
+        assert!(model_signed.single_flip_delta(&x3, &res3, i) >= 0.0);
+    }
+    let (e3_after, flips3) = model_signed.quench_binary(&mut x3, &mut res3, 16);
+    assert!(flips3 >= 2);
+    assert!((e3_after - (-4.0)).abs() < 1e-9, "expected -4.0, got {}", e3_after);
+    assert_eq!(x3, vec![1u8, 1, 0, 0]);
+    assert!(res3[0].abs() < 1e-10);
+}
+
+#[test]
+fn balanced_graph_bisection_end_to_end_benchmark() {
+    let rows = 8usize;
+    let cols = 16usize;
+    let n = rows * cols;
+    let mut reg_edges = Vec::new();
+    for c in 0..cols {
+        for r in 0..rows {
+            let u = (r + c * rows) as u32;
+            if r + 1 < rows {
+                reg_edges.push((u, u + 1, 1.0));
+            }
+            if c + 1 < cols {
+                reg_edges.push((u, u + rows as u32, 1.0));
+            }
+        }
+    }
+    let model = build_balanced_model(n, 100.0, reg_edges, Vec::new());
+
+    for kernel in [
+        FactorizedKernel::S1,
+        FactorizedKernel::S3,
+        FactorizedKernel::Sa,
+    ] {
+        let cfg_seq = FactorizedSolveConfig {
+            kernel,
+            replicas: 8,
+            sweeps: 128,
+            warmup: 32,
+            interval: 32,
+            alpha_deg: None,
+            temperature: None,
+            temp_final: None,
+            quench: true,
+            no_rgcx: false,
+            pair_schedule: PairSchedule::Butterfly2,
+            time_limit_s: None,
+            seed: 11,
+            cores: 1,
+        };
+        let mut cfg_par = cfg_seq.clone();
+        cfg_par.cores = 2;
+
+        let res = solve_factorized(&model, &cfg_seq).expect("seq solve succeeded");
+        let res_par = solve_factorized(&model, &cfg_par).expect("par solve succeeded");
+        assert_eq!(res.best_x, res_par.best_x);
+        assert!((res.best_energy - res_par.best_energy).abs() < 1e-12);
+        let exact_e = model.eval_binary(&res.best_x);
+        assert!((res.best_energy - exact_e).abs() < 1e-9);
+        assert_eq!(res.best_x.iter().map(|&v| v as usize).sum::<usize>(), n / 2);
+        assert!(res.best_data_energy < 1e-9);
+        let best_res_vec = model.compute_scalar_residual(&res.best_x);
+        let mut min_pair_de = f64::INFINITY;
+        for i in 0..n {
+            for j in (i + 1)..n {
+                let d = model.pair_flip_delta(&res.best_x, &best_res_vec, i, j);
+                if d < min_pair_de {
+                    min_pair_de = d;
+                }
+            }
+        }
+        assert!(
+            min_pair_de >= -1e-6,
+            "kernel {:?} best_x is NOT a 2-flip local minimum: min_pair_de={}",
+            kernel,
+            min_pair_de
+        );
+        assert!(
+            res.best_reg_energy <= 40.0,
+            "kernel {:?} achieved poor balanced bisection cut {:.2} (expected <= 40.0, opt=8.0)",
+            kernel,
+            res.best_reg_energy
+        );
+    }
+
+    let n_comm = 64usize;
+    let mut rng_c = ChaCha8Rng::seed_from_u64(999);
+    let mut comm_edges = Vec::new();
+    let mut planted_cut = 0.0_f64;
+    for u in 0..n_comm {
+        for v in (u + 1)..n_comm {
+            let same = (u < n_comm / 2) == (v < n_comm / 2);
+            let p = if same { 0.35 } else { 0.04 };
+            if rng_c.random::<f64>() < p {
+                comm_edges.push((u as u32, v as u32, 1.0));
+                if !same {
+                    planted_cut += 1.0;
+                }
+            }
+        }
+    }
+    let comm_model = build_balanced_model(n_comm, 100.0, comm_edges, Vec::new());
+    for kernel in [
+        FactorizedKernel::S1,
+        FactorizedKernel::S3,
+        FactorizedKernel::Sa,
+    ] {
+        let cfg = FactorizedSolveConfig {
+            kernel,
+            replicas: 8,
+            sweeps: 128,
+            warmup: 32,
+            interval: 32,
+            alpha_deg: None,
+            temperature: None,
+            temp_final: None,
+            quench: true,
+            no_rgcx: false,
+            pair_schedule: PairSchedule::Butterfly2,
+            time_limit_s: None,
+            seed: 19,
+            cores: 2,
+        };
+        let res = solve_factorized(&comm_model, &cfg).expect("2-community solve succeeded");
+        assert_eq!(
+            res.best_x.iter().map(|&v| v as usize).sum::<usize>(),
+            n_comm / 2
+        );
+        assert!(res.best_data_energy < 1e-9);
+        assert!((res.best_energy - comm_model.eval_binary(&res.best_x)).abs() < 1e-9);
+        assert!(
+            res.best_reg_energy <= planted_cut + 1e-9,
+            "kernel {:?} failed 2-community bisection: cut={:.2} planted={:.2}",
+            kernel,
+            res.best_reg_energy,
+            planted_cut
+        );
+    }
+}
+
+#[test]
+fn pair_flip_delta_and_apply_pair_flip_match_exact_energy() {
+    let mut rng = ChaCha8Rng::seed_from_u64(31415);
+    let num_meas = 20usize;
+    let n = 24usize;
+    let mut col_offsets = Vec::with_capacity(n + 1);
+    let mut row_idx = Vec::new();
+    let mut values = Vec::new();
+    col_offsets.push(0u32);
+    for _ in 0..n {
+        let k = rng.random_range(1..=5);
+        let mut chosen = Vec::with_capacity(k);
+        while chosen.len() < k {
+            let m = rng.random_range(0..num_meas) as u32;
+            if !chosen.contains(&m) {
+                chosen.push(m);
+            }
+        }
+        chosen.sort_unstable();
+        for m in chosen {
+            row_idx.push(m);
+            let sign = if rng.random::<bool>() { 1.0 } else { -1.0 };
+            values.push(sign * rng.random_range(0.2_f64..1.8_f64));
+        }
+        col_offsets.push(row_idx.len() as u32);
+    }
+    let b: Vec<f64> = (0..num_meas).map(|_| rng.random_range(-3.0..3.0)).collect();
+    let mut reg_edges = Vec::new();
+    for u in 0..n {
+        for v in (u + 1)..n {
+            if rng.random::<f64>() < 0.25 {
+                let sign = if rng.random::<bool>() { 1.0 } else { -1.0 };
+                reg_edges.push((u as u32, v as u32, sign * rng.random_range(0.3..2.5)));
+            }
+        }
+    }
+    let linear: Vec<f64> = (0..n).map(|_| rng.random_range(-2.0..2.0)).collect();
+    let model = FactorizedIsing::new(
+        num_meas,
+        n,
+        col_offsets,
+        row_idx,
+        values,
+        b,
+        5.0,
+        reg_edges,
+        linear,
+    )
+    .expect("valid mixed-sign model");
+
+    let mut x: Vec<u8> = (0..n).map(|_| u8::from(rng.random::<bool>())).collect();
+    let mut res = model.compute_scalar_residual(&x);
+    let mut cur_e = model.eval_binary(&x);
+
+    for step in 0..200 {
+        let i = rng.random_range(0..n);
+        let mut j = rng.random_range(0..n);
+        while j == i {
+            j = rng.random_range(0..n);
+        }
+        let pred_de = model.pair_flip_delta(&x, &res, i, j);
+        let mut x_check = x.clone();
+        x_check[i] ^= 1;
+        x_check[j] ^= 1;
+        let exact_de = model.eval_binary(&x_check) - cur_e;
+        assert!(
+            (pred_de - exact_de).abs() < 1e-9,
+            "step {}: pair_flip_delta mismatch pred={} exact={}",
+            step,
+            pred_de,
+            exact_de
+        );
+        model.apply_pair_flip(&mut x, &mut res, i, j);
+        cur_e += pred_de;
+        let fresh_res = model.compute_scalar_residual(&x);
+        for m in 0..num_meas {
+            assert!((res[m] - fresh_res[m]).abs() < 1e-10);
+        }
+        assert!((cur_e - model.eval_binary(&x)).abs() < 1e-9);
+    }
+}
