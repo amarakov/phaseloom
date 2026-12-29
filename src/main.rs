@@ -36,6 +36,8 @@ struct SolveArgs {
     no_certify: bool,
     #[arg(long, default_value_t = false, help = "Disable 50/50 shifted-seam MWPM warm-start")]
     no_warm_start: bool,
+    #[arg(long, help = "MWPM warm-start phase jitter in degrees (default: 5.0)")]
+    warm_start_jitter_deg: Option<f64>,
     #[arg(short = 'R', long, help = "Replica count R")]
     replicas: Option<usize>,
     #[arg(short = 'k', long, help = "Sweeps between RGCX passes")]
@@ -288,6 +290,7 @@ fn run() -> Result<(), String> {
                 s3_retraction,
                 no_certify,
                 no_warm_start,
+                warm_start_jitter_deg,
                 replicas,
                 interval,
                 sweeps,
@@ -453,6 +456,9 @@ fn run() -> Result<(), String> {
             }
             if no_warm_start {
                 cfg.warm_start_mwpm = false;
+            }
+            if let Some(j) = warm_start_jitter_deg {
+                cfg.warm_start_jitter_deg = j;
             }
             if let Some(r) = replicas {
                 cfg.replicas = r;

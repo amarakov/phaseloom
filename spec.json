@@ -1,7 +1,7 @@
 {
   "schema": "phaseloom-spec-v1",
   "name": "phaseloom",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "edition": "2021",
   "repo_contract": {
     "zero_comments": true,
@@ -23,7 +23,7 @@
     "src/main.rs": "cli_entrypoint_solve_profile_certify_torus_cert_generate_torus",
     "src/graph.rs": "streaming_gset_loader_unit_deg4_csr_vertex_coloring_torus_generator",
     "src/s1.rs": "s1_u16_w8_neon_and_portable_vertex_gs_fused_bisector64_neon_8x8_transpose",
-    "src/s3.rs": "s3_f64_w2_w4_neon_and_portable_vertex_gs_emergent_plane_householder",
+    "src/s3.rs": "s3_f32_w8_projective_and_f64_w2_w4_neon_portable_vertex_gs_emergent_plane_householder",
     "src/msc.rs": "metropolis_msc_64way_checkerboard_binomial64_transpose64x64",
     "src/rgcx.rs": "lemma1_exact_pair_exchange_butterfly2_all_scratch_pool",
     "src/torus_cert.rs": "warpblossom_m2_m3_dual_mwpm_manhattan_seam_projection",
@@ -38,7 +38,7 @@
   "cli_subcommands": [
     {
       "name": "solve",
-      "usage": "phaseloom solve <path> [--kernel auto|s1|s3|metropolis-msc] [--no-certify] [--no-warm-start] [--replicas N] [--interval N] [--sweeps N] [--warmup N] [--alpha F] [--temperature F] [--pair-schedule butterfly2|all] [--trials N] [--seed N] [--cores N] [--parallel-mode inside|trials] [--target N] [--stop-on-target] [--certify-attempts N] [--json-out PATH]"
+      "usage": "phaseloom solve <path> [--kernel auto|s1|s3|metropolis-msc] [--no-certify] [--no-warm-start] [--warm-start-jitter-deg F] [--replicas N] [--interval N] [--sweeps N] [--warmup N] [--alpha F] [--temperature F] [--pair-schedule butterfly2|all] [--trials N] [--seed N] [--cores N] [--parallel-mode inside|trials] [--target N] [--stop-on-target] [--certify-attempts N] [--json-out PATH]"
     },
     {
       "name": "profile",
@@ -70,7 +70,7 @@
       "pair_schedule": "butterfly2",
       "certify_attempts": 1,
       "warm_start_mwpm": true,
-      "warm_start_jitter_deg": 15.0,
+      "warm_start_jitter_deg": 5.0,
       "warm_start_random_frac": 0.5
     },
     {
@@ -97,7 +97,7 @@
       "pair_schedule": "butterfly2",
       "certify_attempts": 1,
       "warm_start_mwpm": true,
-      "warm_start_jitter_deg": 15.0,
+      "warm_start_jitter_deg": 5.0,
       "warm_start_random_frac": 0.5
     },
     {
@@ -112,7 +112,7 @@
       "pair_schedule": "butterfly2",
       "certify_attempts": 1,
       "warm_start_mwpm": true,
-      "warm_start_jitter_deg": 15.0,
+      "warm_start_jitter_deg": 5.0,
       "warm_start_random_frac": 0.5
     },
     {

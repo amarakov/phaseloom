@@ -12,7 +12,8 @@ use crate::rgcx::{
 };
 use crate::s1::{S1ColorGraph, S1StateW16, S1StateW8};
 use crate::s3::{
-    align_and_binarize_s3_emergent_plane, S3AlignScratch, S3ColorGraph, S3StateF64, S3StateF64W4,
+    align_and_binarize_s3_emergent_plane, S3AlignScratch, S3ColorGraph, S3RetractionMode,
+    S3StateF32W8, S3StateF64, S3StateF64W4,
 };
 use crate::torus_cert::{
     certify_torus_graph_with_options, project_mwpm_seam_spins, warm_start_seam_coords,
@@ -309,7 +310,10 @@ pub fn estimate_trial_working_set_bytes(
     let bits_bytes = replicas.saturating_mul(words.saturating_mul(8));
     let cont_bytes = match kernel {
         KernelKind::S1 => replicas.saturating_mul(num_nodes.saturating_mul(4)),
-        KernelKind::S3 => replicas.saturating_mul(num_nodes.saturating_mul(64)),
+        KernelKind::S3 => {
+            let bytes_per_node = if replicas % 8 == 0 { 48 } else { 64 };
+            replicas.saturating_mul(num_nodes.saturating_mul(bytes_per_node))
+        }
         KernelKind::MetropolisMsc => replicas
             .div_ceil(64)
             .saturating_mul(num_nodes.saturating_mul(8)),
@@ -1043,6 +1047,7 @@ fn run_s1_trial(
 }
 
 enum S3Batches {
+    F32W8(Vec<S3StateF32W8>),
     W4(Vec<S3StateF64W4>),
     W2(Vec<S3StateF64>),
 }
@@ -1063,7 +1068,19 @@ fn run_s3_trial(
     let r = cfg.replicas;
     let alpha_rad = cfg.alpha_deg.to_radians();
 
-    let mut batches = if r % 4 == 0 {
+    let mut batches = if r > 0 && r % 8 == 0 {
+        let nb = r / 8;
+        let vec = (0..nb)
+            .map(|b| {
+                let mut s = [0u64; 8];
+                for (l, slot) in s.iter_mut().enumerate() {
+                    *slot = seed.wrapping_add((b * 8 + l) as u64);
+                }
+                S3StateF32W8::new(n, &s)
+            })
+            .collect();
+        S3Batches::F32W8(vec)
+    } else if r % 4 == 0 {
         let nb = r / 4;
         let vec = (0..nb)
             .map(|b| {
@@ -1103,6 +1120,22 @@ fn run_s3_trial(
 
     if let Some(kw_bits) = prepared.kw_seed_bits.as_deref() {
         match &mut batches {
+            S3Batches::F32W8(vec) => {
+                let [r0, r1, r2, r3, r4, r5, r6, r7] = &mut replicas[..8] else {
+                    unreachable!()
+                };
+                let mut dst = [
+                    r0.cont.0.as_mut_slice(),
+                    r1.cont.0.as_mut_slice(),
+                    r2.cont.0.as_mut_slice(),
+                    r3.cont.0.as_mut_slice(),
+                    r4.cont.0.as_mut_slice(),
+                    r5.cont.0.as_mut_slice(),
+                    r6.cont.0.as_mut_slice(),
+                    r7.cont.0.as_mut_slice(),
+                ];
+                vec[0].unpack_into(&mut dst);
+            }
             S3Batches::W4(vec) => {
                 let [r0, r1, r2, r3] = &mut replicas[..4] else {
                     unreachable!()
@@ -1155,6 +1188,19 @@ fn run_s3_trial(
             }
         }
         match &mut batches {
+            S3Batches::F32W8(vec) => {
+                let src = [
+                    replicas[0].cont.0.as_slice(),
+                    replicas[1].cont.0.as_slice(),
+                    replicas[2].cont.0.as_slice(),
+                    replicas[3].cont.0.as_slice(),
+                    replicas[4].cont.0.as_slice(),
+                    replicas[5].cont.0.as_slice(),
+                    replicas[6].cont.0.as_slice(),
+                    replicas[7].cont.0.as_slice(),
+                ];
+                vec[0].pack_from(&src);
+            }
             S3Batches::W4(vec) => {
                 let src = [
                     replicas[0].cont.0.as_slice(),
@@ -1215,6 +1261,27 @@ fn run_s3_trial(
 
         let t0 = Instant::now();
         match &mut batches {
+            S3Batches::F32W8(vec) => {
+                if parallel && vec.len() > 1 {
+                    vec.par_iter_mut().for_each(|b| {
+                        b.step_sweeps_with_mode(
+                            s3_graph,
+                            step_len,
+                            alpha_rad,
+                            S3RetractionMode::Projective,
+                        );
+                    });
+                } else {
+                    for b in vec.iter_mut() {
+                        b.step_sweeps_with_mode(
+                            s3_graph,
+                            step_len,
+                            alpha_rad,
+                            S3RetractionMode::Projective,
+                        );
+                    }
+                }
+            }
             S3Batches::W4(vec) => {
                 if parallel && vec.len() > 1 {
                     vec.par_iter_mut().for_each(|b| {
@@ -1242,6 +1309,34 @@ fn run_s3_trial(
 
         let t1 = Instant::now();
         match &batches {
+            S3Batches::F32W8(vec) => {
+                let unpack_batch =
+                    |(batch, rep_chunk): (&S3StateF32W8, &mut [RgcxReplica<S3ReplicaF64>])| {
+                        let [r0, r1, r2, r3, r4, r5, r6, r7] = rep_chunk else {
+                            unreachable!()
+                        };
+                        let mut dst = [
+                            r0.cont.0.as_mut_slice(),
+                            r1.cont.0.as_mut_slice(),
+                            r2.cont.0.as_mut_slice(),
+                            r3.cont.0.as_mut_slice(),
+                            r4.cont.0.as_mut_slice(),
+                            r5.cont.0.as_mut_slice(),
+                            r6.cont.0.as_mut_slice(),
+                            r7.cont.0.as_mut_slice(),
+                        ];
+                        batch.unpack_into(&mut dst);
+                    };
+                if parallel && vec.len() > 1 {
+                    vec.par_iter()
+                        .zip(replicas.par_chunks_mut(8))
+                        .for_each(unpack_batch);
+                } else {
+                    for pair in vec.iter().zip(replicas.chunks_mut(8)) {
+                        unpack_batch(pair);
+                    }
+                }
+            }
             S3Batches::W4(vec) => {
                 for (batch, rep_chunk) in vec.iter().zip(replicas.chunks_mut(4)) {
                     let [r0, r1, r2, r3] = rep_chunk else {
@@ -1359,6 +1454,50 @@ fn run_s3_trial(
         if sweep < total_sweeps && !cfg.no_rgcx && cur_pass.exchanged_clusters > 0 {
             let t3 = Instant::now();
             match &mut batches {
+                S3Batches::F32W8(vec) => {
+                    if parallel && vec.len() > 1 {
+                        vec.par_iter_mut()
+                            .enumerate()
+                            .zip(replicas.par_chunks(8))
+                            .for_each(|((b, batch), rep_chunk)| {
+                                let lo = b * 8;
+                                if !dirty_replicas[lo..lo + 8].iter().any(|&d| d) {
+                                    return;
+                                }
+                                let src = [
+                                    rep_chunk[0].cont.0.as_slice(),
+                                    rep_chunk[1].cont.0.as_slice(),
+                                    rep_chunk[2].cont.0.as_slice(),
+                                    rep_chunk[3].cont.0.as_slice(),
+                                    rep_chunk[4].cont.0.as_slice(),
+                                    rep_chunk[5].cont.0.as_slice(),
+                                    rep_chunk[6].cont.0.as_slice(),
+                                    rep_chunk[7].cont.0.as_slice(),
+                                ];
+                                batch.pack_from(&src);
+                            });
+                    } else {
+                        for (b, (batch, rep_chunk)) in
+                            vec.iter_mut().zip(replicas.chunks(8)).enumerate()
+                        {
+                            let lo = b * 8;
+                            if !dirty_replicas[lo..lo + 8].iter().any(|&d| d) {
+                                continue;
+                            }
+                            let src = [
+                                rep_chunk[0].cont.0.as_slice(),
+                                rep_chunk[1].cont.0.as_slice(),
+                                rep_chunk[2].cont.0.as_slice(),
+                                rep_chunk[3].cont.0.as_slice(),
+                                rep_chunk[4].cont.0.as_slice(),
+                                rep_chunk[5].cont.0.as_slice(),
+                                rep_chunk[6].cont.0.as_slice(),
+                                rep_chunk[7].cont.0.as_slice(),
+                            ];
+                            batch.pack_from(&src);
+                        }
+                    }
+                }
                 S3Batches::W4(vec) => {
                     for (b, (batch, rep_chunk)) in vec.iter_mut().zip(replicas.chunks(4)).enumerate()
                     {
@@ -3426,6 +3565,103 @@ mod tests {
                 assert!(flipped_e >= base_e);
                 trial[u >> 6] ^= 1u64 << (u & 63);
             }
+        }
+    }
+
+    #[test]
+    fn s3_r16_uses_f32_w8_projective_improves_cut_and_matches_exact_bits() {
+        let (n, raw_edges) = generate_torus_edges(TorusDim::D2, 8, 91).unwrap();
+        let weighted_edges: Vec<(u32, u32, i32)> = raw_edges
+            .iter()
+            .enumerate()
+            .map(|(k, &(u, v, w))| (u, v, w * if k % 3 == 0 { 2 } else { 1 }))
+            .collect();
+        let g_weighted = Graph::from_edges(n, weighted_edges).unwrap();
+        let g_torus = Graph::from_edges(n, raw_edges).unwrap();
+
+        for g in [g_weighted, g_torus] {
+            let vc = VertexColoring::compute(&g);
+            let prof = GraphProfile::analyze(&g, &vc);
+            let mut cfg = SolveConfig::auto_for(&prof, false);
+            cfg.kernel = KernelKind::S3;
+            cfg.replicas = 16;
+            cfg.sweeps = 128;
+            cfg.warmup_sweeps = 32;
+            cfg.interval = 32;
+            cfg.alpha_deg = 2.0;
+            cfg.enable_rcm_reorder = false;
+
+            let prep = PreparedSolver::build_with_rcm(
+                g.clone(),
+                vc.clone(),
+                prof.clone(),
+                KernelKind::S3,
+                None,
+                false,
+            )
+            .unwrap();
+            let seq = run_single_trial(&prep, &cfg, 0, 13, None, false, false);
+            let par = run_single_trial(&prep, &cfg, 0, 13, None, false, true);
+            assert_eq!(seq.best_cut, par.best_cut);
+            assert_eq!(seq.best_bits, par.best_bits);
+            assert_eq!(seq.state_fingerprint, par.state_fingerprint);
+            assert_eq!(seq.best_cut, g.calculate_cut_bits(&seq.best_bits));
+            let zero_cut = g.calculate_cut_bits(&vec![0u64; g.num_words()]);
+            assert!(seq.best_cut > zero_cut);
+            assert!(
+                seq.checkpoints.last().unwrap().best_cut_post_rgcx
+                    >= seq.checkpoints[0].best_cut_post_dynamics
+            );
+
+            let mut cfg_no_rgcx = cfg.clone();
+            cfg_no_rgcx.no_rgcx = true;
+            cfg_no_rgcx.sweeps = 32;
+            let trial_proj = run_single_trial(&prep, &cfg_no_rgcx, 0, 13, None, false, false);
+            let direct_proj = crate::s3::solve_s3_f32_w8(
+                &g,
+                &vc,
+                &crate::s3::S3FastConfig {
+                    replicas: 16,
+                    sweeps: 32,
+                    warmup_sweeps: 32,
+                    interval: 32,
+                    alpha_deg: 2.0,
+                    retraction: S3RetractionMode::Projective,
+                    no_rgcx: true,
+                    pair_schedule: PairSchedule::Butterfly2,
+                    s3_random_cuts: cfg.s3_random_cuts,
+                    seed: 13,
+                    cores: 1,
+                },
+            )
+            .unwrap();
+            assert_eq!(trial_proj.best_cut, direct_proj.best_cut);
+            assert_eq!(trial_proj.best_bits, direct_proj.best_bits);
+
+            let batch = run_solve_batch(
+                g.clone(),
+                vc.clone(),
+                prof.clone(),
+                cfg.clone(),
+                BatchRunOptions {
+                    trials: 1,
+                    seed: 13,
+                    cores: 2,
+                    parallel_mode: ParallelMode::Inside,
+                    target_cut: None,
+                    stop_on_target: false,
+                    emit_spins: false,
+                },
+            )
+            .unwrap();
+            assert_eq!(batch.executed_kernel, "s3");
+            assert_eq!(batch.best_cut, seq.best_cut);
+
+            let mut cfg_r4 = cfg;
+            cfg_r4.replicas = 4;
+            let res_r4 = run_single_trial(&prep, &cfg_r4, 0, 13, None, false, false);
+            assert_eq!(res_r4.best_cut, g.calculate_cut_bits(&res_r4.best_bits));
+            assert!(res_r4.best_cut > zero_cut);
         }
     }
 }
