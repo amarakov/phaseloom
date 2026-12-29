@@ -304,6 +304,7 @@ fn s1_solver_w16_seq_par_bit_identical_on_3d_and_field_ising() {
             warm_start_jitter_deg: 15.0,
             warm_start_random_frac: 0.5,
             kw_windows: 0,
+            enable_rcm_reorder: false,
         };
         let seq = run_single_trial(&prep, &cfg, 0, 44, None, false, false);
         let par = run_single_trial(&prep, &cfg, 0, 44, None, false, true);

@@ -2,8 +2,7 @@ use crate::graph::{Adjacency, Graph, INDEX_MASK_U32};
 use crate::s1::U16_HALF_TURN;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::ops::{Deref, DerefMut};
-use std::sync::Mutex;
+use std::marker::PhantomData;
 
 pub trait ContinuousReplica: Send {
     fn global_flip(&mut self);
@@ -497,72 +496,21 @@ pub fn build_butterfly_rounds(r: usize, coarse_to_fine: bool) -> Vec<Vec<(usize,
     rounds
 }
 
-pub struct ScratchPool<T> {
-    items: Mutex<Vec<T>>,
-}
-
-pub struct ScratchGuard<'a, T> {
-    pool: &'a ScratchPool<T>,
-    item: Option<T>,
-}
-
-impl<T> ScratchPool<T> {
-    pub fn new(items: Vec<T>) -> Self {
-        Self {
-            items: Mutex::new(items),
-        }
-    }
-
-    pub fn checkout(&self, fallback: impl FnOnce() -> T) -> ScratchGuard<'_, T> {
-        let item = self
-            .items
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .pop()
-            .unwrap_or_else(fallback);
-        ScratchGuard {
-            pool: self,
-            item: Some(item),
-        }
-    }
-
-    pub fn into_inner(self) -> Vec<T> {
-        self.items
-            .into_inner()
-            .unwrap_or_else(|e| e.into_inner())
-    }
-}
-
-impl<T> Deref for ScratchGuard<'_, T> {
-    type Target = T;
-    fn deref(&self) -> &Self::Target {
-        self.item.as_ref().expect("scratch guard occupied")
-    }
-}
-
-impl<T> DerefMut for ScratchGuard<'_, T> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        self.item.as_mut().expect("scratch guard occupied")
-    }
-}
-
-impl<T> Drop for ScratchGuard<'_, T> {
-    fn drop(&mut self) {
-        if let Some(item) = self.item.take() {
-            if let Ok(mut guard) = self.pool.items.lock() {
-                guard.push(item);
-            }
-        }
-    }
-}
-
-type DiagPair<C> = (usize, usize, RgcxReplica<C>, RgcxReplica<C>, PairExchangeStats);
+type PairRef<'a, C> = (
+    usize,
+    usize,
+    &'a mut RgcxReplica<C>,
+    &'a mut RgcxReplica<C>,
+    PairExchangeStats,
+);
 
 pub struct RgcxEngine<C: ContinuousReplica> {
     workspaces: Vec<RgcxWorkspace>,
     order: Vec<usize>,
-    slots: Vec<Option<RgcxReplica<C>>>,
-    diag_pairs: Vec<DiagPair<C>>,
+    cached_r: usize,
+    rounds_down: Vec<Vec<(usize, usize)>>,
+    rounds_up: Vec<Vec<(usize, usize)>>,
+    _marker: PhantomData<fn() -> C>,
 }
 
 impl<C: ContinuousReplica> RgcxEngine<C> {
@@ -574,49 +522,73 @@ impl<C: ContinuousReplica> RgcxEngine<C> {
             1
         };
         let workspaces = (0..num_ws).map(|_| RgcxWorkspace::new(graph)).collect();
+        let rounds_down = build_butterfly_rounds(num_replicas, true);
+        let rounds_up = build_butterfly_rounds(num_replicas, false);
         Self {
             workspaces,
             order: (0..num_replicas).collect(),
-            slots: Vec::with_capacity(num_replicas),
-            diag_pairs: Vec::with_capacity(num_replicas / 2),
+            cached_r: num_replicas,
+            rounds_down,
+            rounds_up,
+            _marker: PhantomData,
+        }
+    }
+
+    fn ensure_butterfly_rounds(&mut self, r: usize) {
+        if self.cached_r != r {
+            self.rounds_down = build_butterfly_rounds(r, true);
+            self.rounds_up = build_butterfly_rounds(r, false);
+            self.cached_r = r;
+        }
+    }
+
+    fn ensure_workspaces(&mut self, graph: &Graph, r: usize, parallel: bool) {
+        let target_ws = if parallel {
+            let max_width = (r / 2).max(1);
+            rayon::current_num_threads().min(max_width).max(1)
+        } else {
+            1
+        };
+        while self.workspaces.len() < target_ws {
+            self.workspaces.push(RgcxWorkspace::new(graph));
         }
     }
 
     pub fn run_pass(
         &mut self,
         graph: &Graph,
-        replicas: &mut Vec<RgcxReplica<C>>,
+        replicas: &mut [RgcxReplica<C>],
         parallel: bool,
         schedule: PairSchedule,
-    ) -> RgcxPassStats {
+    ) -> (RgcxPassStats, Vec<bool>) {
         let r = replicas.len();
         if r < 2 {
-            return RgcxPassStats::default();
+            return (RgcxPassStats::default(), vec![false; r]);
         }
+        self.ensure_workspaces(graph, r, parallel);
         match schedule {
-            PairSchedule::Butterfly2 => {
-                let rounds_down = build_butterfly_rounds(r, true);
-                self.sort_order_by_cut(replicas);
-                let mut stats = self.run_disjoint_rounds(graph, replicas, parallel, &rounds_down);
-
-                let rounds_up = build_butterfly_rounds(r, false);
-                self.sort_order_by_cut(replicas);
-                let stats2 = self.run_disjoint_rounds(graph, replicas, parallel, &rounds_up);
-                stats.accumulate(stats2);
-
-                self.flush_all_lazy_flips(replicas, parallel);
-                stats
-            }
+            PairSchedule::Butterfly2 => self.run_butterfly2(graph, replicas, parallel),
             PairSchedule::All => self.run_all_pairs(graph, replicas, parallel),
         }
     }
 
-    fn sort_order_by_cut(&mut self, replicas: &[RgcxReplica<C>]) {
+    fn sort_order_by_cut(order: &mut Vec<usize>, replicas: &[RgcxReplica<C>]) {
         let r = replicas.len();
-        self.order.clear();
-        self.order.extend(0..r);
-        self.order
+        order.clear();
+        order.extend(0..r);
+        order
             .sort_unstable_by(|&a, &b| replicas[b].cut.cmp(&replicas[a].cut).then_with(|| a.cmp(&b)));
+    }
+
+    fn sort_order_by_cut_refs(order: &mut Vec<usize>, refs: &[Option<&mut RgcxReplica<C>>]) {
+        let r = refs.len();
+        order.clear();
+        order.extend(0..r);
+        order.sort_unstable_by(|&a, &b| {
+            let ca = refs[a].as_deref().expect("replica ref present").cut;
+            let cb = refs[b].as_deref().expect("replica ref present").cut;
+            cb.cmp(&ca).then_with(|| a.cmp(&b))
+        });
     }
 
     fn flush_all_lazy_flips(&self, replicas: &mut [RgcxReplica<C>], parallel: bool) {
@@ -631,16 +603,179 @@ impl<C: ContinuousReplica> RgcxEngine<C> {
         }
     }
 
+    fn execute_disjoint_round_par<'a>(
+        graph: &Graph,
+        order: &[usize],
+        round: &[(usize, usize)],
+        refs: &mut [Option<&'a mut RgcxReplica<C>>],
+        workspaces: &mut [RgcxWorkspace],
+        buckets: &mut [Vec<PairRef<'a, C>>],
+        dirty: &mut [bool],
+    ) -> RgcxPassStats {
+        let mut stats = RgcxPassStats::default();
+        if round.is_empty() {
+            return stats;
+        }
+        if round.len() == 1 {
+            let (p, q) = round[0];
+            let idx_a = order[p];
+            let idx_b = order[q];
+            let ra = refs[idx_a].take().expect("disjoint replica a");
+            let rb = refs[idx_b].take().expect("disjoint replica b");
+            let ps = pair_exchange(graph, &mut workspaces[0], ra, rb);
+            stats.merge(ps);
+            if ps.exchanged_clusters > 0 {
+                dirty[idx_a] = true;
+                dirty[idx_b] = true;
+            }
+            refs[idx_a] = Some(ra);
+            refs[idx_b] = Some(rb);
+            return stats;
+        }
+
+        let num_buckets = round.len().min(workspaces.len()).min(buckets.len()).max(1);
+        for bucket in buckets.iter_mut().take(num_buckets) {
+            bucket.clear();
+        }
+        for (k, &(p, q)) in round.iter().enumerate() {
+            let idx_a = order[p];
+            let idx_b = order[q];
+            let ra = refs[idx_a].take().expect("disjoint replica a");
+            let rb = refs[idx_b].take().expect("disjoint replica b");
+            buckets[k % num_buckets].push((idx_a, idx_b, ra, rb, PairExchangeStats::default()));
+        }
+
+        buckets[..num_buckets]
+            .par_iter_mut()
+            .zip(workspaces[..num_buckets].par_iter_mut())
+            .for_each(|(bucket, ws)| {
+                for (_, _, ra, rb, ps) in bucket.iter_mut() {
+                    *ps = pair_exchange(graph, ws, ra, rb);
+                }
+            });
+
+        for bucket in buckets[..num_buckets].iter_mut() {
+            for (idx_a, idx_b, ra, rb, ps) in bucket.drain(..) {
+                stats.merge(ps);
+                if ps.exchanged_clusters > 0 {
+                    dirty[idx_a] = true;
+                    dirty[idx_b] = true;
+                }
+                refs[idx_a] = Some(ra);
+                refs[idx_b] = Some(rb);
+            }
+        }
+        stats
+    }
+
+    fn run_butterfly2(
+        &mut self,
+        graph: &Graph,
+        replicas: &mut [RgcxReplica<C>],
+        parallel: bool,
+    ) -> (RgcxPassStats, Vec<bool>) {
+        let r = replicas.len();
+        self.ensure_butterfly_rounds(r);
+        let mut dirty = vec![false; r];
+        let mut stats = RgcxPassStats::default();
+
+        if !parallel || self.workspaces.len() <= 1 {
+            Self::sort_order_by_cut(&mut self.order, replicas);
+            let ws = &mut self.workspaces[0];
+            for round in &self.rounds_down {
+                for &(p, q) in round {
+                    let idx_a = self.order[p];
+                    let idx_b = self.order[q];
+                    let ps = if idx_a < idx_b {
+                        let (left, right) = replicas.split_at_mut(idx_b);
+                        pair_exchange(graph, ws, &mut left[idx_a], &mut right[0])
+                    } else {
+                        let (left, right) = replicas.split_at_mut(idx_a);
+                        pair_exchange(graph, ws, &mut right[0], &mut left[idx_b])
+                    };
+                    stats.merge(ps);
+                    if ps.exchanged_clusters > 0 {
+                        dirty[idx_a] = true;
+                        dirty[idx_b] = true;
+                    }
+                }
+            }
+
+            Self::sort_order_by_cut(&mut self.order, replicas);
+            let ws = &mut self.workspaces[0];
+            for round in &self.rounds_up {
+                for &(p, q) in round {
+                    let idx_a = self.order[p];
+                    let idx_b = self.order[q];
+                    let ps = if idx_a < idx_b {
+                        let (left, right) = replicas.split_at_mut(idx_b);
+                        pair_exchange(graph, ws, &mut left[idx_a], &mut right[0])
+                    } else {
+                        let (left, right) = replicas.split_at_mut(idx_a);
+                        pair_exchange(graph, ws, &mut right[0], &mut left[idx_b])
+                    };
+                    stats.merge(ps);
+                    if ps.exchanged_clusters > 0 {
+                        dirty[idx_a] = true;
+                        dirty[idx_b] = true;
+                    }
+                }
+            }
+
+            self.flush_all_lazy_flips(replicas, false);
+            return (stats, dirty);
+        }
+
+        let num_ws = self.workspaces.len();
+        let cap_per_bucket = (r / 2).div_ceil(num_ws).max(1);
+        {
+            let mut refs: Vec<Option<&mut RgcxReplica<C>>> = replicas.iter_mut().map(Some).collect();
+            let mut buckets: Vec<Vec<PairRef<'_, C>>> = (0..num_ws)
+                .map(|_| Vec::with_capacity(cap_per_bucket))
+                .collect();
+
+            Self::sort_order_by_cut_refs(&mut self.order, &refs);
+            for round in &self.rounds_down {
+                stats.accumulate(Self::execute_disjoint_round_par(
+                    graph,
+                    &self.order,
+                    round,
+                    &mut refs,
+                    &mut self.workspaces,
+                    &mut buckets,
+                    &mut dirty,
+                ));
+            }
+
+            Self::sort_order_by_cut_refs(&mut self.order, &refs);
+            for round in &self.rounds_up {
+                stats.accumulate(Self::execute_disjoint_round_par(
+                    graph,
+                    &self.order,
+                    round,
+                    &mut refs,
+                    &mut self.workspaces,
+                    &mut buckets,
+                    &mut dirty,
+                ));
+            }
+        }
+
+        self.flush_all_lazy_flips(replicas, true);
+        (stats, dirty)
+    }
+
     fn run_all_pairs(
         &mut self,
         graph: &Graph,
-        replicas: &mut Vec<RgcxReplica<C>>,
+        replicas: &mut [RgcxReplica<C>],
         parallel: bool,
-    ) -> RgcxPassStats {
+    ) -> (RgcxPassStats, Vec<bool>) {
         let r = replicas.len();
-        self.sort_order_by_cut(replicas);
+        let mut dirty = vec![false; r];
+        Self::sort_order_by_cut(&mut self.order, replicas);
 
-        if !parallel {
+        if !parallel || self.workspaces.len() <= 1 {
             let mut stats = RgcxPassStats::default();
             let ws = &mut self.workspaces[0];
             for p in 0..(r - 1) {
@@ -655,163 +790,52 @@ impl<C: ContinuousReplica> RgcxEngine<C> {
                         pair_exchange(graph, ws, &mut right[0], &mut left[idx_b])
                     };
                     stats.merge(ps);
+                    if ps.exchanged_clusters > 0 {
+                        dirty[idx_a] = true;
+                        dirty[idx_b] = true;
+                    }
                 }
             }
             self.flush_all_lazy_flips(replicas, false);
-            return stats;
+            return (stats, dirty);
         }
-
-        let max_width = (r / 2).max(1);
-        let target_ws = rayon::current_num_threads().min(max_width).max(1);
-        while self.workspaces.len() < target_ws {
-            self.workspaces.push(RgcxWorkspace::new(graph));
-        }
-
-        self.slots.clear();
-        self.slots.extend(replicas.drain(..).map(Some));
 
         let mut stats = RgcxPassStats::default();
         let max_diag = 2 * r - 3;
-        let ws_pool = ScratchPool::new(std::mem::take(&mut self.workspaces));
+        let num_ws = self.workspaces.len();
+        let cap_per_bucket = (r / 2).div_ceil(num_ws).max(1);
+        let mut diag_round: Vec<(usize, usize)> = Vec::with_capacity(r / 2);
 
-        for diag in 1..=max_diag {
-            let p_min = diag.saturating_sub(r - 1);
-            let p_max = ((diag - 1) / 2).min(r - 2);
-            if p_min > p_max {
-                continue;
-            }
-            let count = p_max - p_min + 1;
-            if count == 1 {
-                let p = p_min;
-                let q = diag - p;
-                let idx_a = self.order[p];
-                let idx_b = self.order[q];
-                let mut ra = self.slots[idx_a].take().expect("disjoint slot a");
-                let mut rb = self.slots[idx_b].take().expect("disjoint slot b");
-                let mut ws = ws_pool.checkout(|| RgcxWorkspace::new(graph));
-                let ps = pair_exchange(graph, &mut ws, &mut ra, &mut rb);
-                stats.merge(ps);
-                self.slots[idx_a] = Some(ra);
-                self.slots[idx_b] = Some(rb);
-                continue;
-            }
+        {
+            let mut refs: Vec<Option<&mut RgcxReplica<C>>> = replicas.iter_mut().map(Some).collect();
+            let mut buckets: Vec<Vec<PairRef<'_, C>>> = (0..num_ws)
+                .map(|_| Vec::with_capacity(cap_per_bucket))
+                .collect();
 
-            self.diag_pairs.clear();
-            for p in p_min..=p_max {
-                let q = diag - p;
-                let idx_a = self.order[p];
-                let idx_b = self.order[q];
-                let ra = self.slots[idx_a].take().expect("disjoint slot a");
-                let rb = self.slots[idx_b].take().expect("disjoint slot b");
-                self.diag_pairs
-                    .push((idx_a, idx_b, ra, rb, PairExchangeStats::default()));
-            }
-
-            self.diag_pairs.par_iter_mut().for_each_init(
-                || ws_pool.checkout(|| RgcxWorkspace::new(graph)),
-                |ws, (_, _, ra, rb, ps)| {
-                    *ps = pair_exchange(graph, ws, ra, rb);
-                },
-            );
-
-            for (idx_a, idx_b, ra, rb, ps) in self.diag_pairs.drain(..) {
-                stats.merge(ps);
-                self.slots[idx_a] = Some(ra);
-                self.slots[idx_b] = Some(rb);
-            }
-        }
-
-        self.workspaces = ws_pool.into_inner();
-        replicas.extend(self.slots.drain(..).map(|s| s.expect("slot restored")));
-        self.flush_all_lazy_flips(replicas, true);
-        stats
-    }
-
-    fn run_disjoint_rounds(
-        &mut self,
-        graph: &Graph,
-        replicas: &mut Vec<RgcxReplica<C>>,
-        parallel: bool,
-        rounds: &[Vec<(usize, usize)>],
-    ) -> RgcxPassStats {
-        let r = replicas.len();
-        if !parallel {
-            let mut stats = RgcxPassStats::default();
-            let ws = &mut self.workspaces[0];
-            for round in rounds {
-                for &(p, q) in round {
-                    let idx_a = self.order[p];
-                    let idx_b = self.order[q];
-                    let ps = if idx_a < idx_b {
-                        let (left, right) = replicas.split_at_mut(idx_b);
-                        pair_exchange(graph, ws, &mut left[idx_a], &mut right[0])
-                    } else {
-                        let (left, right) = replicas.split_at_mut(idx_a);
-                        pair_exchange(graph, ws, &mut right[0], &mut left[idx_b])
-                    };
-                    stats.merge(ps);
+            for diag in 1..=max_diag {
+                let p_min = diag.saturating_sub(r - 1);
+                let p_max = ((diag - 1) / 2).min(r - 2);
+                if p_min > p_max {
+                    continue;
                 }
-            }
-            return stats;
-        }
-
-        let max_width = (r / 2).max(1);
-        let target_ws = rayon::current_num_threads().min(max_width).max(1);
-        while self.workspaces.len() < target_ws {
-            self.workspaces.push(RgcxWorkspace::new(graph));
-        }
-
-        self.slots.clear();
-        self.slots.extend(replicas.drain(..).map(Some));
-
-        let mut stats = RgcxPassStats::default();
-        let ws_pool = ScratchPool::new(std::mem::take(&mut self.workspaces));
-
-        for round in rounds {
-            if round.is_empty() {
-                continue;
-            }
-            if round.len() == 1 {
-                let (p, q) = round[0];
-                let idx_a = self.order[p];
-                let idx_b = self.order[q];
-                let mut ra = self.slots[idx_a].take().expect("disjoint slot a");
-                let mut rb = self.slots[idx_b].take().expect("disjoint slot b");
-                let mut ws = ws_pool.checkout(|| RgcxWorkspace::new(graph));
-                let ps = pair_exchange(graph, &mut ws, &mut ra, &mut rb);
-                stats.merge(ps);
-                self.slots[idx_a] = Some(ra);
-                self.slots[idx_b] = Some(rb);
-                continue;
-            }
-
-            self.diag_pairs.clear();
-            for &(p, q) in round {
-                let idx_a = self.order[p];
-                let idx_b = self.order[q];
-                let ra = self.slots[idx_a].take().expect("disjoint slot a");
-                let rb = self.slots[idx_b].take().expect("disjoint slot b");
-                self.diag_pairs
-                    .push((idx_a, idx_b, ra, rb, PairExchangeStats::default()));
-            }
-
-            self.diag_pairs.par_iter_mut().for_each_init(
-                || ws_pool.checkout(|| RgcxWorkspace::new(graph)),
-                |ws, (_, _, ra, rb, ps)| {
-                    *ps = pair_exchange(graph, ws, ra, rb);
-                },
-            );
-
-            for (idx_a, idx_b, ra, rb, ps) in self.diag_pairs.drain(..) {
-                stats.merge(ps);
-                self.slots[idx_a] = Some(ra);
-                self.slots[idx_b] = Some(rb);
+                diag_round.clear();
+                for p in p_min..=p_max {
+                    diag_round.push((p, diag - p));
+                }
+                stats.accumulate(Self::execute_disjoint_round_par(
+                    graph,
+                    &self.order,
+                    &diag_round,
+                    &mut refs,
+                    &mut self.workspaces,
+                    &mut buckets,
+                    &mut dirty,
+                ));
             }
         }
 
-        self.workspaces = ws_pool.into_inner();
-        replicas.extend(self.slots.drain(..).map(|s| s.expect("slot restored")));
-        stats
+        self.flush_all_lazy_flips(replicas, true);
+        (stats, dirty)
     }
 }
 
@@ -902,12 +926,14 @@ mod tests {
             let mut eng_par = RgcxEngine::new(&g_deg4, 16, true);
             let mut eng_csr = RgcxEngine::new(&g_csr, 16, false);
 
-            let st_seq = eng_seq.run_pass(&g_deg4, &mut reps_seq, false, schedule);
-            let st_par = eng_par.run_pass(&g_deg4, &mut reps_par, true, schedule);
-            let st_csr = eng_csr.run_pass(&g_csr, &mut reps_csr, false, schedule);
+            let (st_seq, dirty_seq) = eng_seq.run_pass(&g_deg4, &mut reps_seq, false, schedule);
+            let (st_par, dirty_par) = eng_par.run_pass(&g_deg4, &mut reps_par, true, schedule);
+            let (st_csr, dirty_csr) = eng_csr.run_pass(&g_csr, &mut reps_csr, false, schedule);
 
             assert_eq!(st_seq, st_par);
             assert_eq!(st_seq, st_csr);
+            assert_eq!(dirty_seq, dirty_par);
+            assert_eq!(dirty_seq, dirty_csr);
             for i in 0..16 {
                 assert_eq!(reps_seq[i].cut, reps_par[i].cut);
                 assert_eq!(reps_seq[i].bits, reps_par[i].bits);
@@ -1017,9 +1043,12 @@ mod tests {
         let mut reps_par = reps;
         let mut eng_seq = RgcxEngine::new(&g, 16, false);
         let mut eng_par = RgcxEngine::new(&g, 16, true);
-        let st_seq = eng_seq.run_pass(&g, &mut reps_seq, false, PairSchedule::Butterfly2);
-        let st_par = eng_par.run_pass(&g, &mut reps_par, true, PairSchedule::Butterfly2);
+        let (st_seq, dirty_seq) =
+            eng_seq.run_pass(&g, &mut reps_seq, false, PairSchedule::Butterfly2);
+        let (st_par, dirty_par) =
+            eng_par.run_pass(&g, &mut reps_par, true, PairSchedule::Butterfly2);
         assert_eq!(st_seq, st_par);
+        assert_eq!(dirty_seq, dirty_par);
         for i in 0..16 {
             assert_eq!(reps_seq[i].cut, g.calculate_cut_bits(&reps_seq[i].bits));
             assert_eq!(reps_seq[i].cut, reps_par[i].cut);
