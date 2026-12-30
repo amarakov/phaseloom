@@ -2239,3 +2239,273 @@ fn swap_quench_large_n_bounded_candidates_and_mixed_signs_exact() {
     assert!((res[0] - fresh_res[0]).abs() < 1e-10);
     assert!(res[0].abs() < 1e-10);
 }
+
+#[test]
+fn public_step_sweeps_keeps_ray_res_fresh_and_zeros_inactive_local_field_lanes() {
+    let model = build_random_factorized(36, 5, 6, 0.85, 0.45, 9404);
+    let n = model.num_vars();
+    let m = model.num_meas();
+    let active = 3usize;
+    let alpha = 20.0_f64.to_radians();
+    let mut rng = ChaCha8Rng::seed_from_u64(9405);
+
+    let mut u_lanes: Vec<Vec<[f64; 2]>> = (0..active)
+        .map(|_| {
+            (0..n)
+                .map(|_| {
+                    let ang = rng.random_range(0.0_f64..(2.0 * std::f64::consts::PI));
+                    let (s, c) = ang.sin_cos();
+                    [c, s]
+                })
+                .collect()
+        })
+        .collect();
+    let mut b_s1 = FactorizedBatchS1F32::new(n, m, active, 9406);
+    assert!(b_s1.ray_res_stale());
+    {
+        let refs: Vec<&[[f64; 2]]> = u_lanes.iter().map(|v| v.as_slice()).collect();
+        b_s1.pack_from_slices(&model, &refs);
+    }
+    assert!(!b_s1.ray_res_stale());
+    b_s1.step_sweeps(&model, 8, alpha);
+    assert!(!b_s1.ray_res_stale());
+    {
+        let mut refs: Vec<&mut [[f64; 2]]> =
+            u_lanes.iter_mut().map(|v| v.as_mut_slice()).collect();
+        b_s1.unpack_into_slices(&mut refs);
+    }
+    let ray_s1: Vec<Vec<[f64; 2]>> = u_lanes
+        .iter()
+        .map(|u| model.compute_ray_residual_s1(u))
+        .collect();
+    for i in 0..n {
+        let f_simd = b_s1.local_field_lanes(&model, i);
+        for l in 0..active {
+            let f_ex = model.local_field_fixed_s1(&u_lanes[l], &ray_s1[l], i);
+            let scale = f_ex[0].abs().max(f_ex[1].abs()).max(1.0);
+            for (c, &ex_c) in f_ex.iter().enumerate() {
+                assert!((f64::from(f_simd[l][c]) - ex_c).abs() < 1e-4 * scale);
+            }
+        }
+        for inactive in f_simd.iter().skip(active) {
+            assert_eq!(*inactive, [0.0_f32; 2]);
+        }
+    }
+
+    let mut q_lanes: Vec<Vec<[f64; 4]>> = (0..active)
+        .map(|_| {
+            (0..n)
+                .map(|_| {
+                    let v: [f64; 4] = [
+                        StandardNormal.sample(&mut rng),
+                        StandardNormal.sample(&mut rng),
+                        StandardNormal.sample(&mut rng),
+                        StandardNormal.sample(&mut rng),
+                    ];
+                    let inv = 1.0 / (v[0] * v[0] + v[1] * v[1] + v[2] * v[2] + v[3] * v[3]).sqrt();
+                    [v[0] * inv, v[1] * inv, v[2] * inv, v[3] * inv]
+                })
+                .collect()
+        })
+        .collect();
+    let mut b_s3 = FactorizedBatchS3F32::new(n, m, active, 9407);
+    assert!(b_s3.ray_res_stale());
+    {
+        let refs: Vec<&[[f64; 4]]> = q_lanes.iter().map(|v| v.as_slice()).collect();
+        b_s3.pack_from_slices(&model, &refs);
+    }
+    assert!(!b_s3.ray_res_stale());
+    b_s3.step_sweeps(&model, 8, alpha);
+    assert!(!b_s3.ray_res_stale());
+    {
+        let mut refs: Vec<&mut [[f64; 4]]> =
+            q_lanes.iter_mut().map(|v| v.as_mut_slice()).collect();
+        b_s3.unpack_into_slices(&mut refs);
+    }
+    let ray_s3: Vec<Vec<[f64; 4]>> = q_lanes
+        .iter()
+        .map(|q| model.compute_ray_residual_s3(q))
+        .collect();
+    for i in 0..n {
+        let f_simd = b_s3.local_field_lanes(&model, i);
+        for l in 0..active {
+            let f_ex = model.local_field_fixed_s3(&q_lanes[l], &ray_s3[l], i);
+            let scale = f_ex.iter().map(|v| v.abs()).fold(1.0_f64, f64::max);
+            for (c, &ex_c) in f_ex.iter().enumerate() {
+                assert!((f64::from(f_simd[l][c]) - ex_c).abs() < 1e-4 * scale);
+            }
+        }
+        for inactive in f_simd.iter().skip(active) {
+            assert_eq!(*inactive, [0.0_f32; 4]);
+        }
+    }
+}
+
+#[test]
+#[should_panic(expected = "ray_res is stale")]
+fn local_field_lanes_panics_when_ray_res_is_stale_s1() {
+    let model = build_random_factorized(12, 3, 3, 0.8, 0.3, 9408);
+    let b_s1 = FactorizedBatchS1F32::new(model.num_vars(), model.num_meas(), 3, 1);
+    assert!(b_s1.ray_res_stale());
+    let _ = b_s1.local_field_lanes(&model, 0);
+}
+
+#[test]
+#[should_panic(expected = "ray_res is stale")]
+fn local_field_lanes_panics_when_ray_res_is_stale_s3() {
+    let model = build_random_factorized(12, 3, 3, 0.8, 0.3, 9409);
+    let b_s3 = FactorizedBatchS3F32::new(model.num_vars(), model.num_meas(), 3, 2);
+    assert!(b_s3.ray_res_stale());
+    let _ = b_s3.local_field_lanes(&model, 0);
+}
+
+#[test]
+fn zero_sweeps_with_quench_omits_f32_shadows_and_preserves_determinism() {
+    let model = build_random_factorized(36, 5, 6, 0.85, 0.45, 9505);
+    assert!(model.f32_ready());
+    assert!(!model.f32_shadows_initialized());
+
+    for kernel in [
+        FactorizedKernel::S1,
+        FactorizedKernel::S3,
+        FactorizedKernel::Sa,
+    ] {
+        for no_rgcx in [false, true] {
+            for replicas in [1usize, 4, 10] {
+                let cfg_no_q = FactorizedSolveConfig {
+                    kernel,
+                    replicas,
+                    sweeps: 0,
+                    warmup: 0,
+                    interval: 8,
+                    quench: false,
+                    no_rgcx,
+                    seed: 606,
+                    cores: 1,
+                    exact_f64: false,
+                    ..Default::default()
+                };
+                let r_no_q = solve_factorized(&model, &cfg_no_q).expect("sweeps=0 no quench");
+                assert_eq!(r_no_q.sweeps_executed, 0);
+                assert_eq!(r_no_q.rgcx_passes, 0);
+                assert!(!model.f32_shadows_initialized());
+
+                let mut cfg_q1 = cfg_no_q.clone();
+                cfg_q1.quench = true;
+                let mut cfg_q4 = cfg_q1.clone();
+                cfg_q4.cores = 4;
+
+                let r_q1 = solve_factorized(&model, &cfg_q1).expect("sweeps=0 quench cores=1");
+                let r_q4 = solve_factorized(&model, &cfg_q4).expect("sweeps=0 quench cores=4");
+                assert_eq!(r_q1.sweeps_executed, 0);
+                assert_eq!(r_q1.rgcx_passes, 0);
+                assert!(!model.f32_shadows_initialized());
+                assert_eq!(r_q1.best_x, r_q4.best_x);
+                assert_eq!(r_q1.quench_flips, r_q4.quench_flips);
+                assert!((r_q1.best_energy - r_q4.best_energy).abs() < 1e-12);
+                assert!(r_q1.best_energy <= r_no_q.best_energy + 1e-12);
+                assert!((r_q1.best_energy - model.eval_binary(&r_q1.best_x)).abs() < 1e-10);
+            }
+        }
+    }
+}
+
+#[test]
+fn exact_f64_matrix_across_rgcx_quench_schedule_and_time_limit() {
+    let model = build_random_factorized(36, 5, 6, 0.85, 0.45, 9606);
+    assert!(!model.f32_shadows_initialized());
+
+    for kernel in [FactorizedKernel::S1, FactorizedKernel::S3] {
+        for no_rgcx in [false, true] {
+            for quench in [false, true] {
+                for pair_schedule in [PairSchedule::Butterfly2, PairSchedule::All] {
+                    for time_limit_s in [None, Some(60.0)] {
+                        let cfg1 = FactorizedSolveConfig {
+                            kernel,
+                            replicas: 6,
+                            sweeps: 24,
+                            warmup: 8,
+                            interval: 8,
+                            quench,
+                            no_rgcx,
+                            pair_schedule,
+                            time_limit_s,
+                            seed: 707,
+                            cores: 1,
+                            exact_f64: true,
+                            ..Default::default()
+                        };
+                        let mut cfg4 = cfg1.clone();
+                        cfg4.cores = 4;
+
+                        let r1 = solve_factorized(&model, &cfg1).expect("exact_f64 cores=1");
+                        let r4 = solve_factorized(&model, &cfg4).expect("exact_f64 cores=4");
+
+                        assert!(!r1.f32_simd_used);
+                        assert!(!r4.f32_simd_used);
+                        assert!(!model.f32_shadows_initialized());
+                        assert_eq!(r1.sweeps_executed, 24);
+                        assert_eq!(r1.best_x, r4.best_x);
+                        assert!((r1.best_energy - r4.best_energy).abs() < 1e-12);
+                        assert_eq!(r1.rgcx_stats, r4.rgcx_stats);
+                        assert_eq!(r1.quench_flips, r4.quench_flips);
+                        assert!((r1.best_energy - model.eval_binary(&r1.best_x)).abs() < 1e-10);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn multi_pass_rgcx_large_threshold_release_and_final_drop_exact() {
+    let n = 16_384usize;
+    let m = 128usize;
+    let col_offsets: Vec<u32> = (0..=(n as u32)).collect();
+    let row_idx: Vec<u32> = (0..n).map(|i| (i % m) as u32).collect();
+    let values = vec![0.5_f64; n];
+    let b = vec![32.0_f64; m];
+    let mut reg_edges = Vec::with_capacity(n / 2);
+    for i in (0..n).step_by(2) {
+        reg_edges.push((i as u32, (i + 1) as u32, 0.25));
+    }
+    let model = FactorizedIsing::new(
+        m,
+        n,
+        col_offsets,
+        row_idx,
+        values,
+        b,
+        0.5,
+        reg_edges,
+        Vec::new(),
+    )
+    .expect("valid 16384-var sparse model");
+
+    for kernel in [FactorizedKernel::S1, FactorizedKernel::S3] {
+        let cfg1 = FactorizedSolveConfig {
+            kernel,
+            replicas: 4,
+            sweeps: 16,
+            warmup: 8,
+            interval: 8,
+            quench: false,
+            no_rgcx: false,
+            pair_schedule: PairSchedule::Butterfly2,
+            seed: 808,
+            cores: 1,
+            exact_f64: false,
+            ..Default::default()
+        };
+        let mut cfg2 = cfg1.clone();
+        cfg2.cores = 2;
+
+        let r1 = solve_factorized(&model, &cfg1).expect("large-threshold cores=1");
+        let r2 = solve_factorized(&model, &cfg2).expect("large-threshold cores=2");
+        assert!(r1.f32_simd_used);
+        assert_eq!(r1.rgcx_passes, 2);
+        assert_eq!(r1.best_x, r2.best_x);
+        assert_eq!(r1.rgcx_stats, r2.rgcx_stats);
+        assert!((r1.best_energy - model.eval_binary(&r1.best_x)).abs() < 1e-8);
+    }
+}

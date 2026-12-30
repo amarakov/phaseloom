@@ -7,14 +7,17 @@ use serde::{Deserialize, Serialize};
 use std::collections::BinaryHeap;
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
+use std::ops::{Deref, DerefMut};
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::Instant;
 
 pub const PLF_MAGIC: &[u8; 8] = b"PLFACT01";
 const REFRESH_PERIOD: usize = 16;
 const F32_REFRESH_PERIOD: usize = 8;
 const MAX_PLF_ELEMS: u64 = 1_000_000_000;
+const F64_SCRATCH_RAM_BUDGET_BYTES: usize = 512 * 1024 * 1024;
+const SCRATCH_MUTEX_RELEASE_THRESHOLD: usize = 16_384;
 
 #[cfg(target_arch = "aarch64")]
 mod simd_f32 {
@@ -662,10 +665,11 @@ impl FactorizedIsing {
             } else {
                 0.5
             };
-        let mut r_bar = vec![0.0_f64; num_meas];
+        let mut r_bar = g;
         for m in 0..num_meas {
             r_bar[m] = (mu * x_bar).mul_add(a_ones[m], -b[m]);
         }
+        drop(a_ones);
 
         let mut field_mags: Vec<f64> = Vec::with_capacity(num_vars);
         let mut diag_energies: Vec<f64> = Vec::with_capacity(num_vars);
@@ -693,12 +697,15 @@ impl FactorizedIsing {
                 diag_energies.push(de);
             }
         }
+        drop(r_bar);
         let field_scale = median_positive(&mut field_mags).unwrap_or(1.0);
+        drop(field_mags);
         let energy_scale = if let Some(m) = median_positive(&mut diag_energies) {
             m
         } else {
             field_scale
         };
+        drop(diag_energies);
 
         let f32_ready = mu.is_finite()
             && mu.abs() <= 1e7
@@ -2052,6 +2059,9 @@ impl FactorizedIsing {
         for k in 0..num_reg {
             reg_edges.push((reg_u[k], reg_v[k], reg_w[k]));
         }
+        drop(reg_u);
+        drop(reg_v);
+        drop(reg_w);
         let linear = if has_linear_u64 == 1 {
             read_f64_vec(&mut r, num_vars)?
         } else {
@@ -2064,6 +2074,7 @@ impl FactorizedIsing {
         {
             return Err(format!("trailing garbage bytes in '{}'", path.display()));
         }
+        drop(r);
 
         Self::new(
             num_meas,
@@ -2404,6 +2415,117 @@ impl FactorizedRgcxStats {
     }
 }
 
+struct BoundedScratchState<T> {
+    free: Vec<T>,
+    in_use: usize,
+}
+
+struct BoundedScratchPool<T> {
+    state: Mutex<BoundedScratchState<T>>,
+    cv: Condvar,
+    max_slots: usize,
+}
+
+struct BoundedScratchGuard<'a, T> {
+    pool: &'a BoundedScratchPool<T>,
+    item: Option<T>,
+}
+
+impl<T> BoundedScratchPool<T> {
+    fn new(max_slots: usize) -> Self {
+        Self {
+            state: Mutex::new(BoundedScratchState {
+                free: Vec::new(),
+                in_use: 0,
+            }),
+            cv: Condvar::new(),
+            max_slots: max_slots.max(1),
+        }
+    }
+
+    fn checkout(&self, fallback: impl FnOnce() -> T) -> BoundedScratchGuard<'_, T> {
+        let existing = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(item) = st.free.pop() {
+                    st.in_use += 1;
+                    break Some(item);
+                }
+                if st.in_use < self.max_slots {
+                    st.in_use += 1;
+                    break None;
+                }
+                st = self.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        let item = match existing {
+            Some(item) => item,
+            None => match std::panic::catch_unwind(std::panic::AssertUnwindSafe(fallback)) {
+                Ok(item) => item,
+                Err(payload) => {
+                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.in_use -= 1;
+                    self.cv.notify_one();
+                    std::panic::resume_unwind(payload);
+                }
+            },
+        };
+        BoundedScratchGuard {
+            pool: self,
+            item: Some(item),
+        }
+    }
+
+    fn clear(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.free.clear();
+        st.free.shrink_to_fit();
+    }
+
+    #[cfg(test)]
+    fn free_len(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .free
+            .len()
+    }
+}
+
+impl<T> Deref for BoundedScratchGuard<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &Self::Target {
+        self.item.as_ref().expect("bounded scratch guard occupied")
+    }
+}
+
+impl<T> DerefMut for BoundedScratchGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.item.as_mut().expect("bounded scratch guard occupied")
+    }
+}
+
+impl<T> Drop for BoundedScratchGuard<'_, T> {
+    fn drop(&mut self) {
+        let item = self.item.take();
+        let mut st = self.pool.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(item) = item {
+            if st.free.len() < self.pool.max_slots {
+                st.free.push(item);
+            }
+        }
+        st.in_use -= 1;
+        self.pool.cv.notify_one();
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ReplicaContInit {
+    None,
+    F64 { init_ray_res: bool },
+    F32,
+}
+
 #[derive(Debug, Clone)]
 enum ContState {
     None,
@@ -2513,8 +2635,7 @@ impl FactorizedReplica {
         model: &FactorizedIsing,
         kernel: FactorizedKernel,
         seed: u64,
-        init_ray_res: bool,
-        use_f32_cont: bool,
+        cont_init: ReplicaContInit,
         alloc_order: bool,
     ) -> Self {
         let n = model.num_vars;
@@ -2528,42 +2649,62 @@ impl FactorizedReplica {
             FactorizedKernel::S1 => {
                 let dist = Uniform::new(0.0_f64, 2.0 * std::f64::consts::PI)
                     .expect("valid uniform range");
-                if use_f32_cont {
-                    let mut u = Vec::with_capacity(n);
-                    let mut x = Vec::with_capacity(n);
-                    for _ in 0..n {
-                        let ang = dist.sample(&mut rng);
-                        let (s, c) = ang.sin_cos();
-                        u.push([c as f32, s as f32]);
-                        x.push(u8::from(c >= 0.0));
+                match cont_init {
+                    ReplicaContInit::None => {
+                        let mut x = Vec::with_capacity(n);
+                        for _ in 0..n {
+                            let ang = dist.sample(&mut rng);
+                            let (_, c) = ang.sin_cos();
+                            x.push(u8::from(c >= 0.0));
+                        }
+                        (x, ContState::None)
                     }
-                    (x, ContState::S1F32 { u, dirty: true })
-                } else {
-                    let mut u = Vec::with_capacity(n);
-                    let mut x = Vec::with_capacity(n);
-                    for _ in 0..n {
-                        let ang = dist.sample(&mut rng);
-                        let (s, c) = ang.sin_cos();
-                        u.push([c, s]);
-                        x.push(u8::from(c >= 0.0));
+                    ReplicaContInit::F32 => {
+                        let mut u = Vec::with_capacity(n);
+                        let mut x = Vec::with_capacity(n);
+                        for _ in 0..n {
+                            let ang = dist.sample(&mut rng);
+                            let (s, c) = ang.sin_cos();
+                            u.push([c as f32, s as f32]);
+                            x.push(u8::from(c >= 0.0));
+                        }
+                        (x, ContState::S1F32 { u, dirty: true })
                     }
-                    let ray_res = if init_ray_res {
-                        model.compute_ray_residual_s1(&u)
-                    } else {
-                        Vec::new()
-                    };
-                    (
-                        x,
-                        ContState::S1 {
-                            u,
-                            ray_res,
-                            dirty: !init_ray_res,
-                        },
-                    )
+                    ReplicaContInit::F64 { init_ray_res } => {
+                        let mut u = Vec::with_capacity(n);
+                        let mut x = Vec::with_capacity(n);
+                        for _ in 0..n {
+                            let ang = dist.sample(&mut rng);
+                            let (s, c) = ang.sin_cos();
+                            u.push([c, s]);
+                            x.push(u8::from(c >= 0.0));
+                        }
+                        let ray_res = if init_ray_res {
+                            model.compute_ray_residual_s1(&u)
+                        } else {
+                            Vec::new()
+                        };
+                        (
+                            x,
+                            ContState::S1 {
+                                u,
+                                ray_res,
+                                dirty: !init_ray_res,
+                            },
+                        )
+                    }
                 }
             }
-            FactorizedKernel::S3 => {
-                if use_f32_cont {
+            FactorizedKernel::S3 => match cont_init {
+                ReplicaContInit::None => {
+                    let mut x = Vec::with_capacity(n);
+                    for _ in 0..n {
+                        let v = random_unit_4d(&mut rng);
+                        x.push(u8::from(v[0] >= 0.0));
+                    }
+                    (x, ContState::None)
+                }
+                ReplicaContInit::F32 => {
                     let mut q = Vec::with_capacity(n);
                     let mut x = Vec::with_capacity(n);
                     for _ in 0..n {
@@ -2572,7 +2713,8 @@ impl FactorizedReplica {
                         q.push([v[0] as f32, v[1] as f32, v[2] as f32, v[3] as f32]);
                     }
                     (x, ContState::S3F32 { q, dirty: true })
-                } else {
+                }
+                ReplicaContInit::F64 { init_ray_res } => {
                     let mut q = Vec::with_capacity(n);
                     let mut x = Vec::with_capacity(n);
                     for _ in 0..n {
@@ -2594,7 +2736,7 @@ impl FactorizedReplica {
                         },
                     )
                 }
-            }
+            },
             FactorizedKernel::Sa => {
                 let mut x = Vec::with_capacity(n);
                 for _ in 0..n {
@@ -3153,12 +3295,21 @@ impl FactorizedBatchS1F32 {
         self.rebuild_ray_residual_f64_with_scratch(model, scratch);
     }
 
+    #[inline]
+    pub fn ray_res_stale(&self) -> bool {
+        self.ray_res_stale
+    }
+
     pub fn refresh_ray_residual_f64(&mut self, model: &FactorizedIsing) {
         let mut scratch = vec![[[0.0_f64; 8]; 2]; model.num_meas];
         self.refresh_ray_residual_f64_with_scratch(model, &mut scratch);
     }
 
     pub fn local_field_lanes(&self, model: &FactorizedIsing, i: usize) -> [[f32; 2]; 8] {
+        assert!(
+            !self.ray_res_stale,
+            "ray_res is stale; call pack_from_slices or refresh_ray_residual_f64 first"
+        );
         let shadows = model.f32_shadows();
         let zero = F32x8::splat(0.0);
         let coeff_v = F32x8::splat((-0.25 * model.mu * model.mu) as f32);
@@ -3192,15 +3343,20 @@ impl FactorizedBatchS1F32 {
         f0.store(&mut out0);
         f1.store(&mut out1);
         let mut res = [[0.0_f32; 2]; 8];
-        for l in 0..8 {
+        for l in 0..self.active_lanes {
             res[l] = [out0[l], out1[l]];
         }
         res
     }
 
     pub fn step_sweeps(&mut self, model: &FactorizedIsing, num_sweeps: usize, alpha_rad: f64) {
-        let scratch_pool = ScratchPool::new(Vec::new());
+        let scratch_pool = BoundedScratchPool::new(1);
         self.step_sweeps_with_pool(model, num_sweeps, alpha_rad, &scratch_pool);
+        if num_sweeps > 0 && self.ray_res_stale {
+            let mut scratch =
+                scratch_pool.checkout(|| vec![[[0.0_f64; 8]; 2]; model.num_meas]);
+            self.rebuild_ray_residual_f64_with_scratch(model, &mut scratch);
+        }
     }
 
     fn step_sweeps_with_pool(
@@ -3208,7 +3364,7 @@ impl FactorizedBatchS1F32 {
         model: &FactorizedIsing,
         num_sweeps: usize,
         alpha_rad: f64,
-        scratch_pool: &ScratchPool<Vec<[[f64; 8]; 2]>>,
+        scratch_pool: &BoundedScratchPool<Vec<[[f64; 8]; 2]>>,
     ) {
         assert_eq!(self.u.len(), model.num_vars);
         assert_eq!(self.ray_res.len(), model.num_meas);
@@ -3553,12 +3709,21 @@ impl FactorizedBatchS3F32 {
         self.rebuild_ray_residual_f64_with_scratch(model, scratch);
     }
 
+    #[inline]
+    pub fn ray_res_stale(&self) -> bool {
+        self.ray_res_stale
+    }
+
     pub fn refresh_ray_residual_f64(&mut self, model: &FactorizedIsing) {
         let mut scratch = vec![[[0.0_f64; 8]; 4]; model.num_meas];
         self.refresh_ray_residual_f64_with_scratch(model, &mut scratch);
     }
 
     pub fn local_field_lanes(&self, model: &FactorizedIsing, i: usize) -> [[f32; 4]; 8] {
+        assert!(
+            !self.ray_res_stale,
+            "ray_res is stale; call pack_from_slices or refresh_ray_residual_f64 first"
+        );
         let shadows = model.f32_shadows();
         let zero = F32x8::splat(0.0);
         let coeff_v = F32x8::splat((-0.25 * model.mu * model.mu) as f32);
@@ -3604,15 +3769,20 @@ impl FactorizedBatchS3F32 {
         f2.store(&mut o2);
         f3.store(&mut o3);
         let mut res = [[0.0_f32; 4]; 8];
-        for l in 0..8 {
+        for l in 0..self.active_lanes {
             res[l] = [o0[l], o1[l], o2[l], o3[l]];
         }
         res
     }
 
     pub fn step_sweeps(&mut self, model: &FactorizedIsing, num_sweeps: usize, alpha_rad: f64) {
-        let scratch_pool = ScratchPool::new(Vec::new());
+        let scratch_pool = BoundedScratchPool::new(1);
         self.step_sweeps_with_pool(model, num_sweeps, alpha_rad, &scratch_pool);
+        if num_sweeps > 0 && self.ray_res_stale {
+            let mut scratch =
+                scratch_pool.checkout(|| vec![[[0.0_f64; 8]; 4]; model.num_meas]);
+            self.rebuild_ray_residual_f64_with_scratch(model, &mut scratch);
+        }
     }
 
     fn step_sweeps_with_pool(
@@ -3620,7 +3790,7 @@ impl FactorizedBatchS3F32 {
         model: &FactorizedIsing,
         num_sweeps: usize,
         alpha_rad: f64,
-        scratch_pool: &ScratchPool<Vec<[[f64; 8]; 4]>>,
+        scratch_pool: &BoundedScratchPool<Vec<[[f64; 8]; 4]>>,
     ) {
         assert_eq!(self.q.len(), model.num_vars);
         assert_eq!(self.ray_res.len(), model.num_meas);
@@ -4390,12 +4560,14 @@ fn run_greedy_cluster_seed(
 
     ws.next_ray_stamp();
     let s_stamp = ws.cur_ray_stamp;
+    ws.touched_rays.clear();
     let slo = ws.rej_ray_offsets[seed] as usize;
     let shi = ws.rej_ray_offsets[seed + 1] as usize;
     for idx in slo..shi {
         let m = ws.rej_ray_idx[idx] as usize;
         ws.ray_stamp[m] = s_stamp;
         ws.delta_r[m] = ws.rej_ray_val[idx];
+        ws.touched_rays.push(m as u32);
     }
     let mut cur_sum_g = ws.rej_g_cur[seed];
     let mut cur_norm_sq = ws.rej_norm_sq[seed];
@@ -4466,6 +4638,7 @@ fn run_greedy_cluster_seed(
             if ws.ray_stamp[m] != s_stamp {
                 ws.ray_stamp[m] = s_stamp;
                 ws.delta_r[m] = dr_b;
+                ws.touched_rays.push(m as u32);
             } else {
                 ws.delta_r[m] += dr_b;
             }
@@ -4473,9 +4646,19 @@ fn run_greedy_cluster_seed(
         cur_norm_sq = pick_norm_sq;
         cur_de = cur_sum_g + 0.5 * cur_norm_sq;
         if cur_de < *best_de {
-            *best_de = cur_de;
-            ws.best_subset.clear();
-            ws.best_subset.extend_from_slice(&ws.cand_subset);
+            *total_ray_ops += ws.touched_rays.len();
+            let mut fresh_norm_sq = 0.0_f64;
+            for &m_u32 in &ws.touched_rays {
+                let r = ws.delta_r[m_u32 as usize];
+                fresh_norm_sq = r.mul_add(r, fresh_norm_sq);
+            }
+            cur_norm_sq = fresh_norm_sq;
+            cur_de = cur_sum_g + 0.5 * cur_norm_sq;
+            if cur_de < *best_de {
+                *best_de = cur_de;
+                ws.best_subset.clear();
+                ws.best_subset.extend_from_slice(&ws.cand_subset);
+            }
         }
     }
 
@@ -5036,6 +5219,7 @@ pub fn solve_factorized(
     let t_start = Instant::now();
     let parallel = effective_cores > 1 && cfg.replicas > 1;
     let rgcx_enabled = !cfg.no_rgcx && cfg.replicas >= 2;
+    let need_pool = parallel && (rgcx_enabled || cfg.quench || !use_f32_w8 || cfg.replicas > 8);
 
     if use_f32_w8 && cfg.sweeps > 0 {
         let _ = model.f32_shadows();
@@ -5052,11 +5236,39 @@ pub fn solve_factorized(
         let num_batches = cfg.replicas.div_ceil(8);
         let mut s1_batches: Vec<FactorizedBatchS1F32> = Vec::new();
         let mut s3_batches: Vec<FactorizedBatchS3F32> = Vec::new();
-        let mut replicas: Vec<FactorizedReplica> = if use_f32_w8 && !rgcx_enabled {
+        let mut replicas: Vec<FactorizedReplica> = if cfg.sweeps == 0 {
+            if need_pool {
+                seeds
+                    .par_iter()
+                    .map(|&s| {
+                        FactorizedReplica::new(
+                            model,
+                            cfg.kernel,
+                            s,
+                            ReplicaContInit::None,
+                            false,
+                        )
+                    })
+                    .collect()
+            } else {
+                seeds
+                    .iter()
+                    .map(|&s| {
+                        FactorizedReplica::new(
+                            model,
+                            cfg.kernel,
+                            s,
+                            ReplicaContInit::None,
+                            false,
+                        )
+                    })
+                    .collect()
+            }
+        } else if use_f32_w8 && !rgcx_enabled {
             match cfg.kernel {
                 FactorizedKernel::S1 => {
                     let batch_inits: Vec<(FactorizedBatchS1F32, Vec<FactorizedReplica>)> =
-                        if parallel && num_batches > 1 {
+                        if need_pool && num_batches > 1 {
                             (0..num_batches)
                                 .into_par_iter()
                                 .map(|b| {
@@ -5094,7 +5306,7 @@ pub fn solve_factorized(
                 }
                 FactorizedKernel::S3 => {
                     let batch_inits: Vec<(FactorizedBatchS3F32, Vec<FactorizedReplica>)> =
-                        if parallel && num_batches > 1 {
+                        if need_pool && num_batches > 1 {
                             (0..num_batches)
                                 .into_par_iter()
                                 .map(|b| {
@@ -5133,36 +5345,21 @@ pub fn solve_factorized(
                 FactorizedKernel::Sa => unreachable!(),
             }
         } else {
-            let init_ray_res = !use_f32_w8 && cfg.sweeps > 0;
-            let use_f32_cont = use_f32_w8;
+            let cont_init = if use_f32_w8 {
+                ReplicaContInit::F32
+            } else {
+                ReplicaContInit::F64 { init_ray_res: true }
+            };
             let alloc_order = !use_f32_w8;
-            let reps = if parallel {
+            let reps = if need_pool {
                 seeds
                     .par_iter()
-                    .map(|&s| {
-                        FactorizedReplica::new(
-                            model,
-                            cfg.kernel,
-                            s,
-                            init_ray_res,
-                            use_f32_cont,
-                            alloc_order,
-                        )
-                    })
+                    .map(|&s| FactorizedReplica::new(model, cfg.kernel, s, cont_init, alloc_order))
                     .collect()
             } else {
                 seeds
                     .iter()
-                    .map(|&s| {
-                        FactorizedReplica::new(
-                            model,
-                            cfg.kernel,
-                            s,
-                            init_ray_res,
-                            use_f32_cont,
-                            alloc_order,
-                        )
-                    })
+                    .map(|&s| FactorizedReplica::new(model, cfg.kernel, s, cont_init, alloc_order))
                     .collect()
             };
             if use_f32_w8 && cfg.kernel == FactorizedKernel::S1 {
@@ -5193,14 +5390,24 @@ pub fn solve_factorized(
             reps
         };
 
-        let mut s1_f64_scratch: ScratchPool<Vec<[[f64; 8]; 2]>> = ScratchPool::new(Vec::new());
-        let mut s3_f64_scratch: ScratchPool<Vec<[[f64; 8]; 4]>> = ScratchPool::new(Vec::new());
-
-        let ws_pool: Option<ScratchPool<ButterflyWorkspace>> = if rgcx_enabled && cfg.sweeps > 0 {
-            Some(ScratchPool::new(Vec::new()))
-        } else {
-            None
+        let f64_scratch_max_slots = |elem_bytes: usize| -> usize {
+            let max_par = effective_cores.min(num_batches).max(1);
+            let buf_bytes = model.num_meas.saturating_mul(elem_bytes);
+            if buf_bytes == 0 {
+                max_par
+            } else {
+                (F64_SCRATCH_RAM_BUDGET_BYTES / buf_bytes).clamp(1, max_par)
+            }
         };
+        let s1_f64_scratch: BoundedScratchPool<Vec<[[f64; 8]; 2]>> =
+            BoundedScratchPool::new(f64_scratch_max_slots(std::mem::size_of::<[[f64; 8]; 2]>()));
+        let s3_f64_scratch: BoundedScratchPool<Vec<[[f64; 8]; 4]>> =
+            BoundedScratchPool::new(f64_scratch_max_slots(std::mem::size_of::<[[f64; 8]; 4]>()));
+        let large_scratch_release = use_f32_w8
+            && (model.num_meas >= SCRATCH_MUTEX_RELEASE_THRESHOLD
+                || model.num_vars >= SCRATCH_MUTEX_RELEASE_THRESHOLD);
+
+        let mut ws_pool: Option<ScratchPool<ButterflyWorkspace>> = None;
         let rgcx_schedule: Option<FactorizedRgcxSchedule> = if rgcx_enabled && cfg.sweeps > 0 {
             Some(FactorizedRgcxSchedule::new(cfg.replicas, cfg.pair_schedule))
         } else {
@@ -5302,7 +5509,7 @@ pub fn solve_factorized(
                                 unpack_s1_batch_binary_into_replicas(model, batch, rep_chunk);
                             }
                         };
-                        if parallel && s1_batches.len() > 1 {
+                        if need_pool && s1_batches.len() > 1 {
                             s1_batches
                                 .par_iter_mut()
                                 .zip(replicas.par_chunks_mut(8))
@@ -5312,7 +5519,7 @@ pub fn solve_factorized(
                                 run_batch(pair);
                             }
                         }
-                    } else if parallel {
+                    } else if need_pool {
                         replicas.par_iter_mut().for_each(|rep| {
                             rep.step_s1_sweeps(model, step_len, alpha_rad);
                         });
@@ -5359,7 +5566,7 @@ pub fn solve_factorized(
                                 unpack_s3_batch_binary_into_replicas(model, batch, rep_chunk);
                             }
                         };
-                        if parallel && s3_batches.len() > 1 {
+                        if need_pool && s3_batches.len() > 1 {
                             s3_batches
                                 .par_iter_mut()
                                 .zip(replicas.par_chunks_mut(8))
@@ -5369,7 +5576,7 @@ pub fn solve_factorized(
                                 run_batch(pair);
                             }
                         }
-                    } else if parallel {
+                    } else if need_pool {
                         replicas.par_iter_mut().for_each(|rep| {
                             rep.step_s3_sweeps(model, step_len, alpha_rad);
                         });
@@ -5380,7 +5587,7 @@ pub fn solve_factorized(
                     }
                 }
                 FactorizedKernel::Sa => {
-                    if parallel {
+                    if need_pool {
                         replicas.par_iter_mut().for_each(|rep| {
                             rep.step_sa_sweeps(
                                 model,
@@ -5417,11 +5624,26 @@ pub fn solve_factorized(
                 }
             }
 
-            if let (Some(ws_pool_ref), Some(schedule_ref)) = (&ws_pool, &rgcx_schedule) {
-                if use_f32_w8 && model.num_meas >= 16384 {
-                    s1_f64_scratch = ScratchPool::new(Vec::new());
-                    s3_f64_scratch = ScratchPool::new(Vec::new());
+            let final_sweep = sweep >= cfg.sweeps;
+            if final_sweep {
+                s1_batches.clear();
+                s1_batches.shrink_to_fit();
+                s3_batches.clear();
+                s3_batches.shrink_to_fit();
+                s1_f64_scratch.clear();
+                s3_f64_scratch.clear();
+                for rep in &mut replicas {
+                    rep.cont = ContState::None;
+                    rep.order = Vec::new();
                 }
+            }
+
+            if let Some(schedule_ref) = &rgcx_schedule {
+                if large_scratch_release && !final_sweep {
+                    s1_f64_scratch.clear();
+                    s3_f64_scratch.clear();
+                }
+                let ws_pool_ref = ws_pool.get_or_insert_with(|| ScratchPool::new(Vec::new()));
                 let t_r = Instant::now();
                 let pass_st = run_rgcx_pass(
                     model,
@@ -5429,11 +5651,14 @@ pub fn solve_factorized(
                     ws_pool_ref,
                     schedule_ref,
                     &mut rgcx_order,
-                    parallel,
+                    need_pool,
                 );
                 rgcx_s += t_r.elapsed().as_secs_f64();
                 rgcx_passes += 1;
                 rgcx_stats.merge(pass_st);
+                if large_scratch_release || final_sweep {
+                    ws_pool = None;
+                }
 
                 for rep in &replicas {
                     if rep.best_energy < best_energy {
@@ -5461,7 +5686,7 @@ pub fn solve_factorized(
                 rep.best_x = Vec::new();
             }
             let t_q = Instant::now();
-            let q_results: Vec<(f64, usize)> = if parallel {
+            let q_results: Vec<(f64, usize)> = if need_pool {
                 replicas
                     .par_iter_mut()
                     .map_init(SwapQuenchScratch::new, |swap_scratch, rep| {
@@ -5538,7 +5763,7 @@ pub fn solve_factorized(
         rgcx_passes,
         rgcx_stats,
         quench_flips,
-    ) = if parallel {
+    ) = if need_pool {
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(effective_cores)
             .build()
@@ -5635,59 +5860,133 @@ mod tests {
         let m = model.num_meas();
 
         let mut b_s1 = FactorizedBatchS1F32::new(n, m, 3, 42);
-        assert!(b_s1.ray_res_stale);
+        assert!(b_s1.ray_res_stale());
         let u_init: Vec<Vec<[f32; 2]>> = (0..3).map(|_| vec![[0.6_f32, 0.8_f32]; n]).collect();
         let u_refs: Vec<&[[f32; 2]]> = u_init.iter().map(|v| v.as_slice()).collect();
         let mut scratch_s1 = vec![[[0.0_f64; 8]; 2]; m];
         b_s1.pack_from_f32_slices_with_scratch(&model, &u_refs, &mut scratch_s1);
-        assert!(!b_s1.ray_res_stale);
+        assert!(!b_s1.ray_res_stale());
 
-        let pool_zero = ScratchPool::new(Vec::new());
+        let pool_zero = BoundedScratchPool::new(1);
         b_s1.step_sweeps_with_pool(&model, 4, 25.0_f64.to_radians(), &pool_zero);
-        assert!(b_s1.ray_res_stale);
-        assert_eq!(pool_zero.into_inner().len(), 0);
+        assert!(b_s1.ray_res_stale());
+        assert_eq!(pool_zero.free_len(), 0);
 
-        let pool_one = ScratchPool::new(Vec::new());
+        let pool_one = BoundedScratchPool::new(1);
         b_s1.step_sweeps_with_pool(&model, 4, 25.0_f64.to_radians(), &pool_one);
-        assert!(b_s1.ray_res_stale);
-        assert_eq!(pool_one.into_inner().len(), 1);
+        assert!(b_s1.ray_res_stale());
+        assert_eq!(pool_one.free_len(), 1);
 
         let mut b_s3 = FactorizedBatchS3F32::new(n, m, 5, 43);
-        assert!(b_s3.ray_res_stale);
+        assert!(b_s3.ray_res_stale());
         let q_init: Vec<Vec<[f32; 4]>> = (0..5)
             .map(|_| vec![[0.5_f32, 0.5_f32, 0.5_f32, 0.5_f32]; n])
             .collect();
         let q_refs: Vec<&[[f32; 4]]> = q_init.iter().map(|v| v.as_slice()).collect();
         let mut scratch_s3 = vec![[[0.0_f64; 8]; 4]; m];
         b_s3.pack_from_f32_slices_with_scratch(&model, &q_refs, &mut scratch_s3);
-        assert!(!b_s3.ray_res_stale);
+        assert!(!b_s3.ray_res_stale());
 
-        let pool_s3_zero = ScratchPool::new(Vec::new());
+        let pool_s3_zero = BoundedScratchPool::new(1);
         b_s3.step_sweeps_with_pool(&model, 4, 25.0_f64.to_radians(), &pool_s3_zero);
-        assert!(b_s3.ray_res_stale);
-        assert_eq!(pool_s3_zero.into_inner().len(), 0);
+        assert!(b_s3.ray_res_stale());
+        assert_eq!(pool_s3_zero.free_len(), 0);
 
-        let pool_s3_reuse = ScratchPool::new(Vec::new());
+        let pool_s3_reuse = BoundedScratchPool::new(1);
         b_s3.step_sweeps_with_pool(&model, 16, 25.0_f64.to_radians(), &pool_s3_reuse);
-        assert!(b_s3.ray_res_stale);
-        assert_eq!(pool_s3_reuse.into_inner().len(), 1);
+        assert!(b_s3.ray_res_stale());
+        assert_eq!(pool_s3_reuse.free_len(), 1);
+    }
+
+    #[test]
+    fn bounded_scratch_pool_enforces_max_slots_under_rayon_contention() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let pool = BoundedScratchPool::<usize>::new(2);
+        let active = AtomicUsize::new(0);
+        let peak_active = AtomicUsize::new(0);
+        let total_allocs = AtomicUsize::new(0);
+        let completed = AtomicUsize::new(0);
+
+        let tp = rayon::ThreadPoolBuilder::new()
+            .num_threads(8)
+            .build()
+            .expect("build test thread pool");
+        tp.install(|| {
+            (0..64usize).into_par_iter().for_each(|task_id| {
+                let mut guard = pool.checkout(|| total_allocs.fetch_add(1, Ordering::SeqCst));
+                let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                let mut prev = peak_active.load(Ordering::SeqCst);
+                while cur > prev {
+                    match peak_active.compare_exchange_weak(
+                        prev,
+                        cur,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    ) {
+                        Ok(_) => break,
+                        Err(actual) => prev = actual,
+                    }
+                }
+                assert!(cur <= 2);
+                *guard = task_id;
+                for _ in 0..8 {
+                    std::thread::yield_now();
+                }
+                active.fetch_sub(1, Ordering::SeqCst);
+                completed.fetch_add(1, Ordering::SeqCst);
+            });
+        });
+
+        assert_eq!(completed.load(Ordering::SeqCst), 64);
+        assert!(peak_active.load(Ordering::SeqCst) <= 2);
+        assert!(total_allocs.load(Ordering::SeqCst) <= 2);
+        assert!(pool.free_len() <= 2);
+
+        pool.clear();
+        assert_eq!(pool.free_len(), 0);
+        {
+            let guard = pool.checkout(|| 77usize);
+            assert_eq!(*guard, 77);
+        }
+        assert_eq!(pool.free_len(), 1);
     }
 
     #[test]
     fn replica_memory_variants_omit_order_and_cont_when_appropriate() {
         let model = build_small_test_model(32, 20, 2002);
 
-        let rep_s1_f32 = FactorizedReplica::new(&model, FactorizedKernel::S1, 1, false, true, false);
+        let rep_s1_f32 =
+            FactorizedReplica::new(&model, FactorizedKernel::S1, 1, ReplicaContInit::F32, false);
         assert_eq!(rep_s1_f32.order.capacity(), 0);
         assert!(matches!(rep_s1_f32.cont, ContState::S1F32 { .. }));
 
-        let rep_s3_f32 = FactorizedReplica::new(&model, FactorizedKernel::S3, 2, false, true, false);
+        let rep_s3_f32 =
+            FactorizedReplica::new(&model, FactorizedKernel::S3, 2, ReplicaContInit::F32, false);
         assert_eq!(rep_s3_f32.order.capacity(), 0);
         assert!(matches!(rep_s3_f32.cont, ContState::S3F32 { .. }));
 
-        let rep_s1_f64 = FactorizedReplica::new(&model, FactorizedKernel::S1, 3, false, false, true);
+        let rep_s1_f64 = FactorizedReplica::new(
+            &model,
+            FactorizedKernel::S1,
+            3,
+            ReplicaContInit::F64 {
+                init_ray_res: false,
+            },
+            true,
+        );
         assert_eq!(rep_s1_f64.order.len(), 32);
         assert!(matches!(rep_s1_f64.cont, ContState::S1 { .. }));
+
+        let rep_zero_s1 =
+            FactorizedReplica::new(&model, FactorizedKernel::S1, 4, ReplicaContInit::None, false);
+        assert_eq!(rep_zero_s1.order.capacity(), 0);
+        assert!(matches!(rep_zero_s1.cont, ContState::None));
+
+        let rep_zero_s3 =
+            FactorizedReplica::new(&model, FactorizedKernel::S3, 5, ReplicaContInit::None, false);
+        assert_eq!(rep_zero_s3.order.capacity(), 0);
+        assert!(matches!(rep_zero_s3.cont, ContState::None));
 
         let seeds = [10u64, 20, 30];
         let (_b1, reps_s1) = init_s1_batch_no_rgcx(&model, 3, 99, &seeds);
@@ -5858,7 +6157,55 @@ mod tests {
             &mut best_de,
             &mut total_ray_ops,
         );
-        assert!(total_ray_ops <= MULTI_CLUSTER_RAY_OP_BUDGET + 2 * rays_per_cluster);
+        assert!(total_ray_ops <= MULTI_CLUSTER_RAY_OP_BUDGET + 2 * rays_per_cluster + num_meas);
         assert!(ws.rej_in_subset.iter().all(|&v| v == 0));
+    }
+
+    #[test]
+    fn greedy_cluster_seed_exact_recheck_guards_extreme_mu_cancellation() {
+        let model = FactorizedIsing::new(
+            2,
+            4,
+            vec![0, 0, 0, 0, 0],
+            Vec::new(),
+            Vec::new(),
+            vec![0.0, 0.0],
+            1.0,
+            Vec::new(),
+            Vec::new(),
+        )
+        .expect("valid extreme cancellation model");
+        let mut ws = ButterflyWorkspace::new(&model);
+        let big = 1.0e8_f64;
+        ws.rej_ray_offsets = vec![0, 2, 4, 6];
+        ws.rej_ray_idx = vec![0, 1, 0, 1, 0, 1];
+        ws.rej_ray_val = vec![big, 1.0, -big, -1.0, 0.0, 3.0];
+        ws.rej_d_reg = vec![0.0; 3];
+        ws.rej_d_lin = vec![0.0; 3];
+        ws.rej_norm_sq = vec![big * big + 1.0, big * big + 1.0, 9.0];
+        ws.rej_g_cur = vec![-5.0, -5.0, -1.0];
+        ws.rej_de_cur = vec![
+            -5.0 + 0.5 * (big * big + 1.0),
+            -5.0 + 0.5 * (big * big + 1.0),
+            3.5,
+        ];
+        ws.rej_used = vec![0; 3];
+        ws.rej_in_subset = vec![0; 3];
+        ws.rej_order = vec![0, 1, 2];
+
+        let mut best_de = -1e-9;
+        let mut total_ray_ops = 0usize;
+        run_greedy_cluster_seed(
+            &mut ws,
+            0,
+            3,
+            -11.0,
+            1e-9,
+            &mut best_de,
+            &mut total_ray_ops,
+        );
+        assert_eq!(ws.best_subset, vec![0, 1]);
+        assert!((best_de - (-10.0)).abs() < 1e-9);
+        assert!(total_ray_ops > 0);
     }
 }
