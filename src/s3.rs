@@ -1,6 +1,6 @@
 use crate::graph::{Adjacency, Graph, VertexColoring, INDEX_MASK_U32, SIGN_BIT_U32};
 use crate::rgcx::{
-    PairSchedule, RgcxEngine, RgcxPassStats, RgcxReplica, S3ReplicaF64, ScratchPool,
+    PairSchedule, RgcxEngine, RgcxPassStats, RgcxReplica, S3ReplicaF32, S3ReplicaF64, ScratchPool,
 };
 use crate::s1::U16_HALF_TURN;
 use rand::SeedableRng;
@@ -38,6 +38,13 @@ pub trait VecF32: Copy + Send + Sync {
     fn rsqrt_nr1(self) -> Self;
     fn rsqrt_nr2(self) -> Self;
     fn select_gt(lhs: Self, rhs: Self, a: Self, b: Self) -> Self;
+
+    #[inline(always)]
+    fn lane_at(self, lane: usize) -> f32 {
+        let mut arr = Self::LaneArray::default();
+        self.store_array(&mut arr);
+        arr.as_ref()[lane]
+    }
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -265,6 +272,19 @@ mod arch {
                 Self(vbslq_f32(m, a.0, b.0))
             }
         }
+
+        #[inline(always)]
+        fn lane_at(self, lane: usize) -> f32 {
+            unsafe {
+                match lane {
+                    0 => vgetq_lane_f32::<0>(self.0),
+                    1 => vgetq_lane_f32::<1>(self.0),
+                    2 => vgetq_lane_f32::<2>(self.0),
+                    3 => vgetq_lane_f32::<3>(self.0),
+                    _ => panic!("lane index {} out of bounds for F32x4", lane),
+                }
+            }
+        }
     }
 
     #[derive(Clone, Copy)]
@@ -335,6 +355,17 @@ mod arch {
                 F32x4::select_gt(lhs.0, rhs.0, a.0, b.0),
                 F32x4::select_gt(lhs.1, rhs.1, a.1, b.1),
             )
+        }
+
+        #[inline(always)]
+        fn lane_at(self, lane: usize) -> f32 {
+            if lane < 4 {
+                self.0.lane_at(lane)
+            } else if lane < 8 {
+                self.1.lane_at(lane - 4)
+            } else {
+                panic!("lane index {} out of bounds for F32x8", lane);
+            }
         }
     }
 }
@@ -593,6 +624,11 @@ mod arch {
                 if lhs.0[3] > rhs.0[3] { a.0[3] } else { b.0[3] },
             ])
         }
+
+        #[inline(always)]
+        fn lane_at(self, lane: usize) -> f32 {
+            self.0[lane]
+        }
     }
 
     #[derive(Clone, Copy)]
@@ -665,6 +701,17 @@ mod arch {
                 F32x4::select_gt(lhs.0, rhs.0, a.0, b.0),
                 F32x4::select_gt(lhs.1, rhs.1, a.1, b.1),
             )
+        }
+
+        #[inline(always)]
+        fn lane_at(self, lane: usize) -> f32 {
+            if lane < 4 {
+                self.0.lane_at(lane)
+            } else if lane < 8 {
+                self.1.lane_at(lane - 4)
+            } else {
+                panic!("lane index {} out of bounds for F32x8", lane);
+            }
         }
     }
 }
@@ -885,29 +932,36 @@ pub type S3StateF64W4 = S3State<F64x4>;
 impl<V: VecF64> S3State<V> {
     pub fn new(num_nodes: usize, seeds: &[u64]) -> Self {
         assert_eq!(seeds.len(), V::LANES);
-        let mut init_lanes: Vec<Vec<[f64; 4]>> = Vec::with_capacity(V::LANES);
-        for &seed in seeds {
-            let mut rng = ChaCha8Rng::seed_from_u64(seed);
-            let mut lane = Vec::with_capacity(num_nodes);
-            for _ in 0..num_nodes {
-                lane.push(random_unit_4d(&mut rng));
-            }
-            init_lanes.push(lane);
-        }
+        let mut rngs: Vec<ChaCha8Rng> = seeds
+            .iter()
+            .map(|&seed| ChaCha8Rng::seed_from_u64(seed))
+            .collect();
 
         let mut phases = Vec::with_capacity(num_nodes);
-        #[allow(clippy::needless_range_loop)]
-        for i in 0..num_nodes {
-            let mut node = [V::splat(0.0); 4];
-            for (coord, slot) in node.iter_mut().enumerate() {
-                let mut arr = V::LaneArray::default();
-                let slice = arr.as_mut();
-                for l in 0..V::LANES {
-                    slice[l] = init_lanes[l][i][coord];
+        for _ in 0..num_nodes {
+            let mut c0 = V::LaneArray::default();
+            let mut c1 = V::LaneArray::default();
+            let mut c2 = V::LaneArray::default();
+            let mut c3 = V::LaneArray::default();
+            {
+                let s0 = c0.as_mut();
+                let s1 = c1.as_mut();
+                let s2 = c2.as_mut();
+                let s3 = c3.as_mut();
+                for (l, rng) in rngs.iter_mut().enumerate() {
+                    let v = random_unit_4d(rng);
+                    s0[l] = v[0];
+                    s1[l] = v[1];
+                    s2[l] = v[2];
+                    s3[l] = v[3];
                 }
-                *slot = V::load_array(&arr);
             }
-            phases.push(node);
+            phases.push([
+                V::load_array(&c0),
+                V::load_array(&c1),
+                V::load_array(&c2),
+                V::load_array(&c3),
+            ]);
         }
         Self {
             phases,
@@ -1013,17 +1067,59 @@ impl<V: VecF64> S3State<V> {
 
     pub fn unpack_into(&self, dst: &mut [&mut [[f64; 4]]]) {
         let count = dst.len().min(V::LANES);
+        let n = self.phases.len();
         for slice in dst.iter().take(count) {
-            assert_eq!(slice.len(), self.phases.len());
+            assert_eq!(slice.len(), n);
+        }
+        if count == 0 || n == 0 {
+            return;
+        }
+        const BLOCK: usize = 32;
+        const MAX_TILED_LANES: usize = 4;
+        if count <= MAX_TILED_LANES {
+            let mut tile = [[[0.0_f64; 4]; BLOCK]; MAX_TILED_LANES];
+            let mut base = 0usize;
+            while base < n {
+                let len = (n - base).min(BLOCK);
+                for (k, node) in self.phases[base..base + len].iter().enumerate() {
+                    let mut a0 = V::LaneArray::default();
+                    let mut a1 = V::LaneArray::default();
+                    let mut a2 = V::LaneArray::default();
+                    let mut a3 = V::LaneArray::default();
+                    node[0].store_array(&mut a0);
+                    node[1].store_array(&mut a1);
+                    node[2].store_array(&mut a2);
+                    node[3].store_array(&mut a3);
+                    let s0 = a0.as_ref();
+                    let s1 = a1.as_ref();
+                    let s2 = a2.as_ref();
+                    let s3 = a3.as_ref();
+                    for (l, lane_tile) in tile.iter_mut().take(count).enumerate() {
+                        lane_tile[k] = [s0[l], s1[l], s2[l], s3[l]];
+                    }
+                }
+                for (dst_lane, lane_tile) in dst.iter_mut().take(count).zip(tile.iter()) {
+                    dst_lane[base..base + len].copy_from_slice(&lane_tile[..len]);
+                }
+                base += len;
+            }
+            return;
         }
         for (i, node) in self.phases.iter().enumerate() {
-            for (coord, &val) in node.iter().enumerate() {
-                let mut arr = V::LaneArray::default();
-                val.store_array(&mut arr);
-                let slice = arr.as_ref();
-                for l in 0..count {
-                    dst[l][i][coord] = slice[l];
-                }
+            let mut a0 = V::LaneArray::default();
+            let mut a1 = V::LaneArray::default();
+            let mut a2 = V::LaneArray::default();
+            let mut a3 = V::LaneArray::default();
+            node[0].store_array(&mut a0);
+            node[1].store_array(&mut a1);
+            node[2].store_array(&mut a2);
+            node[3].store_array(&mut a3);
+            let s0 = a0.as_ref();
+            let s1 = a1.as_ref();
+            let s2 = a2.as_ref();
+            let s3 = a3.as_ref();
+            for (l, slice) in dst.iter_mut().take(count).enumerate() {
+                slice[i] = [s0[l], s1[l], s2[l], s3[l]];
             }
         }
     }
@@ -1031,21 +1127,90 @@ impl<V: VecF64> S3State<V> {
     pub fn pack_from(&mut self, src: &[&[[f64; 4]]]) {
         let count = src.len().min(V::LANES);
         assert!(count > 0);
+        let n = self.phases.len();
         for slice in src.iter().take(count) {
-            assert_eq!(slice.len(), self.phases.len());
+            assert_eq!(slice.len(), n);
+        }
+        if n == 0 {
+            return;
+        }
+        const BLOCK: usize = 32;
+        const MAX_TILED_LANES: usize = 4;
+        if count <= MAX_TILED_LANES {
+            let mut tile = [[[0.0_f64; 4]; BLOCK]; MAX_TILED_LANES];
+            let mut base = 0usize;
+            while base < n {
+                let len = (n - base).min(BLOCK);
+                for (src_lane, lane_tile) in src.iter().take(count).zip(tile.iter_mut()) {
+                    lane_tile[..len].copy_from_slice(&src_lane[base..base + len]);
+                }
+                for (k, node) in self.phases[base..base + len].iter_mut().enumerate() {
+                    let mut a0 = V::LaneArray::default();
+                    let mut a1 = V::LaneArray::default();
+                    let mut a2 = V::LaneArray::default();
+                    let mut a3 = V::LaneArray::default();
+                    {
+                        let s0 = a0.as_mut();
+                        let s1 = a1.as_mut();
+                        let s2 = a2.as_mut();
+                        let s3 = a3.as_mut();
+                        for (l, lane_tile) in tile.iter().take(count).enumerate() {
+                            let v = lane_tile[k];
+                            s0[l] = v[0];
+                            s1[l] = v[1];
+                            s2[l] = v[2];
+                            s3[l] = v[3];
+                        }
+                        let v0 = tile[0][k];
+                        for l in count..V::LANES {
+                            s0[l] = v0[0];
+                            s1[l] = v0[1];
+                            s2[l] = v0[2];
+                            s3[l] = v0[3];
+                        }
+                    }
+                    *node = [
+                        V::load_array(&a0),
+                        V::load_array(&a1),
+                        V::load_array(&a2),
+                        V::load_array(&a3),
+                    ];
+                }
+                base += len;
+            }
+            return;
         }
         for (i, node) in self.phases.iter_mut().enumerate() {
-            for (coord, slot) in node.iter_mut().enumerate() {
-                let mut arr = V::LaneArray::default();
-                let out = arr.as_mut();
-                for l in 0..count {
-                    out[l] = src[l][i][coord];
+            let mut a0 = V::LaneArray::default();
+            let mut a1 = V::LaneArray::default();
+            let mut a2 = V::LaneArray::default();
+            let mut a3 = V::LaneArray::default();
+            {
+                let s0 = a0.as_mut();
+                let s1 = a1.as_mut();
+                let s2 = a2.as_mut();
+                let s3 = a3.as_mut();
+                for (l, src_lane) in src.iter().take(count).enumerate() {
+                    let v = src_lane[i];
+                    s0[l] = v[0];
+                    s1[l] = v[1];
+                    s2[l] = v[2];
+                    s3[l] = v[3];
                 }
-                for slot_out in out.iter_mut().take(V::LANES).skip(count) {
-                    *slot_out = src[0][i][coord];
+                let v0 = src[0][i];
+                for l in count..V::LANES {
+                    s0[l] = v0[0];
+                    s1[l] = v0[1];
+                    s2[l] = v0[2];
+                    s3[l] = v0[3];
                 }
-                *slot = V::load_array(&arr);
             }
+            *node = [
+                V::load_array(&a0),
+                V::load_array(&a1),
+                V::load_array(&a2),
+                V::load_array(&a3),
+            ];
         }
     }
 }
@@ -1054,6 +1219,8 @@ impl<V: VecF64> S3State<V> {
 pub struct S3AlignScratch {
     k_flip: Vec<u8>,
     tmp_bits: Vec<u64>,
+    plane_cand_u16: Vec<u16>,
+    cand_u64: Vec<u64>,
 }
 
 fn jacobi_eigen_4x4(mut a: [[f64; 4]; 4]) -> ([f64; 4], [[f64; 4]; 4]) {
@@ -1131,14 +1298,38 @@ fn jacobi_eigen_4x4(mut a: [[f64; 4]; 4]) -> ([f64; 4], [[f64; 4]; 4]) {
     (evals, evecs)
 }
 
-pub fn householder_align_to_e0_f64(vecs: &mut [[f64; 4]], n: [f64; 4]) {
+enum HouseholderOp {
+    Identity,
+    Negate,
+    Reflect { w: [f64; 4], inv_half_w2: f64 },
+}
+
+#[inline]
+fn prepare_householder_op(n: [f64; 4]) -> HouseholderOp {
     let norm = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2] + n[3] * n[3]).sqrt();
     if !(norm >= 1e-15 && norm.is_finite()) {
-        return;
+        return HouseholderOp::Identity;
     }
     let mut m = [n[0] / norm, n[1] / norm, n[2] / norm, n[3] / norm];
     if m[0].abs() > 1.0 - 1e-13 {
-        if m[0] < 0.0 {
+        return if m[0] < 0.0 {
+            HouseholderOp::Negate
+        } else {
+            HouseholderOp::Identity
+        };
+    }
+    if m[0] > 0.0 {
+        m = [-m[0], -m[1], -m[2], -m[3]];
+    }
+    let w = [m[0] - 1.0, m[1], m[2], m[3]];
+    let inv_half_w2 = 2.0 / (w[0] * w[0] + w[1] * w[1] + w[2] * w[2] + w[3] * w[3]);
+    HouseholderOp::Reflect { w, inv_half_w2 }
+}
+
+pub fn householder_align_to_e0_f64(vecs: &mut [[f64; 4]], n: [f64; 4]) {
+    match prepare_householder_op(n) {
+        HouseholderOp::Identity => {}
+        HouseholderOp::Negate => {
             for v in vecs.iter_mut() {
                 v[0] = -v[0];
                 v[1] = -v[1];
@@ -1146,85 +1337,137 @@ pub fn householder_align_to_e0_f64(vecs: &mut [[f64; 4]], n: [f64; 4]) {
                 v[3] = -v[3];
             }
         }
-        return;
-    }
-    if m[0] > 0.0 {
-        m = [-m[0], -m[1], -m[2], -m[3]];
-    }
-    let w = [m[0] - 1.0, m[1], m[2], m[3]];
-    let inv_half_w2 = 2.0 / (w[0] * w[0] + w[1] * w[1] + w[2] * w[2] + w[3] * w[3]);
-    for v in vecs.iter_mut() {
-        let dot = w[0] * v[0] + w[1] * v[1] + w[2] * v[2] + w[3] * v[3];
-        let scale = dot * inv_half_w2;
-        v[0] -= scale * w[0];
-        v[1] -= scale * w[1];
-        v[2] -= scale * w[2];
-        v[3] -= scale * w[3];
+        HouseholderOp::Reflect { w, inv_half_w2 } => {
+            for v in vecs.iter_mut() {
+                let dot = w[0] * v[0] + w[1] * v[1] + w[2] * v[2] + w[3] * v[3];
+                let scale = dot * inv_half_w2;
+                v[0] -= scale * w[0];
+                v[1] -= scale * w[1];
+                v[2] -= scale * w[2];
+                v[3] -= scale * w[3];
+            }
+        }
     }
 }
 
-fn best_cut_in_plane_f64(
-    graph: &Graph,
-    vecs: &[[f64; 4]],
-    v1: [f64; 4],
-    v2: [f64; 4],
-    scratch: &mut S3AlignScratch,
-) -> (i64, [f64; 4]) {
+pub fn householder_align_to_e0_f32(vecs: &mut [[f32; 4]], n: [f64; 4]) {
+    match prepare_householder_op(n) {
+        HouseholderOp::Identity => {}
+        HouseholderOp::Negate => {
+            for v in vecs.iter_mut() {
+                v[0] = -v[0];
+                v[1] = -v[1];
+                v[2] = -v[2];
+                v[3] = -v[3];
+            }
+        }
+        HouseholderOp::Reflect { w, inv_half_w2 } => {
+            for v in vecs.iter_mut() {
+                let v0 = f64::from(v[0]);
+                let v1 = f64::from(v[1]);
+                let v2 = f64::from(v[2]);
+                let v3 = f64::from(v[3]);
+                let dot = w[0] * v0 + w[1] * v1 + w[2] * v2 + w[3] * v3;
+                let scale = dot * inv_half_w2;
+                v[0] = (v0 - scale * w[0]) as f32;
+                v[1] = (v1 - scale * w[1]) as f32;
+                v[2] = (v2 - scale * w[2]) as f32;
+                v[3] = (v3 - scale * w[3]) as f32;
+            }
+        }
+    }
+}
+
+trait S3VecRead {
+    fn len(&self) -> usize;
+    fn get_f64(&self, idx: usize) -> [f64; 4];
+}
+
+impl S3VecRead for [[f64; 4]] {
+    #[inline(always)]
+    fn len(&self) -> usize {
+        <[[f64; 4]]>::len(self)
+    }
+
+    #[inline(always)]
+    fn get_f64(&self, idx: usize) -> [f64; 4] {
+        self[idx]
+    }
+}
+
+impl S3VecRead for [[f32; 4]] {
+    #[inline(always)]
+    fn len(&self) -> usize {
+        <[[f32; 4]]>::len(self)
+    }
+
+    #[inline(always)]
+    fn get_f64(&self, idx: usize) -> [f64; 4] {
+        let v = self[idx];
+        [
+            f64::from(v[0]),
+            f64::from(v[1]),
+            f64::from(v[2]),
+            f64::from(v[3]),
+        ]
+    }
+}
+
+struct S3F32LaneView<'a, V: VecF32> {
+    phases: &'a [[V; 4]],
+    lane: usize,
+}
+
+impl<V: VecF32> S3VecRead for S3F32LaneView<'_, V> {
+    #[inline(always)]
+    fn len(&self) -> usize {
+        self.phases.len()
+    }
+
+    #[inline(always)]
+    fn get_f64(&self, idx: usize) -> [f64; 4] {
+        let node = &self.phases[idx];
+        let l = self.lane;
+        [
+            f64::from(node[0].lane_at(l)),
+            f64::from(node[1].lane_at(l)),
+            f64::from(node[2].lane_at(l)),
+            f64::from(node[3].lane_at(l)),
+        ]
+    }
+}
+
+struct S3AlignSelection {
+    e0_cut: i64,
+    best_cut: i64,
+    best_normal: [f64; 4],
+    need_householder: bool,
+}
+
+#[inline(always)]
+fn encode_plane_entry(p: [f64; 4], v1: [f64; 4], v2: [f64; 4]) -> u8 {
     const K: usize = 64;
     const RAD_TO_U16_F64: f64 = 65536.0 / (2.0 * std::f64::consts::PI);
-    let n = graph.num_nodes();
-    if scratch.k_flip.len() < n {
-        scratch.k_flip.resize(n, 0);
+    let x = p[0] * v1[0] + p[1] * v1[1] + p[2] * v1[2] + p[3] * v1[3];
+    let y = p[0] * v2[0] + p[1] * v2[1] + p[2] * v2[2] + p[3] * v2[3];
+    if x == 0.0 && y == 0.0 {
+        return 0x80u8 | (K as u8);
     }
-    if scratch.tmp_bits.len() < graph.num_words() {
-        scratch.tmp_bits.resize(graph.num_words(), 0);
-    }
-    scratch.tmp_bits.fill(0);
+    let ang = y.atan2(x);
+    let ang_pos = if ang < 0.0 {
+        ang + 2.0 * std::f64::consts::PI
+    } else {
+        ang
+    };
+    let p_u16 = (ang_pos * RAD_TO_U16_F64) as u32 as u16;
+    let s_bit = if p_u16 < U16_HALF_TURN { 0x80u8 } else { 0u8 };
+    let q = p_u16 & 0x7FFF;
+    s_bit | (((q >> 9) + 1) as u8)
+}
 
-    for (i, p) in vecs.iter().enumerate() {
-        let x = p[0] * v1[0] + p[1] * v1[1] + p[2] * v1[2] + p[3] * v1[3];
-        let y = p[0] * v2[0] + p[1] * v2[1] + p[2] * v2[2] + p[3] * v2[3];
-        if x == 0.0 && y == 0.0 {
-            scratch.tmp_bits[i >> 6] |= 1u64 << (i & 63);
-            scratch.k_flip[i] = K as u8;
-            continue;
-        }
-        let ang = y.atan2(x);
-        let ang_pos = if ang < 0.0 {
-            ang + 2.0 * std::f64::consts::PI
-        } else {
-            ang
-        };
-        let p_u16 = (ang_pos * RAD_TO_U16_F64) as u32 as u16;
-        if p_u16 < U16_HALF_TURN {
-            scratch.tmp_bits[i >> 6] |= 1u64 << (i & 63);
-        }
-        let q = p_u16 & 0x7FFF;
-        scratch.k_flip[i] = ((q >> 9) + 1) as u8;
-    }
-
-    let mut diff = [0i64; K + 1];
-    for &(u, v, w) in graph.edges() {
-        let ui = u as usize;
-        let vi = v as usize;
-        let w64 = i64::from(w);
-        let su = (scratch.tmp_bits[ui >> 6] >> (ui & 63)) & 1;
-        let sv = (scratch.tmp_bits[vi >> 6] >> (vi & 63)) & 1;
-        let ku = scratch.k_flip[ui] as usize;
-        let kv = scratch.k_flip[vi] as usize;
-        let (ka, kb) = if ku <= kv { (ku, kv) } else { (kv, ku) };
-        if su != sv {
-            diff[0] += w64;
-            if ka < kb {
-                diff[ka] -= w64;
-                diff[kb] += w64;
-            }
-        } else if ka < kb {
-            diff[ka] += w64;
-            diff[kb] -= w64;
-        }
-    }
-
+#[inline]
+fn plane_normal_from_diff(diff: &[i64; 65], v1: [f64; 4], v2: [f64; 4]) -> [f64; 4] {
+    const K: usize = 64;
     let mut cur = 0i64;
     let mut best = i64::MIN;
     let mut best_k = 0usize;
@@ -1235,61 +1478,252 @@ fn best_cut_in_plane_f64(
             best_k = k;
         }
     }
-
     let theta = (best_k as f64) * (std::f64::consts::PI / (K as f64));
     let (st, ct) = theta.sin_cos();
-    let normal = [
+    [
         -st * v1[0] + ct * v2[0],
         -st * v1[1] + ct * v2[1],
         -st * v1[2] + ct * v2[2],
         -st * v1[3] + ct * v2[3],
-    ];
-    (best, normal)
+    ]
 }
 
-pub fn align_and_binarize_s3_emergent_plane(
+fn align_select_s3_emergent_plane<S: S3VecRead + ?Sized>(
     graph: &Graph,
-    rep: &mut RgcxReplica<S3ReplicaF64>,
+    vecs: &S,
+    bits: &mut [u64],
     num_random_cuts: usize,
     rng: &mut ChaCha8Rng,
     scratch: &mut S3AlignScratch,
-) {
-    let vecs = &mut rep.cont.0;
-    assert_eq!(vecs.len(), graph.num_nodes());
-    if scratch.tmp_bits.len() < graph.num_words() {
-        scratch.tmp_bits.resize(graph.num_words(), 0);
+) -> S3AlignSelection {
+    const K: usize = 64;
+    let n = graph.num_nodes();
+    let num_words = graph.num_words();
+    assert_eq!(vecs.len(), n);
+    assert!(bits.len() >= num_words);
+
+    if graph.has_fields() {
+        for (w, word_slot) in bits.iter_mut().take(num_words).enumerate() {
+            let base = w << 6;
+            let end = (base + 64).min(n);
+            let mut word = 0u64;
+            for i in base..end {
+                if vecs.get_f64(i)[0] >= 0.0 {
+                    word |= 1u64 << (i - base);
+                }
+            }
+            *word_slot = word;
+        }
+        if bits.len() > num_words {
+            bits[num_words..].fill(0);
+        }
+        let cut = graph.calculate_cut_bits(bits);
+        return S3AlignSelection {
+            e0_cut: cut,
+            best_cut: cut,
+            best_normal: [1.0, 0.0, 0.0, 0.0],
+            need_householder: false,
+        };
     }
 
-    rep.bits.fill(0);
-    for (i, v) in vecs.iter().enumerate() {
-        if v[0] >= 0.0 {
-            rep.bits[i >> 6] |= 1u64 << (i & 63);
+    let mut rand_normals: Vec<[f64; 4]> = Vec::with_capacity(num_random_cuts);
+    for _ in 0..num_random_cuts {
+        rand_normals.push(random_unit_4d(rng));
+    }
+
+    let mut c00 = 0.0_f64;
+    let mut c01 = 0.0_f64;
+    let mut c02 = 0.0_f64;
+    let mut c03 = 0.0_f64;
+    let mut c11 = 0.0_f64;
+    let mut c12 = 0.0_f64;
+    let mut c13 = 0.0_f64;
+    let mut c22 = 0.0_f64;
+    let mut c23 = 0.0_f64;
+    let mut c33 = 0.0_f64;
+
+    let (e0_cut, plane_normal, k_fast, cand_cuts_fast) = if num_random_cuts <= 7 {
+        let num_fast = 1 + num_random_cuts;
+        if scratch.plane_cand_u16.len() < n {
+            scratch.plane_cand_u16.resize(n, 0);
         }
-    }
-    if graph.has_fields() {
-        rep.cut = graph.calculate_cut_bits(&rep.bits);
-        rep.cont_flipped = false;
-        return;
-    }
-    let mut best_cut = graph.calculate_cut_bits(&rep.bits);
+        for (w, word_slot) in bits.iter_mut().take(num_words).enumerate() {
+            let base = w << 6;
+            let end = (base + 64).min(n);
+            let mut e0_word = 0u64;
+            for i in base..end {
+                let v = vecs.get_f64(i);
+                c00 += v[0] * v[0];
+                c01 += v[0] * v[1];
+                c02 += v[0] * v[2];
+                c03 += v[0] * v[3];
+                c11 += v[1] * v[1];
+                c12 += v[1] * v[2];
+                c13 += v[1] * v[3];
+                c22 += v[2] * v[2];
+                c23 += v[2] * v[3];
+                c33 += v[3] * v[3];
+
+                let b0 = u8::from(v[0] >= 0.0);
+                e0_word |= u64::from(b0) << (i - base);
+                let mut mask = b0;
+                for (k, nr) in rand_normals.iter().enumerate() {
+                    let dot = v[0] * nr[0] + v[1] * nr[1] + v[2] * nr[2] + v[3] * nr[3];
+                    if dot >= 0.0 {
+                        mask |= 1u8 << (k + 1);
+                    }
+                }
+                scratch.plane_cand_u16[i] = u16::from(mask);
+            }
+            *word_slot = e0_word;
+        }
+        if bits.len() > num_words {
+            bits[num_words..].fill(0);
+        }
+
+        let cov = [
+            [c00, c01, c02, c03],
+            [c01, c11, c12, c13],
+            [c02, c12, c22, c23],
+            [c03, c13, c23, c33],
+        ];
+        let (_evals, evecs) = jacobi_eigen_4x4(cov);
+        let v1 = evecs[0];
+        let v2 = evecs[1];
+        for (i, slot) in scratch.plane_cand_u16.iter_mut().take(n).enumerate() {
+            let entry = encode_plane_entry(vecs.get_f64(i), v1, v2);
+            *slot |= u16::from(entry) << 8;
+        }
+
+        let mut diff = [0i64; K + 1];
+        let mut cand_cuts = [0i64; 64];
+        let packed = &scratch.plane_cand_u16[..n];
+        for &(u, v, w) in graph.edges() {
+            let pu = packed[u as usize];
+            let pv = packed[v as usize];
+            let w64 = i64::from(w);
+            let x = pu ^ pv;
+
+            let cdiff = x & 0x00FF;
+            if cdiff != 0 {
+                for (k, slot) in cand_cuts.iter_mut().take(num_fast).enumerate() {
+                    *slot += w64 & -(((cdiff >> k) & 1) as i64);
+                }
+            }
+
+            let ku = ((pu >> 8) & 0x7F) as usize;
+            let kv = ((pv >> 8) & 0x7F) as usize;
+            let (ka, kb) = if ku <= kv { (ku, kv) } else { (kv, ku) };
+            if (x & 0x8000) != 0 {
+                diff[0] += w64;
+                if ka < kb {
+                    diff[ka] -= w64;
+                    diff[kb] += w64;
+                }
+            } else if ka < kb {
+                diff[ka] += w64;
+                diff[kb] -= w64;
+            }
+        }
+
+        let plane_normal = plane_normal_from_diff(&diff, v1, v2);
+        (cand_cuts[0], plane_normal, num_random_cuts, cand_cuts)
+    } else {
+        let k_fast = num_random_cuts.min(63);
+        if scratch.cand_u64.len() < n {
+            scratch.cand_u64.resize(n, 0);
+        }
+        if scratch.k_flip.len() < n {
+            scratch.k_flip.resize(n, 0);
+        }
+        for (w, word_slot) in bits.iter_mut().take(num_words).enumerate() {
+            let base = w << 6;
+            let end = (base + 64).min(n);
+            let mut e0_word = 0u64;
+            for i in base..end {
+                let v = vecs.get_f64(i);
+                c00 += v[0] * v[0];
+                c01 += v[0] * v[1];
+                c02 += v[0] * v[2];
+                c03 += v[0] * v[3];
+                c11 += v[1] * v[1];
+                c12 += v[1] * v[2];
+                c13 += v[1] * v[3];
+                c22 += v[2] * v[2];
+                c23 += v[2] * v[3];
+                c33 += v[3] * v[3];
+
+                let b0 = u64::from(v[0] >= 0.0);
+                e0_word |= b0 << (i - base);
+                let mut mask = b0;
+                for (k, nr) in rand_normals[..k_fast].iter().enumerate() {
+                    let dot = v[0] * nr[0] + v[1] * nr[1] + v[2] * nr[2] + v[3] * nr[3];
+                    if dot >= 0.0 {
+                        mask |= 1u64 << (k + 1);
+                    }
+                }
+                scratch.cand_u64[i] = mask;
+            }
+            *word_slot = e0_word;
+        }
+        if bits.len() > num_words {
+            bits[num_words..].fill(0);
+        }
+
+        let cov = [
+            [c00, c01, c02, c03],
+            [c01, c11, c12, c13],
+            [c02, c12, c22, c23],
+            [c03, c13, c23, c33],
+        ];
+        let (_evals, evecs) = jacobi_eigen_4x4(cov);
+        let v1 = evecs[0];
+        let v2 = evecs[1];
+        for (i, slot) in scratch.k_flip.iter_mut().take(n).enumerate() {
+            *slot = encode_plane_entry(vecs.get_f64(i), v1, v2);
+        }
+
+        let mut diff = [0i64; K + 1];
+        let mut cand_cuts = [0i64; 64];
+        let cand_slice = &scratch.cand_u64[..n];
+        let plane_slice = &scratch.k_flip[..n];
+        for &(u, v, w) in graph.edges() {
+            let ui = u as usize;
+            let vi = v as usize;
+            let w64 = i64::from(w);
+
+            let mut rem = cand_slice[ui] ^ cand_slice[vi];
+            while rem != 0 {
+                let tz = rem.trailing_zeros() as usize;
+                rem &= rem - 1;
+                cand_cuts[tz] += w64;
+            }
+
+            let eu = plane_slice[ui];
+            let ev = plane_slice[vi];
+            let ku = (eu & 0x7F) as usize;
+            let kv = (ev & 0x7F) as usize;
+            let (ka, kb) = if ku <= kv { (ku, kv) } else { (kv, ku) };
+            if ((eu ^ ev) & 0x80) != 0 {
+                diff[0] += w64;
+                if ka < kb {
+                    diff[ka] -= w64;
+                    diff[kb] += w64;
+                }
+            } else if ka < kb {
+                diff[ka] += w64;
+                diff[kb] -= w64;
+            }
+        }
+
+        let plane_normal = plane_normal_from_diff(&diff, v1, v2);
+        (cand_cuts[0], plane_normal, k_fast, cand_cuts)
+    };
+
+    let mut best_cut = e0_cut;
     let mut best_normal = [1.0_f64, 0.0, 0.0, 0.0];
     let mut need_householder = false;
 
-    let mut cov = [[0.0_f64; 4]; 4];
-    for v in vecs.iter() {
-        for r in 0..4 {
-            for c in r..4 {
-                cov[r][c] += v[r] * v[c];
-            }
-        }
-    }
-    for r in 0..4 {
-        for c in 0..r {
-            cov[r][c] = cov[c][r];
-        }
-    }
-    let (_evals, evecs) = jacobi_eigen_4x4(cov);
-    let (_est, plane_normal) = best_cut_in_plane_f64(graph, vecs, evecs[0], evecs[1], scratch);
     let pnorm = (plane_normal[0] * plane_normal[0]
         + plane_normal[1] * plane_normal[1]
         + plane_normal[2] * plane_normal[2]
@@ -1307,15 +1741,24 @@ pub fn align_and_binarize_s3_emergent_plane(
         } else {
             m
         };
-        scratch.tmp_bits.fill(0);
-        for (i, v) in vecs.iter().enumerate() {
-            let dot =
-                v[0] * eval_n[0] + v[1] * eval_n[1] + v[2] * eval_n[2] + v[3] * eval_n[3];
-            if dot >= 0.0 {
-                scratch.tmp_bits[i >> 6] |= 1u64 << (i & 63);
-            }
+        if scratch.tmp_bits.len() < num_words {
+            scratch.tmp_bits.resize(num_words, 0);
         }
-        let exact_plane_cut = graph.calculate_cut_bits(&scratch.tmp_bits);
+        for (w, word_slot) in scratch.tmp_bits.iter_mut().take(num_words).enumerate() {
+            let base = w << 6;
+            let end = (base + 64).min(n);
+            let mut word = 0u64;
+            for i in base..end {
+                let v = vecs.get_f64(i);
+                let dot =
+                    v[0] * eval_n[0] + v[1] * eval_n[1] + v[2] * eval_n[2] + v[3] * eval_n[3];
+                if dot >= 0.0 {
+                    word |= 1u64 << (i - base);
+                }
+            }
+            *word_slot = word;
+        }
+        let exact_plane_cut = graph.calculate_cut_bits(&scratch.tmp_bits[..num_words]);
         if exact_plane_cut > best_cut {
             best_cut = exact_plane_cut;
             best_normal = eval_n;
@@ -1323,35 +1766,269 @@ pub fn align_and_binarize_s3_emergent_plane(
         }
     }
 
-    for _ in 0..num_random_cuts {
-        let n_rand = random_unit_4d(rng);
-        scratch.tmp_bits.fill(0);
-        for (i, v) in vecs.iter().enumerate() {
-            let dot =
-                v[0] * n_rand[0] + v[1] * n_rand[1] + v[2] * n_rand[2] + v[3] * n_rand[3];
-            if dot >= 0.0 {
-                scratch.tmp_bits[i >> 6] |= 1u64 << (i & 63);
-            }
-        }
-        let c = graph.calculate_cut_bits(&scratch.tmp_bits);
+    for (k, &nr) in rand_normals[..k_fast].iter().enumerate() {
+        let c = cand_cuts_fast[k + 1];
         if c > best_cut {
             best_cut = c;
-            best_normal = n_rand;
+            best_normal = nr;
             need_householder = true;
         }
     }
 
-    if need_householder {
-        householder_align_to_e0_f64(vecs, best_normal);
-        rep.bits.fill(0);
-        for (i, v) in vecs.iter().enumerate() {
-            if v[0] >= 0.0 {
-                rep.bits[i >> 6] |= 1u64 << (i & 63);
+    if num_random_cuts > k_fast {
+        for chunk in rand_normals[k_fast..].chunks(64) {
+            for (i, slot) in scratch.cand_u64.iter_mut().take(n).enumerate() {
+                let v = vecs.get_f64(i);
+                let mut mask = 0u64;
+                for (k, nr) in chunk.iter().enumerate() {
+                    let dot = v[0] * nr[0] + v[1] * nr[1] + v[2] * nr[2] + v[3] * nr[3];
+                    if dot >= 0.0 {
+                        mask |= 1u64 << k;
+                    }
+                }
+                *slot = mask;
+            }
+            let mut chunk_cuts = [0i64; 64];
+            let cand_slice = &scratch.cand_u64[..n];
+            for &(u, v, w) in graph.edges() {
+                let mut rem = cand_slice[u as usize] ^ cand_slice[v as usize];
+                if rem == 0 {
+                    continue;
+                }
+                let w64 = i64::from(w);
+                while rem != 0 {
+                    let tz = rem.trailing_zeros() as usize;
+                    rem &= rem - 1;
+                    chunk_cuts[tz] += w64;
+                }
+            }
+            for (k, &nr) in chunk.iter().enumerate() {
+                let c = chunk_cuts[k];
+                if c > best_cut {
+                    best_cut = c;
+                    best_normal = nr;
+                    need_householder = true;
+                }
             }
         }
-        rep.cut = graph.calculate_cut_bits(&rep.bits);
+    }
+
+    S3AlignSelection {
+        e0_cut,
+        best_cut,
+        best_normal,
+        need_householder,
+    }
+}
+
+pub fn align_and_binarize_s3_emergent_plane(
+    graph: &Graph,
+    rep: &mut RgcxReplica<S3ReplicaF64>,
+    num_random_cuts: usize,
+    rng: &mut ChaCha8Rng,
+    scratch: &mut S3AlignScratch,
+) {
+    let sel = align_select_s3_emergent_plane(
+        graph,
+        rep.cont.0.as_slice(),
+        &mut rep.bits,
+        num_random_cuts,
+        rng,
+        scratch,
+    );
+    if sel.need_householder {
+        let n = graph.num_nodes();
+        let num_words = graph.num_words();
+        match prepare_householder_op(sel.best_normal) {
+            HouseholderOp::Identity => {
+                rep.cut = sel.e0_cut;
+            }
+            HouseholderOp::Negate => {
+                let vecs = &mut rep.cont.0;
+                for (w, word_slot) in rep.bits.iter_mut().take(num_words).enumerate() {
+                    let base = w << 6;
+                    let end = (base + 64).min(n);
+                    let mut word = 0u64;
+                    for (offset, v) in vecs[base..end].iter_mut().enumerate() {
+                        v[0] = -v[0];
+                        v[1] = -v[1];
+                        v[2] = -v[2];
+                        v[3] = -v[3];
+                        if v[0] >= 0.0 {
+                            word |= 1u64 << offset;
+                        }
+                    }
+                    *word_slot = word;
+                }
+                rep.cut = graph.calculate_cut_bits(&rep.bits);
+            }
+            HouseholderOp::Reflect { w, inv_half_w2 } => {
+                let vecs = &mut rep.cont.0;
+                for (word_idx, word_slot) in rep.bits.iter_mut().take(num_words).enumerate() {
+                    let base = word_idx << 6;
+                    let end = (base + 64).min(n);
+                    let mut word = 0u64;
+                    for (offset, v) in vecs[base..end].iter_mut().enumerate() {
+                        let dot = w[0] * v[0] + w[1] * v[1] + w[2] * v[2] + w[3] * v[3];
+                        let scale = dot * inv_half_w2;
+                        v[0] -= scale * w[0];
+                        v[1] -= scale * w[1];
+                        v[2] -= scale * w[2];
+                        v[3] -= scale * w[3];
+                        if v[0] >= 0.0 {
+                            word |= 1u64 << offset;
+                        }
+                    }
+                    *word_slot = word;
+                }
+                rep.cut = graph.calculate_cut_bits(&rep.bits);
+            }
+        }
     } else {
-        rep.cut = best_cut;
+        rep.cut = sel.best_cut;
+    }
+    rep.cont_flipped = false;
+}
+
+pub fn align_and_binarize_s3_emergent_plane_f32(
+    graph: &Graph,
+    rep: &mut RgcxReplica<S3ReplicaF32>,
+    num_random_cuts: usize,
+    rng: &mut ChaCha8Rng,
+    scratch: &mut S3AlignScratch,
+) {
+    let sel = align_select_s3_emergent_plane(
+        graph,
+        rep.cont.0.as_slice(),
+        &mut rep.bits,
+        num_random_cuts,
+        rng,
+        scratch,
+    );
+    if sel.need_householder {
+        let n = graph.num_nodes();
+        let num_words = graph.num_words();
+        match prepare_householder_op(sel.best_normal) {
+            HouseholderOp::Identity => {
+                rep.cut = sel.e0_cut;
+            }
+            HouseholderOp::Negate => {
+                let vecs = &mut rep.cont.0;
+                for (w, word_slot) in rep.bits.iter_mut().take(num_words).enumerate() {
+                    let base = w << 6;
+                    let end = (base + 64).min(n);
+                    let mut word = 0u64;
+                    for (offset, v) in vecs[base..end].iter_mut().enumerate() {
+                        v[0] = -v[0];
+                        v[1] = -v[1];
+                        v[2] = -v[2];
+                        v[3] = -v[3];
+                        if v[0] >= 0.0_f32 {
+                            word |= 1u64 << offset;
+                        }
+                    }
+                    *word_slot = word;
+                }
+                rep.cut = graph.calculate_cut_bits(&rep.bits);
+            }
+            HouseholderOp::Reflect { w, inv_half_w2 } => {
+                let vecs = &mut rep.cont.0;
+                for (word_idx, word_slot) in rep.bits.iter_mut().take(num_words).enumerate() {
+                    let base = word_idx << 6;
+                    let end = (base + 64).min(n);
+                    let mut word = 0u64;
+                    for (offset, v) in vecs[base..end].iter_mut().enumerate() {
+                        let v0 = f64::from(v[0]);
+                        let v1 = f64::from(v[1]);
+                        let v2 = f64::from(v[2]);
+                        let v3 = f64::from(v[3]);
+                        let dot = w[0] * v0 + w[1] * v1 + w[2] * v2 + w[3] * v3;
+                        let scale = dot * inv_half_w2;
+                        let r0 = (v0 - scale * w[0]) as f32;
+                        v[0] = r0;
+                        v[1] = (v1 - scale * w[1]) as f32;
+                        v[2] = (v2 - scale * w[2]) as f32;
+                        v[3] = (v3 - scale * w[3]) as f32;
+                        if r0 >= 0.0_f32 {
+                            word |= 1u64 << offset;
+                        }
+                    }
+                    *word_slot = word;
+                }
+                rep.cut = graph.calculate_cut_bits(&rep.bits);
+            }
+        }
+    } else {
+        rep.cut = sel.best_cut;
+    }
+    rep.cont_flipped = false;
+}
+
+fn align_and_binarize_s3_f32_lane_ro<V: VecF32>(
+    graph: &Graph,
+    state: &S3StateF32<V>,
+    lane: usize,
+    rep: &mut RgcxReplica<()>,
+    num_random_cuts: usize,
+    rng: &mut ChaCha8Rng,
+    scratch: &mut S3AlignScratch,
+) {
+    assert!(lane < V::LANES);
+    let view = S3F32LaneView {
+        phases: &state.phases,
+        lane,
+    };
+    let sel = align_select_s3_emergent_plane(
+        graph,
+        &view,
+        &mut rep.bits,
+        num_random_cuts,
+        rng,
+        scratch,
+    );
+    if sel.need_householder {
+        let n = graph.num_nodes();
+        let num_words = graph.num_words();
+        match prepare_householder_op(sel.best_normal) {
+            HouseholderOp::Identity => {
+                rep.cut = sel.e0_cut;
+            }
+            HouseholderOp::Negate => {
+                for (w, word_slot) in rep.bits.iter_mut().take(num_words).enumerate() {
+                    let base = w << 6;
+                    let end = (base + 64).min(n);
+                    let mut word = 0u64;
+                    for i in base..end {
+                        let v0 = view.get_f64(i)[0];
+                        if -v0 >= 0.0 {
+                            word |= 1u64 << (i - base);
+                        }
+                    }
+                    *word_slot = word;
+                }
+                rep.cut = graph.calculate_cut_bits(&rep.bits);
+            }
+            HouseholderOp::Reflect { w, inv_half_w2 } => {
+                for (word_idx, word_slot) in rep.bits.iter_mut().take(num_words).enumerate() {
+                    let base = word_idx << 6;
+                    let end = (base + 64).min(n);
+                    let mut word = 0u64;
+                    for i in base..end {
+                        let v = view.get_f64(i);
+                        let dot = w[0] * v[0] + w[1] * v[1] + w[2] * v[2] + w[3] * v[3];
+                        let scale = dot * inv_half_w2;
+                        let r0 = v[0] - scale * w[0];
+                        if r0 >= 0.0 {
+                            word |= 1u64 << (i - base);
+                        }
+                    }
+                    *word_slot = word;
+                }
+                rep.cut = graph.calculate_cut_bits(&rep.bits);
+            }
+        }
+    } else {
+        rep.cut = sel.best_cut;
     }
     rep.cont_flipped = false;
 }
@@ -1462,35 +2139,41 @@ pub type S3StateF32W8 = S3StateF32<F32x8>;
 impl<V: VecF32> S3StateF32<V> {
     pub fn new(num_nodes: usize, seeds: &[u64]) -> Self {
         assert_eq!(seeds.len(), V::LANES);
-        let mut init_lanes: Vec<Vec<[f32; 4]>> = Vec::with_capacity(V::LANES);
-        for &seed in seeds {
-            let mut rng = ChaCha8Rng::seed_from_u64(seed);
-            let mut lane = Vec::with_capacity(num_nodes);
-            for _ in 0..num_nodes {
-                let v = random_unit_4d(&mut rng);
-                let x0 = v[0] as f32;
-                let x1 = v[1] as f32;
-                let x2 = v[2] as f32;
-                let x3 = v[3] as f32;
-                let inv = 1.0_f32 / (x0 * x0 + x1 * x1 + x2 * x2 + x3 * x3).sqrt();
-                lane.push([x0 * inv, x1 * inv, x2 * inv, x3 * inv]);
-            }
-            init_lanes.push(lane);
-        }
+        let mut rngs: Vec<ChaCha8Rng> = seeds
+            .iter()
+            .map(|&seed| ChaCha8Rng::seed_from_u64(seed))
+            .collect();
 
         let mut phases = Vec::with_capacity(num_nodes);
-        #[allow(clippy::needless_range_loop)]
-        for i in 0..num_nodes {
-            let mut node = [V::splat(0.0); 4];
-            for (coord, slot) in node.iter_mut().enumerate() {
-                let mut arr = V::LaneArray::default();
-                let slice = arr.as_mut();
-                for l in 0..V::LANES {
-                    slice[l] = init_lanes[l][i][coord];
+        for _ in 0..num_nodes {
+            let mut c0 = V::LaneArray::default();
+            let mut c1 = V::LaneArray::default();
+            let mut c2 = V::LaneArray::default();
+            let mut c3 = V::LaneArray::default();
+            {
+                let s0 = c0.as_mut();
+                let s1 = c1.as_mut();
+                let s2 = c2.as_mut();
+                let s3 = c3.as_mut();
+                for (l, rng) in rngs.iter_mut().enumerate() {
+                    let v = random_unit_4d(rng);
+                    let x0 = v[0] as f32;
+                    let x1 = v[1] as f32;
+                    let x2 = v[2] as f32;
+                    let x3 = v[3] as f32;
+                    let inv = 1.0_f32 / (x0 * x0 + x1 * x1 + x2 * x2 + x3 * x3).sqrt();
+                    s0[l] = x0 * inv;
+                    s1[l] = x1 * inv;
+                    s2[l] = x2 * inv;
+                    s3[l] = x3 * inv;
                 }
-                *slot = V::load_array(&arr);
             }
-            phases.push(node);
+            phases.push([
+                V::load_array(&c0),
+                V::load_array(&c1),
+                V::load_array(&c2),
+                V::load_array(&c3),
+            ]);
         }
         Self {
             phases,
@@ -1636,17 +2319,69 @@ impl<V: VecF32> S3StateF32<V> {
 
     pub fn unpack_into(&self, dst: &mut [&mut [[f64; 4]]]) {
         let count = dst.len().min(V::LANES);
+        let n = self.phases.len();
         for slice in dst.iter().take(count) {
-            assert_eq!(slice.len(), self.phases.len());
+            assert_eq!(slice.len(), n);
+        }
+        if count == 0 || n == 0 {
+            return;
+        }
+        const BLOCK: usize = 16;
+        const MAX_TILED_LANES: usize = 8;
+        if count <= MAX_TILED_LANES {
+            let mut tile = [[[0.0_f64; 4]; BLOCK]; MAX_TILED_LANES];
+            let mut base = 0usize;
+            while base < n {
+                let len = (n - base).min(BLOCK);
+                for (k, node) in self.phases[base..base + len].iter().enumerate() {
+                    let mut a0 = V::LaneArray::default();
+                    let mut a1 = V::LaneArray::default();
+                    let mut a2 = V::LaneArray::default();
+                    let mut a3 = V::LaneArray::default();
+                    node[0].store_array(&mut a0);
+                    node[1].store_array(&mut a1);
+                    node[2].store_array(&mut a2);
+                    node[3].store_array(&mut a3);
+                    let s0 = a0.as_ref();
+                    let s1 = a1.as_ref();
+                    let s2 = a2.as_ref();
+                    let s3 = a3.as_ref();
+                    for (l, lane_tile) in tile.iter_mut().take(count).enumerate() {
+                        lane_tile[k] = [
+                            f64::from(s0[l]),
+                            f64::from(s1[l]),
+                            f64::from(s2[l]),
+                            f64::from(s3[l]),
+                        ];
+                    }
+                }
+                for (dst_lane, lane_tile) in dst.iter_mut().take(count).zip(tile.iter()) {
+                    dst_lane[base..base + len].copy_from_slice(&lane_tile[..len]);
+                }
+                base += len;
+            }
+            return;
         }
         for (i, node) in self.phases.iter().enumerate() {
-            for (coord, &val) in node.iter().enumerate() {
-                let mut arr = V::LaneArray::default();
-                val.store_array(&mut arr);
-                let slice = arr.as_ref();
-                for l in 0..count {
-                    dst[l][i][coord] = f64::from(slice[l]);
-                }
+            let mut a0 = V::LaneArray::default();
+            let mut a1 = V::LaneArray::default();
+            let mut a2 = V::LaneArray::default();
+            let mut a3 = V::LaneArray::default();
+            node[0].store_array(&mut a0);
+            node[1].store_array(&mut a1);
+            node[2].store_array(&mut a2);
+            node[3].store_array(&mut a3);
+            let s0 = a0.as_ref();
+            let s1 = a1.as_ref();
+            let s2 = a2.as_ref();
+            let s3 = a3.as_ref();
+            for (l, slice) in dst.iter_mut().take(count).enumerate() {
+                slice[i] = [
+                    f64::from(s0[l]),
+                    f64::from(s1[l]),
+                    f64::from(s2[l]),
+                    f64::from(s3[l]),
+                ];
             }
         }
     }
@@ -1654,21 +2389,239 @@ impl<V: VecF32> S3StateF32<V> {
     pub fn pack_from(&mut self, src: &[&[[f64; 4]]]) {
         let count = src.len().min(V::LANES);
         assert!(count > 0);
+        let n = self.phases.len();
         for slice in src.iter().take(count) {
-            assert_eq!(slice.len(), self.phases.len());
+            assert_eq!(slice.len(), n);
+        }
+        if n == 0 {
+            return;
+        }
+        const BLOCK: usize = 16;
+        const MAX_TILED_LANES: usize = 8;
+        if count <= MAX_TILED_LANES {
+            let mut tile = [[[0.0_f64; 4]; BLOCK]; MAX_TILED_LANES];
+            let mut base = 0usize;
+            while base < n {
+                let len = (n - base).min(BLOCK);
+                for (src_lane, lane_tile) in src.iter().take(count).zip(tile.iter_mut()) {
+                    lane_tile[..len].copy_from_slice(&src_lane[base..base + len]);
+                }
+                for (k, node) in self.phases[base..base + len].iter_mut().enumerate() {
+                    let mut a0 = V::LaneArray::default();
+                    let mut a1 = V::LaneArray::default();
+                    let mut a2 = V::LaneArray::default();
+                    let mut a3 = V::LaneArray::default();
+                    {
+                        let s0 = a0.as_mut();
+                        let s1 = a1.as_mut();
+                        let s2 = a2.as_mut();
+                        let s3 = a3.as_mut();
+                        for (l, lane_tile) in tile.iter().take(count).enumerate() {
+                            let v = lane_tile[k];
+                            s0[l] = v[0] as f32;
+                            s1[l] = v[1] as f32;
+                            s2[l] = v[2] as f32;
+                            s3[l] = v[3] as f32;
+                        }
+                        let v0 = tile[0][k];
+                        for l in count..V::LANES {
+                            s0[l] = v0[0] as f32;
+                            s1[l] = v0[1] as f32;
+                            s2[l] = v0[2] as f32;
+                            s3[l] = v0[3] as f32;
+                        }
+                    }
+                    *node = [
+                        V::load_array(&a0),
+                        V::load_array(&a1),
+                        V::load_array(&a2),
+                        V::load_array(&a3),
+                    ];
+                }
+                base += len;
+            }
+            return;
         }
         for (i, node) in self.phases.iter_mut().enumerate() {
-            for (coord, slot) in node.iter_mut().enumerate() {
-                let mut arr = V::LaneArray::default();
-                let out = arr.as_mut();
-                for l in 0..count {
-                    out[l] = src[l][i][coord] as f32;
+            let mut a0 = V::LaneArray::default();
+            let mut a1 = V::LaneArray::default();
+            let mut a2 = V::LaneArray::default();
+            let mut a3 = V::LaneArray::default();
+            {
+                let s0 = a0.as_mut();
+                let s1 = a1.as_mut();
+                let s2 = a2.as_mut();
+                let s3 = a3.as_mut();
+                for (l, src_lane) in src.iter().take(count).enumerate() {
+                    let v = src_lane[i];
+                    s0[l] = v[0] as f32;
+                    s1[l] = v[1] as f32;
+                    s2[l] = v[2] as f32;
+                    s3[l] = v[3] as f32;
                 }
-                for slot_out in out.iter_mut().take(V::LANES).skip(count) {
-                    *slot_out = src[0][i][coord] as f32;
+                let v0 = src[0][i];
+                for l in count..V::LANES {
+                    s0[l] = v0[0] as f32;
+                    s1[l] = v0[1] as f32;
+                    s2[l] = v0[2] as f32;
+                    s3[l] = v0[3] as f32;
                 }
-                *slot = V::load_array(&arr);
             }
+            *node = [
+                V::load_array(&a0),
+                V::load_array(&a1),
+                V::load_array(&a2),
+                V::load_array(&a3),
+            ];
+        }
+    }
+
+    pub fn unpack_into_f32(&self, dst: &mut [&mut [[f32; 4]]]) {
+        let count = dst.len().min(V::LANES);
+        let n = self.phases.len();
+        for slice in dst.iter().take(count) {
+            assert_eq!(slice.len(), n);
+        }
+        if count == 0 || n == 0 {
+            return;
+        }
+        const BLOCK: usize = 32;
+        const MAX_TILED_LANES: usize = 8;
+        if count <= MAX_TILED_LANES {
+            let mut tile = [[[0.0_f32; 4]; BLOCK]; MAX_TILED_LANES];
+            let mut base = 0usize;
+            while base < n {
+                let len = (n - base).min(BLOCK);
+                for (k, node) in self.phases[base..base + len].iter().enumerate() {
+                    let mut a0 = V::LaneArray::default();
+                    let mut a1 = V::LaneArray::default();
+                    let mut a2 = V::LaneArray::default();
+                    let mut a3 = V::LaneArray::default();
+                    node[0].store_array(&mut a0);
+                    node[1].store_array(&mut a1);
+                    node[2].store_array(&mut a2);
+                    node[3].store_array(&mut a3);
+                    let s0 = a0.as_ref();
+                    let s1 = a1.as_ref();
+                    let s2 = a2.as_ref();
+                    let s3 = a3.as_ref();
+                    for (l, lane_tile) in tile.iter_mut().take(count).enumerate() {
+                        lane_tile[k] = [s0[l], s1[l], s2[l], s3[l]];
+                    }
+                }
+                for (dst_lane, lane_tile) in dst.iter_mut().take(count).zip(tile.iter()) {
+                    dst_lane[base..base + len].copy_from_slice(&lane_tile[..len]);
+                }
+                base += len;
+            }
+            return;
+        }
+        for (i, node) in self.phases.iter().enumerate() {
+            let mut a0 = V::LaneArray::default();
+            let mut a1 = V::LaneArray::default();
+            let mut a2 = V::LaneArray::default();
+            let mut a3 = V::LaneArray::default();
+            node[0].store_array(&mut a0);
+            node[1].store_array(&mut a1);
+            node[2].store_array(&mut a2);
+            node[3].store_array(&mut a3);
+            let s0 = a0.as_ref();
+            let s1 = a1.as_ref();
+            let s2 = a2.as_ref();
+            let s3 = a3.as_ref();
+            for (l, slice) in dst.iter_mut().take(count).enumerate() {
+                slice[i] = [s0[l], s1[l], s2[l], s3[l]];
+            }
+        }
+    }
+
+    pub fn pack_from_f32(&mut self, src: &[&[[f32; 4]]]) {
+        let count = src.len().min(V::LANES);
+        assert!(count > 0);
+        let n = self.phases.len();
+        for slice in src.iter().take(count) {
+            assert_eq!(slice.len(), n);
+        }
+        if n == 0 {
+            return;
+        }
+        const BLOCK: usize = 32;
+        const MAX_TILED_LANES: usize = 8;
+        if count <= MAX_TILED_LANES {
+            let mut tile = [[[0.0_f32; 4]; BLOCK]; MAX_TILED_LANES];
+            let mut base = 0usize;
+            while base < n {
+                let len = (n - base).min(BLOCK);
+                for (src_lane, lane_tile) in src.iter().take(count).zip(tile.iter_mut()) {
+                    lane_tile[..len].copy_from_slice(&src_lane[base..base + len]);
+                }
+                for (k, node) in self.phases[base..base + len].iter_mut().enumerate() {
+                    let mut a0 = V::LaneArray::default();
+                    let mut a1 = V::LaneArray::default();
+                    let mut a2 = V::LaneArray::default();
+                    let mut a3 = V::LaneArray::default();
+                    {
+                        let s0 = a0.as_mut();
+                        let s1 = a1.as_mut();
+                        let s2 = a2.as_mut();
+                        let s3 = a3.as_mut();
+                        for (l, lane_tile) in tile.iter().take(count).enumerate() {
+                            let v = lane_tile[k];
+                            s0[l] = v[0];
+                            s1[l] = v[1];
+                            s2[l] = v[2];
+                            s3[l] = v[3];
+                        }
+                        let v0 = tile[0][k];
+                        for l in count..V::LANES {
+                            s0[l] = v0[0];
+                            s1[l] = v0[1];
+                            s2[l] = v0[2];
+                            s3[l] = v0[3];
+                        }
+                    }
+                    *node = [
+                        V::load_array(&a0),
+                        V::load_array(&a1),
+                        V::load_array(&a2),
+                        V::load_array(&a3),
+                    ];
+                }
+                base += len;
+            }
+            return;
+        }
+        for (i, node) in self.phases.iter_mut().enumerate() {
+            let mut a0 = V::LaneArray::default();
+            let mut a1 = V::LaneArray::default();
+            let mut a2 = V::LaneArray::default();
+            let mut a3 = V::LaneArray::default();
+            {
+                let s0 = a0.as_mut();
+                let s1 = a1.as_mut();
+                let s2 = a2.as_mut();
+                let s3 = a3.as_mut();
+                for (l, src_lane) in src.iter().take(count).enumerate() {
+                    let v = src_lane[i];
+                    s0[l] = v[0];
+                    s1[l] = v[1];
+                    s2[l] = v[2];
+                    s3[l] = v[3];
+                }
+                let v0 = src[0][i];
+                for l in count..V::LANES {
+                    s0[l] = v0[0];
+                    s1[l] = v0[1];
+                    s2[l] = v0[2];
+                    s3[l] = v0[3];
+                }
+            }
+            *node = [
+                V::load_array(&a0),
+                V::load_array(&a1),
+                V::load_array(&a2),
+                V::load_array(&a3),
+            ];
         }
     }
 }
@@ -1733,6 +2686,364 @@ fn derive_s3_fast_align_seed(run_seed: u64, pass_idx: usize, rep_idx: usize) -> 
         ^ 0x517C_C1B7_2722_0A95
 }
 
+struct S3FastLoopOutput {
+    best_cut: i64,
+    best_bits: Vec<u64>,
+    cuts: Vec<i64>,
+    sweeps_executed: usize,
+    rgcx_calls: usize,
+    pass_stats: RgcxPassStats,
+    dynamics_s: f64,
+    align_s: f64,
+    rgcx_s: f64,
+}
+
+fn run_s3_f32_w8_loop(
+    graph: &Graph,
+    s3_graph: &S3ColorGraph,
+    cfg: &S3FastConfig,
+    effective_cores: usize,
+    parallel: bool,
+) -> S3FastLoopOutput {
+    let n = graph.num_nodes();
+    let r = cfg.replicas;
+    let alpha_rad = cfg.alpha_deg.to_radians();
+    let num_batches = r.div_ceil(8);
+    let make_batch = |b: usize| {
+        let mut s = [0u64; 8];
+        for (l, slot) in s.iter_mut().enumerate() {
+            let rep_idx = (b * 8 + l).min(r - 1);
+            *slot = cfg.seed.wrapping_add(rep_idx as u64);
+        }
+        S3StateF32W8::new(n, &s)
+    };
+    let mut batches: Vec<S3StateF32W8> = if parallel && num_batches > 1 {
+        (0..num_batches).into_par_iter().map(make_batch).collect()
+    } else {
+        (0..num_batches).map(make_batch).collect()
+    };
+
+    let align_cap = if parallel {
+        effective_cores.min(r).max(1)
+    } else {
+        1
+    };
+    let align_pool = ScratchPool::new((0..align_cap).map(|_| S3AlignScratch::default()).collect());
+
+    let mut best_cut_overall = i64::MIN;
+    let mut best_bits_overall = vec![0u64; graph.num_words()];
+    let mut dynamics_s = 0.0_f64;
+    let mut align_s = 0.0_f64;
+    let mut rgcx_s = 0.0_f64;
+    let mut rgcx_calls = 0usize;
+    let mut pass_stats = RgcxPassStats::default();
+
+    let mut sweep = 0usize;
+    let mut first_chunk = true;
+    let mut pass_idx = 0usize;
+    let s3_rc = cfg.s3_random_cuts;
+
+    if cfg.no_rgcx || r < 2 {
+        let mut replicas: Vec<RgcxReplica<()>> = (0..r)
+            .map(|_| RgcxReplica::new(vec![0u64; graph.num_words()], i64::MIN, ()))
+            .collect();
+
+        while sweep < cfg.sweeps {
+            let step_len = if first_chunk {
+                first_chunk = false;
+                cfg.warmup_sweeps.max(cfg.interval).min(cfg.sweeps - sweep)
+            } else {
+                cfg.interval.min(cfg.sweeps - sweep)
+            };
+            sweep += step_len;
+
+            let t0 = Instant::now();
+            if parallel && batches.len() > 1 {
+                batches.par_iter_mut().for_each(|b| {
+                    b.step_sweeps_with_mode(s3_graph, step_len, alpha_rad, cfg.retraction);
+                });
+            } else {
+                for b in batches.iter_mut() {
+                    b.step_sweeps_with_mode(s3_graph, step_len, alpha_rad, cfg.retraction);
+                }
+            }
+            dynamics_s += t0.elapsed().as_secs_f64();
+
+            let t1 = Instant::now();
+            if parallel && r > 1 {
+                replicas.par_iter_mut().enumerate().for_each_init(
+                    || align_pool.checkout(S3AlignScratch::default),
+                    |scratch, (rep_idx, rep)| {
+                        let mut rng = ChaCha8Rng::seed_from_u64(derive_s3_fast_align_seed(
+                            cfg.seed, pass_idx, rep_idx,
+                        ));
+                        align_and_binarize_s3_f32_lane_ro(
+                            graph,
+                            &batches[rep_idx / 8],
+                            rep_idx % 8,
+                            rep,
+                            s3_rc,
+                            &mut rng,
+                            scratch,
+                        );
+                    },
+                );
+            } else {
+                let mut scratch = align_pool.checkout(S3AlignScratch::default);
+                for (rep_idx, rep) in replicas.iter_mut().enumerate() {
+                    let mut rng = ChaCha8Rng::seed_from_u64(derive_s3_fast_align_seed(
+                        cfg.seed, pass_idx, rep_idx,
+                    ));
+                    align_and_binarize_s3_f32_lane_ro(
+                        graph,
+                        &batches[rep_idx / 8],
+                        rep_idx % 8,
+                        rep,
+                        s3_rc,
+                        &mut rng,
+                        &mut scratch,
+                    );
+                }
+            }
+            align_s += t1.elapsed().as_secs_f64();
+
+            for rep in &replicas {
+                if rep.cut > best_cut_overall {
+                    best_cut_overall = rep.cut;
+                    best_bits_overall.clone_from(&rep.bits);
+                }
+            }
+            pass_idx += 1;
+        }
+
+        let cuts: Vec<i64> = replicas.iter().map(|rep| rep.cut).collect();
+        return S3FastLoopOutput {
+            best_cut: best_cut_overall,
+            best_bits: best_bits_overall,
+            cuts,
+            sweeps_executed: sweep,
+            rgcx_calls,
+            pass_stats,
+            dynamics_s,
+            align_s,
+            rgcx_s,
+        };
+    }
+
+    let num_words = graph.num_words();
+    let mut replicas: Vec<RgcxReplica<S3ReplicaF32>> = if parallel && r > 1 {
+        (0..r)
+            .into_par_iter()
+            .map(|_| {
+                RgcxReplica::new(
+                    vec![0u64; num_words],
+                    i64::MIN,
+                    S3ReplicaF32(vec![[0.0_f32; 4]; n]),
+                )
+            })
+            .collect()
+    } else {
+        (0..r)
+            .map(|_| {
+                RgcxReplica::new(
+                    vec![0u64; num_words],
+                    i64::MIN,
+                    S3ReplicaF32(vec![[0.0_f32; 4]; n]),
+                )
+            })
+            .collect()
+    };
+
+    let mut engine = RgcxEngine::<S3ReplicaF32>::new(graph, r, parallel);
+
+    while sweep < cfg.sweeps {
+        let step_len = if first_chunk {
+            first_chunk = false;
+            cfg.warmup_sweeps.max(cfg.interval).min(cfg.sweeps - sweep)
+        } else {
+            cfg.interval.min(cfg.sweeps - sweep)
+        };
+        sweep += step_len;
+
+        let t0 = Instant::now();
+        if parallel && batches.len() > 1 {
+            batches.par_iter_mut().for_each(|b| {
+                b.step_sweeps_with_mode(s3_graph, step_len, alpha_rad, cfg.retraction);
+            });
+        } else {
+            for b in batches.iter_mut() {
+                b.step_sweeps_with_mode(s3_graph, step_len, alpha_rad, cfg.retraction);
+            }
+        }
+        dynamics_s += t0.elapsed().as_secs_f64();
+
+        let t1 = Instant::now();
+        let unpack_batch =
+            |(batch, rep_chunk): (&S3StateF32W8, &mut [RgcxReplica<S3ReplicaF32>])| {
+                let mut dst: [&mut [[f32; 4]]; 8] = Default::default();
+                let count = rep_chunk.len();
+                for (slot, rep) in dst.iter_mut().zip(rep_chunk.iter_mut()) {
+                    *slot = rep.cont.0.as_mut_slice();
+                }
+                batch.unpack_into_f32(&mut dst[..count]);
+            };
+        if parallel && batches.len() > 1 {
+            batches
+                .par_iter()
+                .zip(replicas.par_chunks_mut(8))
+                .for_each(unpack_batch);
+        } else {
+            for pair in batches.iter().zip(replicas.chunks_mut(8)) {
+                unpack_batch(pair);
+            }
+        }
+
+        if parallel && r > 1 {
+            replicas.par_iter_mut().enumerate().for_each_init(
+                || align_pool.checkout(S3AlignScratch::default),
+                |scratch, (rep_idx, rep)| {
+                    let mut rng = ChaCha8Rng::seed_from_u64(derive_s3_fast_align_seed(
+                        cfg.seed, pass_idx, rep_idx,
+                    ));
+                    align_and_binarize_s3_emergent_plane_f32(graph, rep, s3_rc, &mut rng, scratch);
+                },
+            );
+        } else {
+            let mut scratch = align_pool.checkout(S3AlignScratch::default);
+            for (rep_idx, rep) in replicas.iter_mut().enumerate() {
+                let mut rng = ChaCha8Rng::seed_from_u64(derive_s3_fast_align_seed(
+                    cfg.seed, pass_idx, rep_idx,
+                ));
+                align_and_binarize_s3_emergent_plane_f32(graph, rep, s3_rc, &mut rng, &mut scratch);
+            }
+        }
+        align_s += t1.elapsed().as_secs_f64();
+
+        for rep in &replicas {
+            if rep.cut > best_cut_overall {
+                best_cut_overall = rep.cut;
+                best_bits_overall.clone_from(&rep.bits);
+            }
+        }
+
+        let t2 = Instant::now();
+        let (cur_pass, dirty) =
+            engine.run_pass(graph, &mut replicas, parallel, cfg.pair_schedule);
+        rgcx_calls += 1;
+        pass_stats.accumulate(cur_pass);
+        rgcx_s += t2.elapsed().as_secs_f64();
+
+        for rep in &replicas {
+            if rep.cut > best_cut_overall {
+                best_cut_overall = rep.cut;
+                best_bits_overall.clone_from(&rep.bits);
+            }
+        }
+
+        if sweep < cfg.sweeps && cur_pass.exchanged_clusters > 0 {
+            let t3 = Instant::now();
+            let pack_batch =
+                |((b, batch), rep_chunk): ((usize, &mut S3StateF32W8), &[RgcxReplica<S3ReplicaF32>])| {
+                    let lo = b * 8;
+                    let count = rep_chunk.len();
+                    if !dirty[lo..lo + count].iter().any(|&d| d) {
+                        return;
+                    }
+                    let mut src: [&[[f32; 4]]; 8] = [&[]; 8];
+                    for (slot, rep) in src.iter_mut().zip(rep_chunk.iter()) {
+                        *slot = rep.cont.0.as_slice();
+                    }
+                    batch.pack_from_f32(&src[..count]);
+                };
+            if parallel && batches.len() > 1 {
+                batches
+                    .par_iter_mut()
+                    .enumerate()
+                    .zip(replicas.par_chunks(8))
+                    .for_each(pack_batch);
+            } else {
+                for pair in batches.iter_mut().enumerate().zip(replicas.chunks(8)) {
+                    pack_batch(pair);
+                }
+            }
+            align_s += t3.elapsed().as_secs_f64();
+        }
+        pass_idx += 1;
+    }
+
+    let cuts: Vec<i64> = replicas.iter().map(|rep| rep.cut).collect();
+    S3FastLoopOutput {
+        best_cut: best_cut_overall,
+        best_bits: best_bits_overall,
+        cuts,
+        sweeps_executed: sweep,
+        rgcx_calls,
+        pass_stats,
+        dynamics_s,
+        align_s,
+        rgcx_s,
+    }
+}
+
+pub fn solve_s3_f32_w8_with_color_graph(
+    graph: &Graph,
+    s3_graph: &S3ColorGraph,
+    cfg: &S3FastConfig,
+) -> Result<S3FastResult, String> {
+    if cfg.replicas == 0 {
+        return Err("replicas must be >= 1".to_string());
+    }
+    if cfg.interval == 0 {
+        return Err("interval must be >= 1".to_string());
+    }
+    if !cfg.alpha_deg.is_finite() || cfg.alpha_deg <= 0.0 {
+        return Err(format!(
+            "alpha_deg must be finite and > 0, got {}",
+            cfg.alpha_deg
+        ));
+    }
+    if s3_graph.num_nodes() != graph.num_nodes() {
+        return Err(format!(
+            "s3_graph node count {} does not match graph node count {}",
+            s3_graph.num_nodes(),
+            graph.num_nodes()
+        ));
+    }
+    let r = cfg.replicas;
+    let effective_cores = cfg.cores.max(1).min(r.max(1));
+    let parallel = effective_cores > 1 && r > 1;
+
+    let t_wall = Instant::now();
+    let out = if effective_cores <= 1 {
+        run_s3_f32_w8_loop(graph, s3_graph, cfg, effective_cores, false)
+    } else {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(effective_cores)
+            .build()
+            .map_err(|e| format!("failed to build rayon thread pool: {}", e))?;
+        pool.install(|| run_s3_f32_w8_loop(graph, s3_graph, cfg, effective_cores, parallel))
+    };
+
+    let wall_s = t_wall.elapsed().as_secs_f64();
+    let best_ising_energy = graph.ising_energy_from_objective(out.best_cut);
+    Ok(S3FastResult {
+        best_cut: out.best_cut,
+        best_ising_energy,
+        cuts: out.cuts,
+        sweeps_executed: out.sweeps_executed,
+        rgcx_calls: out.rgcx_calls,
+        pass_stats: out.pass_stats,
+        dynamics_s: out.dynamics_s,
+        align_s: out.align_s,
+        rgcx_s: out.rgcx_s,
+        wall_s,
+        retraction: cfg.retraction,
+        replicas: r,
+        cores: effective_cores,
+        best_bits: out.best_bits,
+    })
+}
+
 pub fn solve_s3_f32_w8(
     graph: &Graph,
     coloring: &VertexColoring,
@@ -1751,190 +3062,7 @@ pub fn solve_s3_f32_w8(
         ));
     }
     let s3_graph = S3ColorGraph::from_graph(graph, coloring);
-    let n = graph.num_nodes();
-    let r = cfg.replicas;
-    let alpha_rad = cfg.alpha_deg.to_radians();
-    let effective_cores = cfg.cores.max(1).min(r.max(1));
-    let parallel = effective_cores > 1 && r > 1;
-
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(effective_cores)
-        .build()
-        .map_err(|e| format!("failed to build rayon thread pool: {}", e))?;
-
-    let t_wall = Instant::now();
-    let (best_cut, best_bits, cuts, sweeps_executed, rgcx_calls, pass_stats, dynamics_s, align_s, rgcx_s) =
-        pool.install(|| {
-            let num_batches = r.div_ceil(8);
-            let mut batches: Vec<S3StateF32W8> = (0..num_batches)
-                .map(|b| {
-                    let mut s = [0u64; 8];
-                    for (l, slot) in s.iter_mut().enumerate() {
-                        let rep_idx = (b * 8 + l).min(r - 1);
-                        *slot = cfg.seed.wrapping_add(rep_idx as u64);
-                    }
-                    S3StateF32W8::new(n, &s)
-                })
-                .collect();
-
-            let mut replicas: Vec<RgcxReplica<S3ReplicaF64>> = (0..r)
-                .map(|_| {
-                    RgcxReplica::new(
-                        vec![0u64; graph.num_words()],
-                        i64::MIN,
-                        S3ReplicaF64(vec![[0.0; 4]; n]),
-                    )
-                })
-                .collect();
-
-            let mut engine = RgcxEngine::new(graph, r, parallel);
-            let align_cap = if parallel {
-                effective_cores.min(r).max(1)
-            } else {
-                1
-            };
-            let align_pool =
-                ScratchPool::new((0..align_cap).map(|_| S3AlignScratch::default()).collect());
-
-            let mut best_cut_overall = i64::MIN;
-            let mut best_bits_overall = vec![0u64; graph.num_words()];
-            let mut dynamics_s = 0.0_f64;
-            let mut align_s = 0.0_f64;
-            let mut rgcx_s = 0.0_f64;
-            let mut rgcx_calls = 0usize;
-            let mut pass_stats = RgcxPassStats::default();
-
-            let mut sweep = 0usize;
-            let mut first_chunk = true;
-            let mut pass_idx = 0usize;
-
-            while sweep < cfg.sweeps {
-                let step_len = if first_chunk {
-                    first_chunk = false;
-                    cfg.warmup_sweeps.max(cfg.interval).min(cfg.sweeps - sweep)
-                } else {
-                    cfg.interval.min(cfg.sweeps - sweep)
-                };
-                sweep += step_len;
-
-                let t0 = Instant::now();
-                if parallel && batches.len() > 1 {
-                    batches.par_iter_mut().for_each(|b| {
-                        b.step_sweeps_with_mode(&s3_graph, step_len, alpha_rad, cfg.retraction);
-                    });
-                } else {
-                    for b in batches.iter_mut() {
-                        b.step_sweeps_with_mode(&s3_graph, step_len, alpha_rad, cfg.retraction);
-                    }
-                }
-                dynamics_s += t0.elapsed().as_secs_f64();
-
-                let t1 = Instant::now();
-                for (batch, rep_chunk) in batches.iter().zip(replicas.chunks_mut(8)) {
-                    let mut dst: Vec<&mut [[f64; 4]]> = rep_chunk
-                        .iter_mut()
-                        .map(|rep| rep.cont.0.as_mut_slice())
-                        .collect();
-                    batch.unpack_into(&mut dst);
-                }
-
-                let s3_rc = cfg.s3_random_cuts;
-                if parallel && r > 1 {
-                    replicas.par_iter_mut().enumerate().for_each_init(
-                        || align_pool.checkout(S3AlignScratch::default),
-                        |scratch, (rep_idx, rep)| {
-                            let mut rng = ChaCha8Rng::seed_from_u64(derive_s3_fast_align_seed(
-                                cfg.seed, pass_idx, rep_idx,
-                            ));
-                            align_and_binarize_s3_emergent_plane(
-                                graph, rep, s3_rc, &mut rng, scratch,
-                            );
-                        },
-                    );
-                } else {
-                    let mut scratch = align_pool.checkout(S3AlignScratch::default);
-                    for (rep_idx, rep) in replicas.iter_mut().enumerate() {
-                        let mut rng = ChaCha8Rng::seed_from_u64(derive_s3_fast_align_seed(
-                            cfg.seed, pass_idx, rep_idx,
-                        ));
-                        align_and_binarize_s3_emergent_plane(
-                            graph,
-                            rep,
-                            s3_rc,
-                            &mut rng,
-                            &mut scratch,
-                        );
-                    }
-                }
-                align_s += t1.elapsed().as_secs_f64();
-
-                for rep in &replicas {
-                    if rep.cut > best_cut_overall {
-                        best_cut_overall = rep.cut;
-                        best_bits_overall.clone_from(&rep.bits);
-                    }
-                }
-
-                if !cfg.no_rgcx && r >= 2 {
-                    let t2 = Instant::now();
-                    let (cur_pass, _) =
-                        engine.run_pass(graph, &mut replicas, parallel, cfg.pair_schedule);
-                    rgcx_calls += 1;
-                    pass_stats.accumulate(cur_pass);
-                    rgcx_s += t2.elapsed().as_secs_f64();
-
-                    for rep in &replicas {
-                        if rep.cut > best_cut_overall {
-                            best_cut_overall = rep.cut;
-                            best_bits_overall.clone_from(&rep.bits);
-                        }
-                    }
-
-                    if sweep < cfg.sweeps {
-                        let t3 = Instant::now();
-                        for (batch, rep_chunk) in batches.iter_mut().zip(replicas.chunks(8)) {
-                            let src: Vec<&[[f64; 4]]> =
-                                rep_chunk.iter().map(|rep| rep.cont.0.as_slice()).collect();
-                            batch.pack_from(&src);
-                        }
-                        align_s += t3.elapsed().as_secs_f64();
-                    }
-                }
-                pass_idx += 1;
-            }
-
-            let cuts: Vec<i64> = replicas.iter().map(|rep| rep.cut).collect();
-            (
-                best_cut_overall,
-                best_bits_overall,
-                cuts,
-                sweep,
-                rgcx_calls,
-                pass_stats,
-                dynamics_s,
-                align_s,
-                rgcx_s,
-            )
-        });
-
-    let wall_s = t_wall.elapsed().as_secs_f64();
-    let best_ising_energy = graph.ising_energy_from_objective(best_cut);
-    Ok(S3FastResult {
-        best_cut,
-        best_ising_energy,
-        cuts,
-        sweeps_executed,
-        rgcx_calls,
-        pass_stats,
-        dynamics_s,
-        align_s,
-        rgcx_s,
-        wall_s,
-        retraction: cfg.retraction,
-        replicas: r,
-        cores: effective_cores,
-        best_bits,
-    })
+    solve_s3_f32_w8_with_color_graph(graph, &s3_graph, cfg)
 }
 
 #[cfg(test)]

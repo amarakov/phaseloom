@@ -42,19 +42,22 @@ impl FastXoshiro256Pp {
     }
 }
 
-#[repr(C, align(16))]
+#[repr(C)]
 #[derive(Debug, Clone, Copy)]
 struct MscNode4U16 {
     nbr: [u16; 4],
-    sign: [i16; 4],
+    sign: [i8; 4],
 }
 
-#[repr(C, align(16))]
+#[repr(C)]
 #[derive(Debug, Clone, Copy)]
 struct MscNode4U32 {
     nbr: [u32; 4],
-    sign: [i16; 4],
+    sign: [i8; 4],
 }
+
+const _: () = assert!(std::mem::size_of::<MscNode4U16>() == 12);
+const _: () = assert!(std::mem::size_of::<MscNode4U32>() == 20);
 
 #[derive(Debug, Clone)]
 enum MscStorage {
@@ -138,16 +141,16 @@ impl MscBipartiteGraph {
             let mut odd_nbrs = Vec::with_capacity(odd_len);
             for (u, &entries) in adj4.iter().enumerate() {
                 let mut nbr = [0u16; 4];
-                let mut sign = [0i16; 4];
+                let mut sign = [0i8; 4];
                 for k in 0..4 {
                     let v = (entries[k] & INDEX_MASK_U32) as usize;
                     let sub_v = orig_to_sub[v];
                     debug_assert_ne!(color[u], (sub_v >> 31) as i8);
                     nbr[k] = (sub_v & INDEX_MASK_U32) as u16;
                     sign[k] = if (entries[k] & SIGN_BIT_U32) != 0 {
-                        -1i16
+                        -1i8
                     } else {
-                        0i16
+                        0i8
                     };
                 }
                 let node = MscNode4U16 { nbr, sign };
@@ -166,16 +169,16 @@ impl MscBipartiteGraph {
             let mut odd_nbrs = Vec::with_capacity(odd_len);
             for (u, &entries) in adj4.iter().enumerate() {
                 let mut nbr = [0u32; 4];
-                let mut sign = [0i16; 4];
+                let mut sign = [0i8; 4];
                 for k in 0..4 {
                     let v = (entries[k] & INDEX_MASK_U32) as usize;
                     let sub_v = orig_to_sub[v];
                     debug_assert_ne!(color[u], (sub_v >> 31) as i8);
                     nbr[k] = sub_v & INDEX_MASK_U32;
                     sign[k] = if (entries[k] & SIGN_BIT_U32) != 0 {
-                        -1i16
+                        -1i8
                     } else {
-                        0i16
+                        0i8
                     };
                 }
                 let node = MscNode4U32 { nbr, sign };
@@ -1803,5 +1806,52 @@ mod tests {
         let dc2 = mgf.quench_single(&mut bits);
         assert_eq!(c0 + dc1 + dc2, gf.calculate_cut_bits(&bits));
         assert_local_min(&gf, &bits);
+    }
+
+    #[test]
+    fn msc_node_layouts_are_compact_and_u32_matches_u16() {
+        assert_eq!(std::mem::size_of::<MscNode4U16>(), 12);
+        assert_eq!(std::mem::size_of::<MscNode4U32>(), 20);
+        assert_eq!(std::mem::align_of::<MscNode4U16>(), 2);
+        assert_eq!(std::mem::align_of::<MscNode4U32>(), 4);
+
+        let (n, edges) = generate_torus_edges(TorusDim::D2, 8, 73).unwrap();
+        let g = Graph::from_edges(n, edges).unwrap();
+        let msc_g = MscBipartiteGraph::try_from_graph(&g).unwrap();
+        let MscStorage::Deg4U16 { even_nbrs, .. } = &msc_g.storage else {
+            panic!("expected Deg4U16 for 8x8 torus");
+        };
+        let even_u32: Vec<MscNode4U32> = even_nbrs
+            .iter()
+            .map(|nd| MscNode4U32 {
+                nbr: [
+                    u32::from(nd.nbr[0]),
+                    u32::from(nd.nbr[1]),
+                    u32::from(nd.nbr[2]),
+                    u32::from(nd.nbr[3]),
+                ],
+                sign: nd.sign,
+            })
+            .collect();
+
+        let mut init_rng = FastXoshiro256Pp::seed_from_u64(999);
+        let mut even_a: Vec<u64> = (0..even_nbrs.len()).map(|_| init_rng.next_u64()).collect();
+        let mut even_b = even_a.clone();
+        let odd: Vec<u64> = (0..msc_g.odd_len).map(|_| init_rng.next_u64()).collect();
+
+        let params = MscAcceptParams::new(1.7);
+        let mut ra_a = FastXoshiro256Pp::seed_from_u64(11);
+        let mut rb_a = FastXoshiro256Pp::seed_from_u64(22);
+        let mut ra_b = ra_a.clone();
+        let mut rb_b = rb_a.clone();
+
+        msc_update_chunk_u16(&mut even_a, even_nbrs, &odd, &params, &mut ra_a, &mut rb_a);
+        msc_update_chunk_u32(&mut even_b, &even_u32, &odd, &params, &mut ra_b, &mut rb_b);
+        assert_eq!(even_a, even_b);
+
+        let ch_a = msc_quench_chunk_u16(&mut even_a, even_nbrs, &odd);
+        let ch_b = msc_quench_chunk_u32(&mut even_b, &even_u32, &odd);
+        assert_eq!(ch_a, ch_b);
+        assert_eq!(even_a, even_b);
     }
 }

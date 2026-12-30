@@ -90,6 +90,43 @@ impl ContinuousReplica for S3ReplicaF64 {
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct S3ReplicaF32(pub Vec<[f32; 4]>);
+
+impl ContinuousReplica for S3ReplicaF32 {
+    #[inline]
+    fn global_flip(&mut self) {
+        for v in &mut self.0 {
+            v[0] = -v[0];
+            v[1] = -v[1];
+            v[2] = -v[2];
+            v[3] = -v[3];
+        }
+    }
+
+    #[inline]
+    fn swap_cluster(&mut self, other: &mut Self, verts: &[u32], flip_on_swap: bool) {
+        let len = self.0.len();
+        assert_eq!(len, other.0.len());
+        let a_slice = &mut self.0[..len];
+        let b_slice = &mut other.0[..len];
+        if !flip_on_swap {
+            for &v in verts {
+                let idx = v as usize;
+                std::mem::swap(&mut a_slice[idx], &mut b_slice[idx]);
+            }
+        } else {
+            for &v in verts {
+                let idx = v as usize;
+                let a = a_slice[idx];
+                let b = b_slice[idx];
+                a_slice[idx] = [-b[0], -b[1], -b[2], -b[3]];
+                b_slice[idx] = [-a[0], -a[1], -a[2], -a[3]];
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RgcxReplica<C: ContinuousReplica> {
     pub bits: Vec<u64>,
@@ -1104,6 +1141,73 @@ mod tests {
             assert_eq!(reps_seq[i].cut, reps_par[i].cut);
             assert_eq!(reps_seq[i].bits, reps_par[i].bits);
             assert_eq!(reps_seq[i].cont, reps_par[i].cont);
+        }
+    }
+
+    #[test]
+    fn s3_replica_f32_matches_s3_replica_f64_across_rgcx_passes() {
+        let (n, edges) = generate_torus_edges(TorusDim::D2, 10, 313).unwrap();
+        let g = Graph::from_edges(n, edges).unwrap();
+        let mut rng = ChaCha8Rng::seed_from_u64(4242);
+
+        let mut reps_f32: Vec<RgcxReplica<S3ReplicaF32>> = Vec::with_capacity(16);
+        let mut reps_f64: Vec<RgcxReplica<S3ReplicaF64>> = Vec::with_capacity(16);
+        for _ in 0..16 {
+            let mut v32 = Vec::with_capacity(n);
+            let mut v64 = Vec::with_capacity(n);
+            let mut bits = vec![0u64; g.num_words()];
+            for i in 0..n {
+                let x0 = (rng.random::<f32>() - 0.5) * 2.0;
+                let x1 = (rng.random::<f32>() - 0.5) * 2.0;
+                let x2 = (rng.random::<f32>() - 0.5) * 2.0;
+                let x3 = (rng.random::<f32>() - 0.5) * 2.0;
+                let inv = 1.0_f32 / (x0 * x0 + x1 * x1 + x2 * x2 + x3 * x3).max(1e-6).sqrt();
+                let q = [x0 * inv, x1 * inv, x2 * inv, x3 * inv];
+                if q[0] >= 0.0 {
+                    bits[i >> 6] |= 1u64 << (i & 63);
+                }
+                v32.push(q);
+                v64.push([
+                    f64::from(q[0]),
+                    f64::from(q[1]),
+                    f64::from(q[2]),
+                    f64::from(q[3]),
+                ]);
+            }
+            let cut = g.calculate_cut_bits(&bits);
+            reps_f32.push(RgcxReplica::new_for_graph(&g, bits.clone(), cut, S3ReplicaF32(v32)));
+            reps_f64.push(RgcxReplica::new_for_graph(&g, bits, cut, S3ReplicaF64(v64)));
+        }
+
+        let mut reps_f32_par = reps_f32.clone();
+        let mut eng32_seq = RgcxEngine::new(&g, 16, false);
+        let mut eng32_par = RgcxEngine::new(&g, 16, true);
+        let mut eng64_seq = RgcxEngine::new(&g, 16, false);
+
+        let (st32_seq, d32_seq) =
+            eng32_seq.run_pass(&g, &mut reps_f32, false, PairSchedule::Butterfly2);
+        let (st32_par, d32_par) =
+            eng32_par.run_pass(&g, &mut reps_f32_par, true, PairSchedule::Butterfly2);
+        let (st64_seq, d64_seq) =
+            eng64_seq.run_pass(&g, &mut reps_f64, false, PairSchedule::Butterfly2);
+
+        assert_eq!(st32_seq, st32_par);
+        assert_eq!(st32_seq, st64_seq);
+        assert_eq!(d32_seq, d32_par);
+        assert_eq!(d32_seq, d64_seq);
+        for i in 0..16 {
+            assert_eq!(reps_f32[i].cut, g.calculate_cut_bits(&reps_f32[i].bits));
+            assert_eq!(reps_f32[i].cut, reps_f64[i].cut);
+            assert_eq!(reps_f32[i].bits, reps_f64[i].bits);
+            assert_eq!(reps_f32[i].bits, reps_f32_par[i].bits);
+            assert_eq!(reps_f32[i].cont, reps_f32_par[i].cont);
+            for u in 0..n {
+                let bit = ((reps_f32[i].bits[u >> 6] >> (u & 63)) & 1) != 0;
+                assert_eq!(bit, reps_f32[i].cont.0[u][0] >= 0.0);
+                for c in 0..4 {
+                    assert_eq!(f64::from(reps_f32[i].cont.0[u][c]), reps_f64[i].cont.0[u][c]);
+                }
+            }
         }
     }
 }

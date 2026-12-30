@@ -25,7 +25,7 @@ struct Node4U16 {
     sign: [u16; 4],
 }
 
-#[repr(C, align(16))]
+#[repr(C)]
 #[derive(Debug, Clone, Copy)]
 struct Node4U32 {
     nbr: [u32; 4],
@@ -40,12 +40,15 @@ struct Node6U16 {
     sign: [u16; 8],
 }
 
-#[repr(C, align(16))]
+#[repr(C)]
 #[derive(Debug, Clone, Copy)]
 struct Node6U32 {
-    nbr: [u32; 6],
     sign: [u16; 8],
+    nbr: [u32; 6],
 }
+
+const _: () = assert!(std::mem::size_of::<Node4U32>() == 24);
+const _: () = assert!(std::mem::size_of::<Node6U32>() == 40);
 
 #[repr(C, align(16))]
 #[derive(Debug, Clone, Copy)]
@@ -841,8 +844,6 @@ fn color_step_csr_w8(
     nbr_w: &[i8],
     step_u16: u16,
 ) {
-    let pos_delta = step_u16;
-    let neg_delta = step_u16.wrapping_neg();
     assert!(offsets.len() > phases.len() || phases.is_empty());
     assert_eq!(nbr_idx.len(), nbr_w.len());
     #[cfg(target_arch = "aarch64")]
@@ -851,33 +852,26 @@ fn color_step_csr_w8(
         debug_assert!(nbr_idx.iter().all(|&j| (j as usize) < phases.len()));
         unsafe {
             use std::arch::aarch64::*;
-            let v_pos = vdupq_n_u16(pos_delta);
-            let v_neg = vdupq_n_u16(neg_delta);
+            let v_step = vdupq_n_u16(step_u16);
             let base = phases.as_mut_ptr() as *mut u16;
             for &idx_u32 in indices {
                 let i = idx_u32 as usize;
                 let pi_ptr = base.add(i * 8);
                 let pi = vld1q_u16(pi_ptr);
-                let mut net = vdupq_n_u16(0);
+                let mut acc = vdupq_n_u16(0);
+                let mut w_sum = 0u16;
                 let lo = *offsets.get_unchecked(i) as usize;
                 let hi = *offsets.get_unchecked(i + 1) as usize;
                 for e in lo..hi {
                     let j = *nbr_idx.get_unchecked(e) as usize;
-                    let w = *nbr_w.get_unchecked(e);
+                    let w_u16 = (*nbr_w.get_unchecked(e) as i16) as u16;
+                    w_sum = w_sum.wrapping_add(w_u16);
                     let pj = vld1q_u16(base.add(j * 8));
                     let mask = vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(pj, pi)));
-                    let delta = if w == 1 {
-                        vbslq_u16(mask, v_pos, v_neg)
-                    } else if w == -1 {
-                        vbslq_u16(mask, v_neg, v_pos)
-                    } else {
-                        let mag = step_u16.wrapping_mul(w.unsigned_abs() as u16);
-                        let wp = if w < 0 { mag.wrapping_neg() } else { mag };
-                        let wn = wp.wrapping_neg();
-                        vbslq_u16(mask, vdupq_n_u16(wp), vdupq_n_u16(wn))
-                    };
-                    net = vaddq_u16(net, delta);
+                    acc = vaddq_u16(acc, vandq_u16(vdupq_n_u16(w_u16), mask));
                 }
+                let force = vsubq_u16(vshlq_n_u16::<1>(acc), vdupq_n_u16(w_sum));
+                let net = vmulq_u16(force, v_step);
                 vst1q_u16(pi_ptr, vaddq_u16(pi, net));
             }
         }
@@ -887,45 +881,29 @@ fn color_step_csr_w8(
         for &idx_u32 in indices {
             let i = idx_u32 as usize;
             let pi = phases[i].0;
-            let mut out = pi;
+            let mut acc = [0u16; 8];
+            let mut w_sum = 0u16;
             let lo = offsets[i] as usize;
             let hi = offsets[i + 1] as usize;
             for e in lo..hi {
                 let j = nbr_idx[e] as usize;
-                let w = nbr_w[e];
+                let w_u16 = (nbr_w[e] as i16) as u16;
+                w_sum = w_sum.wrapping_add(w_u16);
                 let pj = phases[j].0;
-                let (wp, wn) = if w == 1 {
-                    (pos_delta, neg_delta)
-                } else if w == -1 {
-                    (neg_delta, pos_delta)
-                } else {
-                    let mag = step_u16.wrapping_mul(w.unsigned_abs() as u16);
-                    let wp = if w < 0 { mag.wrapping_neg() } else { mag };
-                    (wp, wp.wrapping_neg())
-                };
                 for lane in 0..8 {
                     let diff = pj[lane].wrapping_sub(pi[lane]);
-                    out[lane] = out[lane].wrapping_add(if (diff as i16) < 0 { wp } else { wn });
+                    let mask = ((diff as i16) >> 15) as u16;
+                    acc[lane] = acc[lane].wrapping_add(w_u16 & mask);
                 }
+            }
+            let mut out = pi;
+            for lane in 0..8 {
+                let force = acc[lane].wrapping_shl(1).wrapping_sub(w_sum);
+                out[lane] = out[lane].wrapping_add(force.wrapping_mul(step_u16));
             }
             phases[i].0 = out;
         }
     }
-}
-
-#[cfg(target_arch = "aarch64")]
-#[inline(always)]
-unsafe fn scale_i32x4_pair_exact_u16x8(
-    f0: std::arch::aarch64::int32x4_t,
-    f1: std::arch::aarch64::int32x4_t,
-    v_step_u16: std::arch::aarch64::uint16x8_t,
-) -> std::arch::aarch64::uint16x8_t {
-    use std::arch::aarch64::*;
-    let f_u16 = vcombine_u16(
-        vmovn_u32(vreinterpretq_u32_s32(f0)),
-        vmovn_u32(vreinterpretq_u32_s32(f1)),
-    );
-    vmulq_u16(f_u16, v_step_u16)
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -991,9 +969,40 @@ fn color_step_csr_field_i32_w8(
                 use std::arch::aarch64::*;
                 let base = phases.as_mut_ptr() as *mut u16;
                 let v_zero_u16 = vdupq_n_u16(0);
-                let v_step_u16 = vdupq_n_u16(step_u16);
-                let v_step_f64 = vdupq_n_f64(step_f64);
-                if use_i16_widen {
+                if use_exact_u16 {
+                    let v_step_u16 = vdupq_n_u16(step_u16);
+                    for &idx_u32 in indices {
+                        let i = idx_u32 as usize;
+                        let pi_ptr = base.add(i * 8);
+                        let pi = vld1q_u16(pi_ptr);
+                        let mut acc = vdupq_n_u16(0);
+                        let mut w_sum = 0u16;
+                        let lo = *offsets.get_unchecked(i) as usize;
+                        let hi = *offsets.get_unchecked(i + 1) as usize;
+                        for e in lo..hi {
+                            let j = *nbr_idx.get_unchecked(e) as usize;
+                            let w_u16 = *nbr_w.get_unchecked(e) as u16;
+                            w_sum = w_sum.wrapping_add(w_u16);
+                            let pj = vld1q_u16(base.add(j * 8));
+                            let mask = vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(pj, pi)));
+                            acc = vaddq_u16(acc, vandq_u16(vdupq_n_u16(w_u16), mask));
+                        }
+                        if has_fields {
+                            let h = *fields.get_unchecked(i);
+                            if h != 0 {
+                                let h_u16 = h as u16;
+                                w_sum = w_sum.wrapping_add(h_u16);
+                                let mask =
+                                    vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(v_zero_u16, pi)));
+                                acc = vaddq_u16(acc, vandq_u16(vdupq_n_u16(h_u16), mask));
+                            }
+                        }
+                        let force = vsubq_u16(vshlq_n_u16::<1>(acc), vdupq_n_u16(w_sum));
+                        let delta = vmulq_u16(force, v_step_u16);
+                        vst1q_u16(pi_ptr, vaddq_u16(pi, delta));
+                    }
+                } else if use_i16_widen {
+                    let v_step_f64 = vdupq_n_f64(step_f64);
                     for &idx_u32 in indices {
                         let i = idx_u32 as usize;
                         let pi_ptr = base.add(i * 8);
@@ -1032,14 +1041,11 @@ fn color_step_csr_field_i32_w8(
                                 f1 = vaddq_s32(f1, vbslq_s32(m1, h_pos, h_neg));
                             }
                         }
-                        let delta = if use_exact_u16 {
-                            scale_i32x4_pair_exact_u16x8(f0, f1, v_step_u16)
-                        } else {
-                            scale_i32x4_pair_f64_to_u16x8(f0, f1, v_step_f64)
-                        };
+                        let delta = scale_i32x4_pair_f64_to_u16x8(f0, f1, v_step_f64);
                         vst1q_u16(pi_ptr, vaddq_u16(pi, delta));
                     }
                 } else {
+                    let v_step_f64 = vdupq_n_f64(step_f64);
                     for &idx_u32 in indices {
                         let i = idx_u32 as usize;
                         let pi_ptr = base.add(i * 8);
@@ -1076,11 +1082,7 @@ fn color_step_csr_field_i32_w8(
                                 f1 = vaddq_s32(f1, vbslq_s32(m1, h_pos, h_neg));
                             }
                         }
-                        let delta = if use_exact_u16 {
-                            scale_i32x4_pair_exact_u16x8(f0, f1, v_step_u16)
-                        } else {
-                            scale_i32x4_pair_f64_to_u16x8(f0, f1, v_step_f64)
-                        };
+                        let delta = scale_i32x4_pair_f64_to_u16x8(f0, f1, v_step_f64);
                         vst1q_u16(pi_ptr, vaddq_u16(pi, delta));
                     }
                 }
@@ -1873,8 +1875,6 @@ fn color_step_csr_w16(
     nbr_w: &[i8],
     step_u16: u16,
 ) {
-    let pos_delta = step_u16;
-    let neg_delta = step_u16.wrapping_neg();
     assert!(offsets.len() > phases.len() || phases.is_empty());
     assert_eq!(nbr_idx.len(), nbr_w.len());
     #[cfg(target_arch = "aarch64")]
@@ -1883,50 +1883,34 @@ fn color_step_csr_w16(
         debug_assert!(nbr_idx.iter().all(|&j| (j as usize) < phases.len()));
         unsafe {
             use std::arch::aarch64::*;
-            let v_pos = vdupq_n_u16(pos_delta);
-            let v_neg = vdupq_n_u16(neg_delta);
+            let v_step = vdupq_n_u16(step_u16);
             let base = phases.as_mut_ptr() as *mut u16;
             for &idx_u32 in indices {
                 let i = idx_u32 as usize;
                 let pi_ptr = base.add(i * 16);
                 let pi_lo = vld1q_u16(pi_ptr);
                 let pi_hi = vld1q_u16(pi_ptr.add(8));
-                let mut net_lo = vdupq_n_u16(0);
-                let mut net_hi = vdupq_n_u16(0);
+                let mut acc_lo = vdupq_n_u16(0);
+                let mut acc_hi = vdupq_n_u16(0);
+                let mut w_sum = 0u16;
                 let lo = *offsets.get_unchecked(i) as usize;
                 let hi = *offsets.get_unchecked(i + 1) as usize;
                 for e in lo..hi {
                     let j = *nbr_idx.get_unchecked(e) as usize;
-                    let w = *nbr_w.get_unchecked(e);
+                    let w_u16 = (*nbr_w.get_unchecked(e) as i16) as u16;
+                    w_sum = w_sum.wrapping_add(w_u16);
+                    let v_w = vdupq_n_u16(w_u16);
                     let pj_ptr = base.add(j * 16);
                     let pj_lo = vld1q_u16(pj_ptr);
                     let pj_hi = vld1q_u16(pj_ptr.add(8));
                     let mask_lo = vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(pj_lo, pi_lo)));
                     let mask_hi = vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(pj_hi, pi_hi)));
-                    let (d_lo, d_hi) = if w == 1 {
-                        (
-                            vbslq_u16(mask_lo, v_pos, v_neg),
-                            vbslq_u16(mask_hi, v_pos, v_neg),
-                        )
-                    } else if w == -1 {
-                        (
-                            vbslq_u16(mask_lo, v_neg, v_pos),
-                            vbslq_u16(mask_hi, v_neg, v_pos),
-                        )
-                    } else {
-                        let mag = step_u16.wrapping_mul(w.unsigned_abs() as u16);
-                        let wp = if w < 0 { mag.wrapping_neg() } else { mag };
-                        let wn = wp.wrapping_neg();
-                        let v_wp = vdupq_n_u16(wp);
-                        let v_wn = vdupq_n_u16(wn);
-                        (
-                            vbslq_u16(mask_lo, v_wp, v_wn),
-                            vbslq_u16(mask_hi, v_wp, v_wn),
-                        )
-                    };
-                    net_lo = vaddq_u16(net_lo, d_lo);
-                    net_hi = vaddq_u16(net_hi, d_hi);
+                    acc_lo = vaddq_u16(acc_lo, vandq_u16(v_w, mask_lo));
+                    acc_hi = vaddq_u16(acc_hi, vandq_u16(v_w, mask_hi));
                 }
+                let v_wsum = vdupq_n_u16(w_sum);
+                let net_lo = vmulq_u16(vsubq_u16(vshlq_n_u16::<1>(acc_lo), v_wsum), v_step);
+                let net_hi = vmulq_u16(vsubq_u16(vshlq_n_u16::<1>(acc_hi), v_wsum), v_step);
                 vst1q_u16(pi_ptr, vaddq_u16(pi_lo, net_lo));
                 vst1q_u16(pi_ptr.add(8), vaddq_u16(pi_hi, net_hi));
             }
@@ -1937,26 +1921,25 @@ fn color_step_csr_w16(
         for &idx_u32 in indices {
             let i = idx_u32 as usize;
             let pi = phases[i].0;
-            let mut out = pi;
+            let mut acc = [0u16; 16];
+            let mut w_sum = 0u16;
             let lo = offsets[i] as usize;
             let hi = offsets[i + 1] as usize;
             for e in lo..hi {
                 let j = nbr_idx[e] as usize;
-                let w = nbr_w[e];
+                let w_u16 = (nbr_w[e] as i16) as u16;
+                w_sum = w_sum.wrapping_add(w_u16);
                 let pj = phases[j].0;
-                let (wp, wn) = if w == 1 {
-                    (pos_delta, neg_delta)
-                } else if w == -1 {
-                    (neg_delta, pos_delta)
-                } else {
-                    let mag = step_u16.wrapping_mul(w.unsigned_abs() as u16);
-                    let wp = if w < 0 { mag.wrapping_neg() } else { mag };
-                    (wp, wp.wrapping_neg())
-                };
                 for lane in 0..16 {
                     let diff = pj[lane].wrapping_sub(pi[lane]);
-                    out[lane] = out[lane].wrapping_add(if (diff as i16) < 0 { wp } else { wn });
+                    let mask = ((diff as i16) >> 15) as u16;
+                    acc[lane] = acc[lane].wrapping_add(w_u16 & mask);
                 }
+            }
+            let mut out = pi;
+            for lane in 0..16 {
+                let force = acc[lane].wrapping_shl(1).wrapping_sub(w_sum);
+                out[lane] = out[lane].wrapping_add(force.wrapping_mul(step_u16));
             }
             phases[i].0 = out;
         }
@@ -1997,9 +1980,59 @@ fn color_step_csr_field_i32_w16(
                 use std::arch::aarch64::*;
                 let base = phases.as_mut_ptr() as *mut u16;
                 let v_zero_u16 = vdupq_n_u16(0);
-                let v_step_u16 = vdupq_n_u16(step_u16);
-                let v_step_f64 = vdupq_n_f64(step_f64);
-                if use_i16_widen {
+                if use_exact_u16 {
+                    let v_step_u16 = vdupq_n_u16(step_u16);
+                    for &idx_u32 in indices {
+                        let i = idx_u32 as usize;
+                        let pi_ptr = base.add(i * 16);
+                        let pi_lo = vld1q_u16(pi_ptr);
+                        let pi_hi = vld1q_u16(pi_ptr.add(8));
+                        let mut acc_lo = vdupq_n_u16(0);
+                        let mut acc_hi = vdupq_n_u16(0);
+                        let mut w_sum = 0u16;
+                        let lo = *offsets.get_unchecked(i) as usize;
+                        let hi = *offsets.get_unchecked(i + 1) as usize;
+                        for e in lo..hi {
+                            let j = *nbr_idx.get_unchecked(e) as usize;
+                            let w_u16 = *nbr_w.get_unchecked(e) as u16;
+                            w_sum = w_sum.wrapping_add(w_u16);
+                            let v_w = vdupq_n_u16(w_u16);
+                            let pj_ptr = base.add(j * 16);
+                            let pj_lo = vld1q_u16(pj_ptr);
+                            let pj_hi = vld1q_u16(pj_ptr.add(8));
+                            let mask_lo =
+                                vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(pj_lo, pi_lo)));
+                            let mask_hi =
+                                vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(pj_hi, pi_hi)));
+                            acc_lo = vaddq_u16(acc_lo, vandq_u16(v_w, mask_lo));
+                            acc_hi = vaddq_u16(acc_hi, vandq_u16(v_w, mask_hi));
+                        }
+                        if has_fields {
+                            let h = *fields.get_unchecked(i);
+                            if h != 0 {
+                                let h_u16 = h as u16;
+                                w_sum = w_sum.wrapping_add(h_u16);
+                                let v_h = vdupq_n_u16(h_u16);
+                                let mask_lo = vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(
+                                    v_zero_u16, pi_lo,
+                                )));
+                                let mask_hi = vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(
+                                    v_zero_u16, pi_hi,
+                                )));
+                                acc_lo = vaddq_u16(acc_lo, vandq_u16(v_h, mask_lo));
+                                acc_hi = vaddq_u16(acc_hi, vandq_u16(v_h, mask_hi));
+                            }
+                        }
+                        let v_wsum = vdupq_n_u16(w_sum);
+                        let d_lo =
+                            vmulq_u16(vsubq_u16(vshlq_n_u16::<1>(acc_lo), v_wsum), v_step_u16);
+                        let d_hi =
+                            vmulq_u16(vsubq_u16(vshlq_n_u16::<1>(acc_hi), v_wsum), v_step_u16);
+                        vst1q_u16(pi_ptr, vaddq_u16(pi_lo, d_lo));
+                        vst1q_u16(pi_ptr.add(8), vaddq_u16(pi_hi, d_hi));
+                    }
+                } else if use_i16_widen {
+                    let v_step_f64 = vdupq_n_f64(step_f64);
                     for &idx_u32 in indices {
                         let i = idx_u32 as usize;
                         let pi_ptr = base.add(i * 16);
@@ -2063,21 +2096,13 @@ fn color_step_csr_field_i32_w16(
                                 f3 = vaddq_s32(f3, vbslq_s32(m3, h_pos, h_neg));
                             }
                         }
-                        let (d_lo, d_hi) = if use_exact_u16 {
-                            (
-                                scale_i32x4_pair_exact_u16x8(f0, f1, v_step_u16),
-                                scale_i32x4_pair_exact_u16x8(f2, f3, v_step_u16),
-                            )
-                        } else {
-                            (
-                                scale_i32x4_pair_f64_to_u16x8(f0, f1, v_step_f64),
-                                scale_i32x4_pair_f64_to_u16x8(f2, f3, v_step_f64),
-                            )
-                        };
+                        let d_lo = scale_i32x4_pair_f64_to_u16x8(f0, f1, v_step_f64);
+                        let d_hi = scale_i32x4_pair_f64_to_u16x8(f2, f3, v_step_f64);
                         vst1q_u16(pi_ptr, vaddq_u16(pi_lo, d_lo));
                         vst1q_u16(pi_ptr.add(8), vaddq_u16(pi_hi, d_hi));
                     }
                 } else {
+                    let v_step_f64 = vdupq_n_f64(step_f64);
                     for &idx_u32 in indices {
                         let i = idx_u32 as usize;
                         let pi_ptr = base.add(i * 16);
@@ -2137,17 +2162,8 @@ fn color_step_csr_field_i32_w16(
                                 f3 = vaddq_s32(f3, vbslq_s32(m3, h_pos, h_neg));
                             }
                         }
-                        let (d_lo, d_hi) = if use_exact_u16 {
-                            (
-                                scale_i32x4_pair_exact_u16x8(f0, f1, v_step_u16),
-                                scale_i32x4_pair_exact_u16x8(f2, f3, v_step_u16),
-                            )
-                        } else {
-                            (
-                                scale_i32x4_pair_f64_to_u16x8(f0, f1, v_step_f64),
-                                scale_i32x4_pair_f64_to_u16x8(f2, f3, v_step_f64),
-                            )
-                        };
+                        let d_lo = scale_i32x4_pair_f64_to_u16x8(f0, f1, v_step_f64);
+                        let d_hi = scale_i32x4_pair_f64_to_u16x8(f2, f3, v_step_f64);
                         vst1q_u16(pi_ptr, vaddq_u16(pi_lo, d_lo));
                         vst1q_u16(pi_ptr.add(8), vaddq_u16(pi_hi, d_hi));
                     }
@@ -2209,12 +2225,15 @@ pub struct S1StateW8 {
 impl S1StateW8 {
     pub fn new(num_nodes: usize, seeds: &[u64; 8]) -> Self {
         let dist = Uniform::new(0.0_f64, 2.0 * std::f64::consts::PI).expect("valid uniform range");
-        let mut phases = vec![Lane8([0u16; 8]); num_nodes];
-        for (lane, &seed) in seeds.iter().enumerate() {
-            let mut rng = ChaCha8Rng::seed_from_u64(seed);
-            for slot in phases.iter_mut() {
-                slot.0[lane] = rad_to_u16(dist.sample(&mut rng));
+        let mut rngs: [ChaCha8Rng; 8] =
+            std::array::from_fn(|lane| ChaCha8Rng::seed_from_u64(seeds[lane]));
+        let mut phases = Vec::with_capacity(num_nodes);
+        for _ in 0..num_nodes {
+            let mut row = [0u16; 8];
+            for (slot, rng) in row.iter_mut().zip(rngs.iter_mut()) {
+                *slot = rad_to_u16(dist.sample(rng));
             }
+            phases.push(Lane8(row));
         }
         Self { phases }
     }
@@ -2511,12 +2530,15 @@ pub struct S1StateW16 {
 impl S1StateW16 {
     pub fn new(num_nodes: usize, seeds: &[u64; 16]) -> Self {
         let dist = Uniform::new(0.0_f64, 2.0 * std::f64::consts::PI).expect("valid uniform range");
-        let mut phases = vec![Lane16([0u16; 16]); num_nodes];
-        for (lane, &seed) in seeds.iter().enumerate() {
-            let mut rng = ChaCha8Rng::seed_from_u64(seed);
-            for slot in phases.iter_mut() {
-                slot.0[lane] = rad_to_u16(dist.sample(&mut rng));
+        let mut rngs: [ChaCha8Rng; 16] =
+            std::array::from_fn(|lane| ChaCha8Rng::seed_from_u64(seeds[lane]));
+        let mut phases = Vec::with_capacity(num_nodes);
+        for _ in 0..num_nodes {
+            let mut row = [0u16; 16];
+            for (slot, rng) in row.iter_mut().zip(rngs.iter_mut()) {
+                *slot = rad_to_u16(dist.sample(rng));
             }
+            phases.push(Lane16(row));
         }
         Self { phases }
     }
@@ -4516,6 +4538,199 @@ mod tests {
             for lane in 0..16 {
                 assert_eq!(obj16_neon[lane], gf.calculate_cut_bits(&b16_a[lane]));
             }
+        }
+    }
+
+    #[test]
+    fn node_layouts_and_deg6_u32_match_u16_and_csr() {
+        assert_eq!(std::mem::size_of::<Node4U32>(), 24);
+        assert_eq!(std::mem::size_of::<Node6U32>(), 40);
+        assert_eq!(std::mem::align_of::<Node4U32>(), 4);
+        assert_eq!(std::mem::align_of::<Node6U32>(), 4);
+
+        let (n3d, e3d) = generate_torus_edges(TorusDim::D3, 4, 61).unwrap();
+        let g_uniform = Graph::from_edges_csr(n3d, e3d.clone()).unwrap();
+        let g_irreg = Graph::from_edges_csr(n3d, e3d[..(e3d.len() - 10)].to_vec()).unwrap();
+
+        for g in [g_uniform, g_irreg] {
+            let vc = VertexColoring::compute(&g);
+            let s1_u16 = S1ColorGraph::from_graph(&g, &vc);
+            let s1_u32 = S1ColorGraph::from_graph_force_u32(&g, &vc);
+            let s1_csr = S1ColorGraph::from_graph_force_csr(&g, &vc);
+            assert!(matches!(s1_u16.storage, S1ColorStorage::Deg6U16 { .. }));
+            assert!(matches!(s1_u32.storage, S1ColorStorage::Deg6U32 { .. }));
+
+            let seeds8: [u64; 8] = std::array::from_fn(|k| 500 + k as u64);
+            let mut w8_u16 = S1StateW8::new(g.num_nodes(), &seeds8);
+            let mut w8_u32 = S1StateW8::new(g.num_nodes(), &seeds8);
+            let mut w8_csr = S1StateW8::new(g.num_nodes(), &seeds8);
+            w8_u16.step_sweeps(&s1_u16, 15, 2.75_f64.to_radians());
+            w8_u32.step_sweeps(&s1_u32, 15, 2.75_f64.to_radians());
+            w8_csr.step_sweeps(&s1_csr, 15, 2.75_f64.to_radians());
+            for i in 0..g.num_nodes() {
+                assert_eq!(w8_u16.phases[i].0, w8_u32.phases[i].0);
+                assert_eq!(w8_u16.phases[i].0, w8_csr.phases[i].0);
+            }
+
+            let seeds16: [u64; 16] = std::array::from_fn(|k| 600 + k as u64);
+            let mut w16_u16 = S1StateW16::new(g.num_nodes(), &seeds16);
+            let mut w16_u32 = S1StateW16::new(g.num_nodes(), &seeds16);
+            let mut w16_csr = S1StateW16::new(g.num_nodes(), &seeds16);
+            w16_u16.step_sweeps(&s1_u16, 15, 2.75_f64.to_radians());
+            w16_u32.step_sweeps(&s1_u32, 15, 2.75_f64.to_radians());
+            w16_csr.step_sweeps(&s1_csr, 15, 2.75_f64.to_radians());
+            for i in 0..g.num_nodes() {
+                assert_eq!(w16_u16.phases[i].0, w16_u32.phases[i].0);
+                assert_eq!(w16_u16.phases[i].0, w16_csr.phases[i].0);
+            }
+        }
+    }
+
+    #[test]
+    fn node_outer_s1_state_init_matches_per_lane_rng_streams() {
+        let n = 257usize;
+        let dist = Uniform::new(0.0_f64, 2.0 * std::f64::consts::PI).unwrap();
+
+        let seeds8: [u64; 8] = std::array::from_fn(|k| 0xA5A5_0000 + k as u64 * 17);
+        let st8 = S1StateW8::new(n, &seeds8);
+        for (lane, &seed) in seeds8.iter().enumerate() {
+            let mut rng = ChaCha8Rng::seed_from_u64(seed);
+            for i in 0..n {
+                assert_eq!(st8.phases[i].0[lane], rad_to_u16(dist.sample(&mut rng)));
+            }
+        }
+
+        let seeds16: [u64; 16] = std::array::from_fn(|k| 0x5A5A_0000 + k as u64 * 31);
+        let st16 = S1StateW16::new(n, &seeds16);
+        for (lane, &seed) in seeds16.iter().enumerate() {
+            let mut rng = ChaCha8Rng::seed_from_u64(seed);
+            for i in 0..n {
+                assert_eq!(st16.phases[i].0[lane], rad_to_u16(dist.sample(&mut rng)));
+            }
+        }
+    }
+
+    #[test]
+    fn branchless_csr_ring_accumulation_matches_scalar_with_wraparound_and_i8_extremes() {
+        let n = 600usize;
+        let mut edges: Vec<(u32, u32, i32)> = Vec::new();
+        let weight_palette = [i8::MIN, -127, -53, -1, 0, 1, 7, 64, i8::MAX];
+        for v in 1..n {
+            if v == n - 1 {
+                continue;
+            }
+            let w = i32::from(weight_palette[v % weight_palette.len()]);
+            edges.push((0u32, v as u32, w));
+        }
+        for u in 1..(n - 2) {
+            let v = u + 1;
+            let w = i32::from(weight_palette[(u * 3) % weight_palette.len()]);
+            edges.push((u as u32, v as u32, w));
+        }
+
+        let g = Graph::from_edges_csr(n, edges.clone()).unwrap();
+        let vc = VertexColoring::compute(&g);
+        let s1_csr = S1ColorGraph::from_graph(&g, &vc);
+        assert!(matches!(s1_csr.storage, S1ColorStorage::CsrI8 { .. }));
+
+        let S1ColorStorage::CsrI8 {
+            colors,
+            offsets,
+            nbr_idx,
+            nbr_w,
+        } = &s1_csr.storage
+        else {
+            unreachable!()
+        };
+
+        let seeds16: [u64; 16] = std::array::from_fn(|k| 9000 + k as u64);
+        let seeds8: [u64; 8] = std::array::from_fn(|k| seeds16[k]);
+
+        for step_u16 in [1u16, 257, 13_579, 32_768, 65_535] {
+            let mut st8 = S1StateW8::new(n, &seeds8);
+            let mut ref8: Vec<[u16; 8]> = st8.phases.iter().map(|p| p.0).collect();
+            let mut st16 = S1StateW16::new(n, &seeds16);
+            let mut ref16: Vec<[u16; 16]> = st16.phases.iter().map(|p| p.0).collect();
+
+            for idxs in colors {
+                color_step_csr_w8(&mut st8.phases, idxs, offsets, nbr_idx, nbr_w, step_u16);
+                color_step_csr_w16(&mut st16.phases, idxs, offsets, nbr_idx, nbr_w, step_u16);
+
+                for &u in idxs {
+                    let i = u as usize;
+                    let lo = offsets[i] as usize;
+                    let hi = offsets[i + 1] as usize;
+                    let pi8 = ref8[i];
+                    let mut out8 = pi8;
+                    for e in lo..hi {
+                        let j = nbr_idx[e] as usize;
+                        let w = nbr_w[e];
+                        let mag = step_u16.wrapping_mul(w.unsigned_abs() as u16);
+                        let wp = if w < 0 { mag.wrapping_neg() } else { mag };
+                        let wn = wp.wrapping_neg();
+                        let pj = ref8[j];
+                        for lane in 0..8 {
+                            let diff = pj[lane].wrapping_sub(pi8[lane]);
+                            out8[lane] =
+                                out8[lane].wrapping_add(if (diff as i16) < 0 { wp } else { wn });
+                        }
+                    }
+                    ref8[i] = out8;
+
+                    let pi16 = ref16[i];
+                    let mut out16 = pi16;
+                    for e in lo..hi {
+                        let j = nbr_idx[e] as usize;
+                        let w = nbr_w[e];
+                        let mag = step_u16.wrapping_mul(w.unsigned_abs() as u16);
+                        let wp = if w < 0 { mag.wrapping_neg() } else { mag };
+                        let wn = wp.wrapping_neg();
+                        let pj = ref16[j];
+                        for lane in 0..16 {
+                            let diff = pj[lane].wrapping_sub(pi16[lane]);
+                            out16[lane] =
+                                out16[lane].wrapping_add(if (diff as i16) < 0 { wp } else { wn });
+                        }
+                    }
+                    ref16[i] = out16;
+                }
+            }
+
+            for i in 0..n {
+                assert_eq!(st8.phases[i].0, ref8[i]);
+                assert_eq!(st16.phases[i].0, ref16[i]);
+                assert_eq!(st8.phases[i].0, st16.phases[i].0[..8]);
+            }
+        }
+
+        let fields: Vec<i32> = (0..n)
+            .map(|i| match i % 5 {
+                0 => 127,
+                1 => -127,
+                2 => 0,
+                3 => 37,
+                _ => -19,
+            })
+            .collect();
+        let gf = Graph::from_edges_and_fields(n, edges, fields).unwrap();
+        let vcf = VertexColoring::compute(&gf);
+        let s1_fast = S1ColorGraph::from_graph(&gf, &vcf);
+        let s1_ref = S1ColorGraph::from_graph_force_i64_fallback(&gf, &vcf);
+        assert!(s1_fast.is_csr_field_i32_fast());
+        assert!(!s1_ref.is_csr_field_i32_fast());
+
+        let mut f8_fast = S1StateW8::new(n, &seeds8);
+        let mut f8_ref = S1StateW8::new(n, &seeds8);
+        let mut f16_fast = S1StateW16::new(n, &seeds16);
+        let mut f16_ref = S1StateW16::new(n, &seeds16);
+        f8_fast.step_sweeps(&s1_fast, 5, 11.25_f64.to_radians());
+        f8_ref.step_sweeps(&s1_ref, 5, 11.25_f64.to_radians());
+        f16_fast.step_sweeps(&s1_fast, 5, 11.25_f64.to_radians());
+        f16_ref.step_sweeps(&s1_ref, 5, 11.25_f64.to_radians());
+        for i in 0..n {
+            assert_eq!(f8_fast.phases[i].0, f8_ref.phases[i].0);
+            assert_eq!(f16_fast.phases[i].0, f16_ref.phases[i].0);
+            assert_eq!(f8_fast.phases[i].0, f16_fast.phases[i].0[..8]);
         }
     }
 }
