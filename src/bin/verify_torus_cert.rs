@@ -76,37 +76,47 @@ fn sha256_hex(bytes: &[u8]) -> String {
 
 struct HashingBufReader<R: Read> {
     inner: R,
-    buf: Vec<u8>,
+    buf: Box<[u8; STREAM_BUF_CAP]>,
     pos: usize,
     filled: usize,
     hasher: Sha256,
-    bytes_consumed: u64,
+    flushed_bytes: u64,
     file_len: u64,
 }
 
 impl<R: Read> HashingBufReader<R> {
     fn new(inner: R, file_len: u64) -> Self {
+        let buf: Box<[u8; STREAM_BUF_CAP]> = vec![0u8; STREAM_BUF_CAP]
+            .into_boxed_slice()
+            .try_into()
+            .expect("fixed stream buffer size");
         Self {
             inner,
-            buf: vec![0u8; STREAM_BUF_CAP],
+            buf,
             pos: 0,
             filled: 0,
             hasher: Sha256::new(),
-            bytes_consumed: 0,
+            flushed_bytes: 0,
             file_len,
         }
     }
 
     #[inline]
+    fn bytes_consumed(&self) -> u64 {
+        self.flushed_bytes + self.pos as u64
+    }
+
+    #[inline]
     fn remaining_bound(&self) -> u64 {
-        self.file_len.saturating_sub(self.bytes_consumed)
+        self.file_len.saturating_sub(self.bytes_consumed())
     }
 
     fn refill(&mut self) -> Result<usize, String> {
+        self.flushed_bytes += self.pos as u64;
         self.pos = 0;
         self.filled = 0;
         loop {
-            match self.inner.read(&mut self.buf) {
+            match self.inner.read(self.buf.as_mut_slice()) {
                 Ok(n) => {
                     if n > 0 {
                         self.hasher.update(&self.buf[..n]);
@@ -127,7 +137,6 @@ impl<R: Read> HashingBufReader<R> {
         }
         let b = self.buf[self.pos];
         self.pos += 1;
-        self.bytes_consumed += 1;
         Ok(Some(b))
     }
 
@@ -141,7 +150,6 @@ impl<R: Read> HashingBufReader<R> {
             let take = avail.min(out.len() - dst);
             out[dst..dst + take].copy_from_slice(&self.buf[self.pos..self.pos + take]);
             self.pos += take;
-            self.bytes_consumed += take as u64;
             dst += take;
         }
         Ok(())
@@ -158,7 +166,6 @@ impl<R: Read> HashingBufReader<R> {
                 self.buf[p + 3],
             ];
             self.pos = p + 4;
-            self.bytes_consumed += 4;
             return Ok(u32::from_le_bytes(arr));
         }
         let mut arr = [0u8; 4];
@@ -181,7 +188,6 @@ impl<R: Read> HashingBufReader<R> {
                 self.buf[p + 7],
             ];
             self.pos = p + 8;
-            self.bytes_consumed += 8;
             return Ok(u64::from_le_bytes(arr));
         }
         let mut arr = [0u8; 8];
@@ -214,7 +220,7 @@ impl<R: Read> HashingBufReader<R> {
         if self.pos < self.filled || self.refill()? > 0 {
             return Err(format!(
                 "trailing bytes in dual_cert.bin after {} parsed bytes",
-                self.bytes_consumed
+                self.bytes_consumed()
             ));
         }
         Ok(format!("{:x}", self.hasher.finalize()))
@@ -277,7 +283,11 @@ fn parse_dual_cert_reader<R: Read>(
         ));
     }
 
-    let mut defect_y_2x = vec![0u32; expected_num_defects];
+    let mut defect_y_2x: Vec<u32> = Vec::new();
+    defect_y_2x
+        .try_reserve_exact(expected_num_defects)
+        .map_err(|e| format!("failed to allocate defect dual table: {}", e))?;
+    defect_y_2x.resize(expected_num_defects, 0u32);
     for (v, &d_idx) in defect_idx.iter().enumerate() {
         let y = r.read_varint_u32()?;
         if y > i32::MAX as u32 {
@@ -303,19 +313,50 @@ fn parse_dual_cert_reader<R: Read>(
             num_blossoms, rem_blossom_bytes
         ));
     }
+    if expected_num_defects.saturating_add(num_blossoms) >= NONE_U32 as usize {
+        return Err(format!(
+            "blossom count {} plus {} defects exceeds u32 region index limit",
+            num_blossoms, expected_num_defects
+        ));
+    }
+    if num_blossoms > 0 && expected_num_defects < 3 {
+        return Err(format!(
+            "blossom count {} invalid for {} defects (need at least 3 defects)",
+            num_blossoms, expected_num_defects
+        ));
+    }
     let expected_total_members = if num_blossoms == 0 {
         0usize
     } else {
         let member_bytes = rem_blossom_bytes.saturating_sub((num_blossoms as u64) * 12);
-        usize::try_from(member_bytes / 4)
-            .map_err(|_| "blossom member storage size overflow".to_string())?
+        let max_members_by_bytes = member_bytes / 4;
+        let max_members_by_defects =
+            (num_blossoms as u64).saturating_mul(expected_num_defects as u64);
+        let raw_members = max_members_by_bytes.min(max_members_by_defects);
+        let max_u32_elems = (isize::MAX as u64) / (std::mem::size_of::<u32>() as u64);
+        if raw_members > max_u32_elems {
+            return Err("blossom member storage size overflow".to_string());
+        }
+        raw_members as usize
     };
 
-    let mut b_parent = Vec::with_capacity(num_blossoms);
-    let mut b_z_2x = Vec::with_capacity(num_blossoms);
-    let mut b_member_offsets = Vec::with_capacity(num_blossoms + 1);
+    let mut b_parent: Vec<u32> = Vec::new();
+    b_parent
+        .try_reserve_exact(num_blossoms)
+        .map_err(|e| format!("failed to allocate blossom parent table: {}", e))?;
+    let mut b_z_2x: Vec<u32> = Vec::new();
+    b_z_2x
+        .try_reserve_exact(num_blossoms)
+        .map_err(|e| format!("failed to allocate blossom dual table: {}", e))?;
+    let mut b_member_offsets: Vec<usize> = Vec::new();
+    b_member_offsets
+        .try_reserve_exact(num_blossoms + 1)
+        .map_err(|e| format!("failed to allocate blossom offset table: {}", e))?;
     b_member_offsets.push(0usize);
-    let mut b_members = Vec::with_capacity(expected_total_members);
+    let mut b_members: Vec<u32> = Vec::new();
+    b_members
+        .try_reserve_exact(expected_total_members)
+        .map_err(|e| format!("failed to allocate blossom member table: {}", e))?;
 
     for _ in 0..num_blossoms {
         let parent = r.read_u32_le()?;
@@ -336,6 +377,18 @@ fn parse_dual_cert_reader<R: Read>(
                 "blossom member count {} exceeds remaining byte capacity ({} bytes)",
                 member_count, rem_member_bytes
             ));
+        }
+        if member_count > expected_num_defects {
+            return Err(format!(
+                "blossom member count {} exceeds total defect count {}",
+                member_count, expected_num_defects
+            ));
+        }
+        let rem_cap = b_members.capacity() - b_members.len();
+        if member_count > rem_cap {
+            b_members
+                .try_reserve(member_count - rem_cap)
+                .map_err(|e| format!("failed to grow blossom member table: {}", e))?;
         }
         for _ in 0..member_count {
             b_members.push(r.read_u32_le()?);
@@ -486,7 +539,7 @@ fn propagate_region(
 fn verify_edmonds_dual(
     width: u32,
     height: u32,
-    defects: Vec<u32>,
+    n_def: usize,
     defect_idx: Vec<u32>,
     cert: ParsedDualCert,
 ) -> Result<u64, String> {
@@ -500,7 +553,6 @@ fn verify_edmonds_dual(
     } = cert;
 
     let n = (width as usize) * (height as usize);
-    let n_def = defects.len();
     let n_blossoms = b_parent.len();
     if n_def.saturating_add(n_blossoms) >= NONE_U32 as usize {
         return Err(format!(
@@ -683,7 +735,6 @@ fn verify_edmonds_dual(
     drop(tout);
     drop(b_members);
     drop(b_member_offsets);
-    drop(defect_idx);
 
     let mut dual_sum_2x = 0u64;
     for &y in &defect_y_2x {
@@ -744,25 +795,30 @@ fn verify_edmonds_dual(
     drop(child_cursor);
 
     let total_regions = n_def + n_blossoms;
-    let mut reg_owner = vec![NONE_U32; n];
+    let mut reg_owner = defect_idx;
+    let mut reg_head = vec![NONE_U32; total_regions];
     let mut reg_excess = vec![0i32; n];
-    for (di, &d) in defects.iter().enumerate() {
-        let r = di as u32;
-        let vi = d as usize;
-        reg_owner[vi] = r;
-        reg_excess[vi] = defect_y_2x[di] as i32;
+    for (v, &r) in reg_owner.iter().enumerate() {
+        if r != NONE_U32 {
+            let di = r as usize;
+            if di >= n_def {
+                return Err(format!("defect index {} out of range 0..{}", di, n_def));
+            }
+            reg_head[di] = v as u32;
+            reg_excess[v] = defect_y_2x[di] as i32;
+        }
     }
     drop(defect_y_2x);
 
-    let mut reg_head = vec![NONE_U32; total_regions];
-    for (di, &d) in defects.iter().enumerate() {
-        reg_head[di] = d;
-    }
     let mut vert_next = vec![NONE_U32; n];
 
     let mut bfs_buckets: Vec<Vec<u32>> = Vec::new();
-    for (di, &d) in defects.iter().enumerate() {
+    for di in 0..n_def {
         let r = di as u32;
+        let d = reg_head[di];
+        if d == NONE_U32 {
+            return Err(format!("missing defect face for defect index {}", di));
+        }
         let ex = reg_excess[d as usize];
         propagate_region(
             width,
@@ -776,7 +832,6 @@ fn verify_edmonds_dual(
             &mut bfs_buckets,
         )?;
     }
-    drop(defects);
 
     let b_order: Vec<u32> = if n_blossoms == 0 {
         Vec::new()
@@ -975,10 +1030,17 @@ fn verify_bundle(bundle_dir: &Path) -> Result<i64, String> {
         ));
     }
 
+    if manifest.odd_faces > n || (manifest.odd_faces & 1) != 0 {
+        return Err(format!(
+            "invalid manifest odd_faces {} for {} dual faces",
+            manifest.odd_faces, n
+        ));
+    }
+
     let wu = w as usize;
     let hu = h as usize;
-    let mut defects: Vec<u32> = Vec::with_capacity(n / 2 + 16);
     let mut defect_idx = vec![NONE_U32; n];
+    let mut n_def = 0usize;
     for y in 0..hu {
         let row = y * wu;
         let next_row = if y + 1 == hu { 0 } else { row + wu };
@@ -990,16 +1052,21 @@ fn verify_bundle(bundle_dir: &Path) -> Result<i64, String> {
                 ^ get_word_bit(&j_v, u)
                 ^ get_word_bit(&j_v, row + nx);
             if parity {
-                defect_idx[u] = defects.len() as u32;
-                defects.push(u as u32);
+                if n_def >= manifest.odd_faces {
+                    return Err(format!(
+                        "odd dual face count exceeds manifest {}",
+                        manifest.odd_faces
+                    ));
+                }
+                defect_idx[u] = n_def as u32;
+                n_def += 1;
             }
         }
     }
-    if defects.len() != manifest.odd_faces || (defects.len() & 1) != 0 {
+    if n_def != manifest.odd_faces {
         return Err(format!(
             "odd dual face count mismatch: computed {} != manifest {}",
-            defects.len(),
-            manifest.odd_faces
+            n_def, manifest.odd_faces
         ));
     }
 
@@ -1063,11 +1130,11 @@ fn verify_bundle(bundle_dir: &Path) -> Result<i64, String> {
         w,
         h,
         &defect_idx,
-        defects.len(),
+        n_def,
         &manifest.sha256.dual_cert_bin,
     )?;
 
-    let dual_lb = verify_edmonds_dual(w, h, defects, defect_idx, cert)?;
+    let dual_lb = verify_edmonds_dual(w, h, n_def, defect_idx, cert)?;
     if dual_lb != manifest.matching_cost {
         return Err(format!(
             "verified dual lower bound {} != manifest matching_cost {}",
@@ -1295,12 +1362,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            verify_edmonds_dual(w, h, Vec::new(), empty_defect_idx, zero_cert).unwrap(),
+            verify_edmonds_dual(w, h, 0, empty_defect_idx, zero_cert).unwrap(),
             0
         );
 
         let f = |x: u32, y: u32| y * w + x;
-        let defects = vec![
+        let defects = [
             f(0, 0),
             f(2, 0),
             f(0, 2),
@@ -1350,7 +1417,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            verify_edmonds_dual(w, h, defects.clone(), defect_idx.clone(), valid_cert).unwrap(),
+            verify_edmonds_dual(w, h, defects.len(), defect_idx.clone(), valid_cert).unwrap(),
             4
         );
 
@@ -1406,7 +1473,7 @@ mod tests {
         )
         .unwrap();
         let cycle_err =
-            verify_edmonds_dual(w, h, defects.clone(), defect_idx.clone(), cycle_cert)
+            verify_edmonds_dual(w, h, defects.len(), defect_idx.clone(), cycle_cert)
                 .unwrap_err();
         assert!(cycle_err.contains("cycle"));
 
@@ -1423,7 +1490,7 @@ mod tests {
             &sha256_hex(&sp_bytes),
         )
         .unwrap();
-        let sp_err = verify_edmonds_dual(w, h, defects.clone(), defect_idx.clone(), sp_cert)
+        let sp_err = verify_edmonds_dual(w, h, defects.len(), defect_idx.clone(), sp_cert)
             .unwrap_err();
         assert!(sp_err.contains("invalid parent"));
 
@@ -1441,7 +1508,7 @@ mod tests {
             &sha256_hex(&dup_bytes),
         )
         .unwrap();
-        let dup_err = verify_edmonds_dual(w, h, defects.clone(), defect_idx.clone(), dup_cert)
+        let dup_err = verify_edmonds_dual(w, h, defects.len(), defect_idx.clone(), dup_cert)
             .unwrap_err();
         assert!(dup_err.contains("duplicate defect"));
 
@@ -1466,7 +1533,7 @@ mod tests {
         )
         .unwrap();
         let euler_err =
-            verify_edmonds_dual(w, h, defects.clone(), defect_idx.clone(), euler_cert)
+            verify_edmonds_dual(w, h, defects.len(), defect_idx.clone(), euler_cert)
                 .unwrap_err();
         assert!(
             euler_err.contains("strict laminarity"),
@@ -1490,7 +1557,226 @@ mod tests {
             &sha256_hex(&overlap_bytes),
         )
         .unwrap();
-        let overlap_err = verify_edmonds_dual(w, h, defects, defect_idx, overlap_cert).unwrap_err();
+        let overlap_err =
+            verify_edmonds_dual(w, h, defects.len(), defect_idx, overlap_cert).unwrap_err();
         assert!(overlap_err.contains("non-laminar"));
+    }
+
+    #[test]
+    fn parse_dual_cert_rejects_zero_defect_blossoms_and_oversized_file_len_dos() {
+        let w = 16u32;
+        let h = 16u32;
+        let n = (w * h) as usize;
+        let zeros = vec![0u32; n];
+
+        let empty_defect_idx = vec![NONE_U32; n];
+        let bogus_members = [0u32, 1, 2];
+        let zero_def_blossom_bytes =
+            build_dual_cert_bytes(w, h, 0, 2, &zeros, &[(NONE_U32, 2, &bogus_members)]);
+        let zero_def_err = parse_dual_cert_reader(
+            Cursor::new(&zero_def_blossom_bytes),
+            zero_def_blossom_bytes.len() as u64,
+            w,
+            h,
+            &empty_defect_idx,
+            0,
+            &sha256_hex(&zero_def_blossom_bytes),
+        )
+        .err()
+        .expect("blossom with 0 defects must fail");
+        assert!(
+            zero_def_err.contains("invalid for 0 defects"),
+            "unexpected err: {}",
+            zero_def_err
+        );
+
+        let f = |x: u32, y: u32| y * w + x;
+        let defects = [
+            f(0, 0),
+            f(2, 0),
+            f(0, 2),
+            f(4, 0),
+            f(4, 2),
+            f(6, 0),
+            f(6, 2),
+            f(10, 10),
+        ];
+        let mut defect_idx = vec![NONE_U32; n];
+        for (di, &v) in defects.iter().enumerate() {
+            defect_idx[v as usize] = di as u32;
+        }
+
+        let simulated_100_gib = 100u64 * 1024 * 1024 * 1024;
+        let mut truncated_huge_len = Vec::new();
+        truncated_huge_len.extend_from_slice(DUAL_CERT_MAGIC);
+        truncated_huge_len.extend_from_slice(&w.to_le_bytes());
+        truncated_huge_len.extend_from_slice(&h.to_le_bytes());
+        truncated_huge_len.extend_from_slice(&(defects.len() as u32).to_le_bytes());
+        truncated_huge_len.extend_from_slice(&2u64.to_le_bytes());
+        truncated_huge_len.resize(28 + n, 0u8);
+        truncated_huge_len.extend_from_slice(&1u32.to_le_bytes());
+        truncated_huge_len.extend_from_slice(&NONE_U32.to_le_bytes());
+        truncated_huge_len.extend_from_slice(&2u32.to_le_bytes());
+        truncated_huge_len.extend_from_slice(&3u32.to_le_bytes());
+        let err_trunc = parse_dual_cert_reader(
+            Cursor::new(&truncated_huge_len),
+            simulated_100_gib,
+            w,
+            h,
+            &defect_idx,
+            defects.len(),
+            &sha256_hex(&truncated_huge_len),
+        )
+        .err()
+        .expect("oversized file_len with truncated body must fail cleanly");
+        assert!(
+            err_trunc.contains("unexpected EOF"),
+            "unexpected err: {}",
+            err_trunc
+        );
+
+        let mut huge_member_count = Vec::new();
+        huge_member_count.extend_from_slice(DUAL_CERT_MAGIC);
+        huge_member_count.extend_from_slice(&w.to_le_bytes());
+        huge_member_count.extend_from_slice(&h.to_le_bytes());
+        huge_member_count.extend_from_slice(&(defects.len() as u32).to_le_bytes());
+        huge_member_count.extend_from_slice(&2u64.to_le_bytes());
+        huge_member_count.resize(28 + n, 0u8);
+        huge_member_count.extend_from_slice(&1u32.to_le_bytes());
+        huge_member_count.extend_from_slice(&NONE_U32.to_le_bytes());
+        huge_member_count.extend_from_slice(&2u32.to_le_bytes());
+        huge_member_count.extend_from_slice(&1_000_000_001u32.to_le_bytes());
+        let err_mc = parse_dual_cert_reader(
+            Cursor::new(&huge_member_count),
+            simulated_100_gib,
+            w,
+            h,
+            &defect_idx,
+            defects.len(),
+            &sha256_hex(&huge_member_count),
+        )
+        .err()
+        .expect("member_count > expected_num_defects must fail cleanly");
+        assert!(
+            err_mc.contains("exceeds total defect count"),
+            "unexpected err: {}",
+            err_mc
+        );
+    }
+
+    #[test]
+    fn verify_edmonds_dual_branching_multichild_forest_passes_and_rejects_tampering() {
+        let w = 20u32;
+        let h = 20u32;
+        let n = (w * h) as usize;
+        let f = |x: u32, y: u32| y * w + x;
+
+        let defects = [
+            f(0, 0),
+            f(2, 0),
+            f(0, 2),
+            f(6, 0),
+            f(8, 0),
+            f(6, 2),
+            f(4, 6),
+            f(14, 14),
+        ];
+        let mut defect_idx = vec![NONE_U32; n];
+        for (di, &v) in defects.iter().enumerate() {
+            defect_idx[v as usize] = di as u32;
+        }
+
+        let mut y_2x = vec![0u32; n];
+        y_2x[f(14, 14) as usize] = 2;
+
+        let b_child_a = [f(0, 0), f(2, 0), f(0, 2)];
+        let b_child_b = [f(6, 0), f(8, 0), f(6, 2)];
+        let b_root = [
+            f(0, 0),
+            f(2, 0),
+            f(0, 2),
+            f(6, 0),
+            f(8, 0),
+            f(6, 2),
+            f(4, 6),
+        ];
+
+        let valid_blossoms: Vec<(u32, u32, &[u32])> = vec![
+            (2, 2, &b_child_a),
+            (2, 2, &b_child_b),
+            (NONE_U32, 2, &b_root),
+        ];
+        let valid_bytes =
+            build_dual_cert_bytes(w, h, defects.len() as u32, 8, &y_2x, &valid_blossoms);
+        let valid_cert = parse_dual_cert_reader(
+            ChunkedReader {
+                data: &valid_bytes,
+                offset: 0,
+                chunk: 7,
+            },
+            valid_bytes.len() as u64,
+            w,
+            h,
+            &defect_idx,
+            defects.len(),
+            &sha256_hex(&valid_bytes),
+        )
+        .unwrap();
+        assert_eq!(
+            verify_edmonds_dual(w, h, defects.len(), defect_idx.clone(), valid_cert).unwrap(),
+            4
+        );
+
+        let overlap_dual_blossoms: Vec<(u32, u32, &[u32])> = vec![
+            (2, 8, &b_child_a),
+            (2, 2, &b_child_b),
+            (NONE_U32, 2, &b_root),
+        ];
+        let overlap_dual_bytes =
+            build_dual_cert_bytes(w, h, defects.len() as u32, 14, &y_2x, &overlap_dual_blossoms);
+        let overlap_dual_cert = parse_dual_cert_reader(
+            Cursor::new(&overlap_dual_bytes),
+            overlap_dual_bytes.len() as u64,
+            w,
+            h,
+            &defect_idx,
+            defects.len(),
+            &sha256_hex(&overlap_dual_bytes),
+        )
+        .unwrap();
+        let overlap_err =
+            verify_edmonds_dual(w, h, defects.len(), defect_idx.clone(), overlap_dual_cert)
+                .unwrap_err();
+        assert!(
+            overlap_err.contains("dual moat overlap"),
+            "unexpected err: {}",
+            overlap_err
+        );
+
+        let bad_child_b = [f(2, 0), f(6, 0), f(8, 0)];
+        let bad_lam_blossoms: Vec<(u32, u32, &[u32])> = vec![
+            (2, 2, &b_child_a),
+            (2, 2, &bad_child_b),
+            (NONE_U32, 2, &b_root),
+        ];
+        let bad_lam_bytes =
+            build_dual_cert_bytes(w, h, defects.len() as u32, 8, &y_2x, &bad_lam_blossoms);
+        let bad_lam_cert = parse_dual_cert_reader(
+            Cursor::new(&bad_lam_bytes),
+            bad_lam_bytes.len() as u64,
+            w,
+            h,
+            &defect_idx,
+            defects.len(),
+            &sha256_hex(&bad_lam_bytes),
+        )
+        .unwrap();
+        let bad_lam_err =
+            verify_edmonds_dual(w, h, defects.len(), defect_idx, bad_lam_cert).unwrap_err();
+        assert!(
+            bad_lam_err.contains("non-laminar"),
+            "unexpected err: {}",
+            bad_lam_err
+        );
     }
 }
