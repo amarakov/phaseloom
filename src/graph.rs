@@ -101,6 +101,7 @@ impl Graph {
             }
         }
         let fields = if nonzero_fields == 0 {
+            drop(fields_in);
             field_min = 0;
             field_max = 0;
             Vec::new()
@@ -178,6 +179,7 @@ impl Graph {
             && max_degree == 4;
 
         let adj = if is_unit_deg4 {
+            drop(degrees);
             let mut adj4 = vec![[0u32; 4]; num_nodes];
             let mut counts = vec![0u8; num_nodes];
             for &(u, v, w) in &edges {
@@ -191,6 +193,7 @@ impl Graph {
                 counts[vi] += 1;
                 adj4[vi][pv] = u | sign;
             }
+            drop(counts);
             for (i, row) in adj4.iter_mut().enumerate() {
                 row.sort_unstable_by_key(|&entry| entry & INDEX_MASK_U32);
                 for win in row.windows(2) {
@@ -207,22 +210,25 @@ impl Graph {
             for i in 0..num_nodes {
                 offsets[i + 1] = offsets[i] + degrees[i];
             }
-            let mut cursor = offsets[..num_nodes].to_vec();
+            drop(degrees);
             let mut nbr_idx = vec![0u32; total_half_edges];
             let mut nbr_w = vec![0i32; total_half_edges];
             for &(u, v, w) in &edges {
                 let ui = u as usize;
                 let vi = v as usize;
-                let pu = cursor[ui] as usize;
-                cursor[ui] += 1;
+                let pu = offsets[ui] as usize;
+                offsets[ui] += 1;
                 nbr_idx[pu] = v;
                 nbr_w[pu] = w;
-                let pv = cursor[vi] as usize;
-                cursor[vi] += 1;
+                let pv = offsets[vi] as usize;
+                offsets[vi] += 1;
                 nbr_idx[pv] = u;
                 nbr_w[pv] = w;
             }
-            drop(cursor);
+            if num_nodes > 0 {
+                offsets.copy_within(0..num_nodes, 1);
+                offsets[0] = 0;
+            }
             let mut row_buf: Vec<(u32, i32)> = Vec::with_capacity(max_degree);
             for i in 0..num_nodes {
                 let lo = offsets[i] as usize;
@@ -535,50 +541,97 @@ impl Graph {
     fn compute_color_contiguous_rcm_order(
         &self,
         coloring: &VertexColoring,
-    ) -> (Vec<usize>, Vec<u32>) {
+    ) -> (Vec<u32>, Vec<u32>) {
         let n = self.num_nodes;
         if n == 0 {
             return (Vec::new(), Vec::new());
         }
+        assert!(n <= u32::MAX as usize, "num_nodes {} exceeds u32::MAX", n);
 
-        let degrees: Vec<u32> = match &self.adj {
-            Adjacency::UnitDeg4(_) => vec![4u32; n],
-            Adjacency::Csr { offsets, .. } => (0..n).map(|u| offsets[u + 1] - offsets[u]).collect(),
+        let is_regular = self.min_degree == self.max_degree;
+        let by_degree: Vec<u32> = if is_regular {
+            Vec::new()
+        } else {
+            match &self.adj {
+                Adjacency::UnitDeg4(_) => Vec::new(),
+                Adjacency::Csr { offsets, .. } => {
+                    let min_d = self.min_degree;
+                    let span = self.max_degree - min_d + 1;
+                    if span <= n {
+                        let mut counts = vec![0u32; span];
+                        for u in 0..n {
+                            let d = (offsets[u + 1] - offsets[u]) as usize - min_d;
+                            counts[d] += 1;
+                        }
+                        let mut acc = 0u32;
+                        for c in &mut counts {
+                            let cnt = *c;
+                            *c = acc;
+                            acc += cnt;
+                        }
+                        let mut sorted = vec![0u32; n];
+                        for u in 0..n {
+                            let d = (offsets[u + 1] - offsets[u]) as usize - min_d;
+                            let pos = counts[d] as usize;
+                            sorted[pos] = u as u32;
+                            counts[d] = (pos + 1) as u32;
+                        }
+                        sorted
+                    } else {
+                        let mut sorted: Vec<u32> = (0..n as u32).collect();
+                        sorted.sort_unstable_by(|&a, &b| {
+                            let da = offsets[a as usize + 1] - offsets[a as usize];
+                            let db = offsets[b as usize + 1] - offsets[b as usize];
+                            da.cmp(&db).then_with(|| a.cmp(&b))
+                        });
+                        sorted
+                    }
+                }
+            }
         };
 
-        let mut by_degree: Vec<usize> = (0..n).collect();
-        by_degree.sort_unstable_by(|&a, &b| degrees[a].cmp(&degrees[b]).then_with(|| a.cmp(&b)));
-
-        let mut visited = vec![false; n];
-        let mut rcm_order = Vec::with_capacity(n);
-        let mut comp = Vec::new();
-        let mut nbr_buf = Vec::new();
+        let num_words = n.div_ceil(64);
+        let mut visited = vec![0u64; num_words];
+        let mut rcm_order: Vec<u32> = Vec::with_capacity(n);
+        let mut nbr_buf: Vec<(u32, u32)> = Vec::new();
         let mut deg_cursor = 0usize;
 
         while deg_cursor < n {
-            while deg_cursor < n && visited[by_degree[deg_cursor]] {
+            let start = loop {
+                if deg_cursor == n {
+                    break None;
+                }
+                let cand = if is_regular {
+                    deg_cursor as u32
+                } else {
+                    by_degree[deg_cursor]
+                };
                 deg_cursor += 1;
-            }
-            if deg_cursor == n {
+                let ci = cand as usize;
+                if ((visited[ci >> 6] >> (ci & 63)) & 1) == 0 {
+                    break Some(cand);
+                }
+            };
+            let Some(start) = start else {
                 break;
-            }
-            let start = by_degree[deg_cursor];
-            deg_cursor += 1;
-            visited[start] = true;
-            comp.clear();
-            comp.push(start);
-            let mut head = 0usize;
+            };
+            let si = start as usize;
+            visited[si >> 6] |= 1u64 << (si & 63);
+            let comp_start = rcm_order.len();
+            rcm_order.push(start);
+            let mut head = comp_start;
 
-            while head < comp.len() {
-                let u = comp[head];
+            while head < rcm_order.len() {
+                let u = rcm_order[head] as usize;
                 head += 1;
-                nbr_buf.clear();
                 match &self.adj {
                     Adjacency::UnitDeg4(adj4) => {
                         for &entry in &adj4[u] {
-                            let v = (entry & INDEX_MASK_U32) as usize;
-                            if !visited[v] {
-                                nbr_buf.push(v);
+                            let v = entry & INDEX_MASK_U32;
+                            let vi = v as usize;
+                            if ((visited[vi >> 6] >> (vi & 63)) & 1) == 0 {
+                                visited[vi >> 6] |= 1u64 << (vi & 63);
+                                rcm_order.push(v);
                             }
                         }
                     }
@@ -587,56 +640,106 @@ impl Graph {
                     } => {
                         let lo = offsets[u] as usize;
                         let hi = offsets[u + 1] as usize;
-                        for &v_u32 in &nbr_idx[lo..hi] {
-                            let v = v_u32 as usize;
-                            if !visited[v] {
-                                nbr_buf.push(v);
+                        if is_regular {
+                            for &v in &nbr_idx[lo..hi] {
+                                let vi = v as usize;
+                                if ((visited[vi >> 6] >> (vi & 63)) & 1) == 0 {
+                                    visited[vi >> 6] |= 1u64 << (vi & 63);
+                                    rcm_order.push(v);
+                                }
+                            }
+                        } else {
+                            nbr_buf.clear();
+                            for &v in &nbr_idx[lo..hi] {
+                                let vi = v as usize;
+                                if ((visited[vi >> 6] >> (vi & 63)) & 1) == 0 {
+                                    let deg_v = offsets[vi + 1] - offsets[vi];
+                                    nbr_buf.push((deg_v, v));
+                                }
+                            }
+                            if nbr_buf.len() > 1 {
+                                nbr_buf.sort_unstable();
+                            }
+                            for &(_, v) in &nbr_buf {
+                                let vi = v as usize;
+                                visited[vi >> 6] |= 1u64 << (vi & 63);
+                                rcm_order.push(v);
                             }
                         }
                     }
                 }
-                if nbr_buf.len() > 1 {
-                    nbr_buf.sort_unstable_by(|&a, &b| {
-                        degrees[a].cmp(&degrees[b]).then_with(|| a.cmp(&b))
-                    });
-                }
-                for &v in &nbr_buf {
-                    visited[v] = true;
-                    comp.push(v);
-                }
             }
 
-            comp.reverse();
-            rcm_order.extend_from_slice(&comp);
+            rcm_order[comp_start..].reverse();
         }
 
+        drop(nbr_buf);
+        drop(visited);
+        drop(by_degree);
         debug_assert_eq!(rcm_order.len(), n);
 
-        let mut vertex_color = vec![0usize; n];
-        for (c, verts) in coloring.colors().iter().enumerate() {
-            for &u in verts {
-                vertex_color[u as usize] = c;
+        let num_colors = coloring.num_colors();
+        let mut color_offsets = Vec::with_capacity(num_colors);
+        let mut acc = 0usize;
+        for verts in coloring.colors() {
+            color_offsets.push(acc);
+            acc += verts.len();
+        }
+        debug_assert_eq!(acc, n);
+
+        let mut new_to_old = vec![0u32; n];
+        if num_colors <= u8::MAX as usize + 1 {
+            let mut vertex_color = vec![0u8; n];
+            for (c, verts) in coloring.colors().iter().enumerate() {
+                let c_u8 = c as u8;
+                for &u in verts {
+                    vertex_color[u as usize] = c_u8;
+                }
             }
+            for &old_u in &rcm_order {
+                let c = vertex_color[old_u as usize] as usize;
+                let pos = color_offsets[c];
+                new_to_old[pos] = old_u;
+                color_offsets[c] = pos + 1;
+            }
+            drop(vertex_color);
+        } else if num_colors <= u16::MAX as usize + 1 {
+            let mut vertex_color = vec![0u16; n];
+            for (c, verts) in coloring.colors().iter().enumerate() {
+                let c_u16 = c as u16;
+                for &u in verts {
+                    vertex_color[u as usize] = c_u16;
+                }
+            }
+            for &old_u in &rcm_order {
+                let c = vertex_color[old_u as usize] as usize;
+                let pos = color_offsets[c];
+                new_to_old[pos] = old_u;
+                color_offsets[c] = pos + 1;
+            }
+            drop(vertex_color);
+        } else {
+            let mut vertex_color = vec![0u32; n];
+            for (c, verts) in coloring.colors().iter().enumerate() {
+                let c_u32 = c as u32;
+                for &u in verts {
+                    vertex_color[u as usize] = c_u32;
+                }
+            }
+            for &old_u in &rcm_order {
+                let c = vertex_color[old_u as usize] as usize;
+                let pos = color_offsets[c];
+                new_to_old[pos] = old_u;
+                color_offsets[c] = pos + 1;
+            }
+            drop(vertex_color);
         }
-
-        let mut color_buckets: Vec<Vec<usize>> = coloring
-            .colors()
-            .iter()
-            .map(|verts| Vec::with_capacity(verts.len()))
-            .collect();
-        for &old_u in &rcm_order {
-            color_buckets[vertex_color[old_u]].push(old_u);
-        }
-
-        let mut new_to_old = Vec::with_capacity(n);
-        for bucket in &color_buckets {
-            new_to_old.extend_from_slice(bucket);
-        }
-        debug_assert_eq!(new_to_old.len(), n);
+        drop(color_offsets);
+        drop(rcm_order);
 
         let mut old_to_new = vec![0u32; n];
         for (new_u, &old_u) in new_to_old.iter().enumerate() {
-            old_to_new[old_u] = new_u as u32;
+            old_to_new[old_u as usize] = new_u as u32;
         }
         (new_to_old, old_to_new)
     }
@@ -647,7 +750,8 @@ impl Graph {
             return (self.clone(), Vec::new());
         }
         let coloring = VertexColoring::compute(self);
-        let (new_to_old, old_to_new) = self.compute_color_contiguous_rcm_order(&coloring);
+        let (new_to_old_u32, old_to_new) = self.compute_color_contiguous_rcm_order(&coloring);
+        drop(coloring);
 
         let mut new_edges = Vec::with_capacity(self.edges.len());
         for &(u, v, w) in &self.edges {
@@ -659,12 +763,18 @@ impl Graph {
                 new_edges.push((nv, nu, w));
             }
         }
+        drop(old_to_new);
 
         let new_fields = if self.fields.is_empty() {
             Vec::new()
         } else {
-            new_to_old.iter().map(|&old_u| self.fields[old_u]).collect()
+            new_to_old_u32
+                .iter()
+                .map(|&old_u| self.fields[old_u as usize])
+                .collect()
         };
+
+        let new_to_old: Vec<usize> = new_to_old_u32.into_iter().map(|u| u as usize).collect();
 
         let allow_unit_deg4 = matches!(self.adj, Adjacency::UnitDeg4(_));
         let reordered = Graph::from_edges_inner(n, new_edges, new_fields, allow_unit_deg4)
@@ -680,7 +790,7 @@ impl Graph {
             return (self, None);
         }
         let n = self.num_nodes;
-        let (new_to_old, old_to_new) = self.compute_color_contiguous_rcm_order(coloring);
+        let (new_to_old_u32, old_to_new) = self.compute_color_contiguous_rcm_order(coloring);
         let orig_span = self.mean_neighbor_span();
         let rcm_span = self.projected_mean_neighbor_span(&old_to_new);
         if !Self::should_apply_rcm_for_span(orig_span, rcm_span) {
@@ -702,15 +812,20 @@ impl Graph {
                 *v = nu;
             }
         }
+        drop(old_to_new);
 
         let old_fields = std::mem::take(&mut self.fields);
         let new_fields = if old_fields.is_empty() {
             Vec::new()
         } else {
-            new_to_old.iter().map(|&old_u| old_fields[old_u]).collect()
+            new_to_old_u32
+                .iter()
+                .map(|&old_u| old_fields[old_u as usize])
+                .collect()
         };
         drop(old_fields);
-        drop(old_to_new);
+
+        let new_to_old: Vec<usize> = new_to_old_u32.into_iter().map(|u| u as usize).collect();
 
         let reordered = Graph::from_edges_inner(n, edges, new_fields, allow_unit_deg4)
             .expect("reordered graph must be valid");
@@ -759,11 +874,26 @@ pub fn permute_bits_new_to_old(
 pub fn load_gset_file(path: &Path) -> Result<Graph, String> {
     let file = File::open(path)
         .map_err(|e| format!("failed to open GSET file '{}': {}", path.display(), e))?;
+    let max_initial_edges = file.metadata().ok().and_then(|meta| {
+        if meta.is_file() {
+            Some(usize::try_from(meta.len() / 6).unwrap_or(usize::MAX))
+        } else {
+            None
+        }
+    });
     let reader = BufReader::with_capacity(64 * 1024, file);
-    load_gset_reader(reader, &path.display().to_string())
+    load_gset_reader_with_cap(reader, &path.display().to_string(), max_initial_edges)
 }
 
-pub fn load_gset_reader<R: BufRead>(mut reader: R, label: &str) -> Result<Graph, String> {
+pub fn load_gset_reader<R: BufRead>(reader: R, label: &str) -> Result<Graph, String> {
+    load_gset_reader_with_cap(reader, label, None)
+}
+
+fn load_gset_reader_with_cap<R: BufRead>(
+    mut reader: R,
+    label: &str,
+    max_initial_edges: Option<usize>,
+) -> Result<Graph, String> {
     let mut line = String::with_capacity(128);
     let mut line_no = 0usize;
     let mut header: Option<(usize, usize)> = None;
@@ -825,7 +955,20 @@ pub fn load_gset_reader<R: BufRead>(mut reader: R, label: &str) -> Result<Graph,
         ));
     }
 
-    let mut edges = Vec::with_capacity(declared_edges.min(1 << 24));
+    let n_u64 = num_nodes as u64;
+    let max_valid_edges = (n_u64.saturating_mul(n_u64.saturating_sub(1)) / 2)
+        .min(u64::from(u32::MAX / 2))
+        .min(((isize::MAX as usize) / std::mem::size_of::<(u32, u32, i32)>()) as u64)
+        as usize;
+    let stream_cap = max_initial_edges.unwrap_or(1 << 24);
+    let initial_cap = declared_edges.min(stream_cap).min(max_valid_edges);
+    let mut edges: Vec<(u32, u32, i32)> = Vec::new();
+    edges.try_reserve_exact(initial_cap).map_err(|e| {
+        format!(
+            "failed to allocate edge buffer ({} entries) for '{}': {}",
+            initial_cap, label, e
+        )
+    })?;
     let mut fields: Vec<i32> = Vec::new();
     let mut field_entries = 0usize;
     loop {
@@ -914,6 +1057,12 @@ pub fn load_gset_reader<R: BufRead>(mut reader: R, label: &str) -> Result<Graph,
         ));
     }
 
+    if edges.capacity() > edges.len()
+        && (edges.len() <= (1 << 24) || edges.capacity() - edges.len() >= edges.len() / 2)
+    {
+        edges.shrink_to_fit();
+    }
+
     Graph::from_edges_and_fields(num_nodes, edges, fields)
 }
 
@@ -976,24 +1125,32 @@ impl VertexColoring {
 
 fn try_bfs_two_color(graph: &Graph) -> Option<Vec<Vec<u32>>> {
     let n = graph.num_nodes();
+    assert!(n <= u32::MAX as usize, "num_nodes {} exceeds u32::MAX", n);
     let mut color = vec![-1i8; n];
-    let mut queue = VecDeque::new();
+    let mut queue: VecDeque<u32> = VecDeque::new();
+    let mut even_count = 0usize;
 
     for start in 0..n {
         if color[start] != -1 {
             continue;
         }
         color[start] = 0;
-        queue.push_back(start);
-        while let Some(u) = queue.pop_front() {
+        even_count += 1;
+        queue.push_back(start as u32);
+        while let Some(u_u32) = queue.pop_front() {
+            let u = u_u32 as usize;
             let next_c = 1 - color[u];
             match graph.adj() {
                 Adjacency::UnitDeg4(adj4) => {
                     for &entry in &adj4[u] {
-                        let v = (entry & INDEX_MASK_U32) as usize;
+                        let v_u32 = entry & INDEX_MASK_U32;
+                        let v = v_u32 as usize;
                         if color[v] == -1 {
                             color[v] = next_c;
-                            queue.push_back(v);
+                            if next_c == 0 {
+                                even_count += 1;
+                            }
+                            queue.push_back(v_u32);
                         } else if color[v] != next_c {
                             return None;
                         }
@@ -1008,7 +1165,10 @@ fn try_bfs_two_color(graph: &Graph) -> Option<Vec<Vec<u32>>> {
                         let v = v_u32 as usize;
                         if color[v] == -1 {
                             color[v] = next_c;
-                            queue.push_back(v);
+                            if next_c == 0 {
+                                even_count += 1;
+                            }
+                            queue.push_back(v_u32);
                         } else if color[v] != next_c {
                             return None;
                         }
@@ -1017,9 +1177,10 @@ fn try_bfs_two_color(graph: &Graph) -> Option<Vec<Vec<u32>>> {
             }
         }
     }
+    drop(queue);
 
-    let mut even = Vec::with_capacity(n.div_ceil(2));
-    let mut odd = Vec::with_capacity(n / 2);
+    let mut even = Vec::with_capacity(even_count);
+    let mut odd = Vec::with_capacity(n - even_count);
     for (u, &c) in color.iter().enumerate() {
         if c == 0 {
             even.push(u as u32);
@@ -1027,6 +1188,7 @@ fn try_bfs_two_color(graph: &Graph) -> Option<Vec<Vec<u32>>> {
             odd.push(u as u32);
         }
     }
+    drop(color);
     let mut classes = Vec::with_capacity(2);
     if !even.is_empty() {
         classes.push(even);
@@ -1128,10 +1290,16 @@ fn greedy_vertex_color(graph: &Graph) -> Vec<Vec<u32>> {
         }
     }
 
-    let mut classes = vec![Vec::new(); num_colors];
+    drop(overflow_mark);
+    let mut counts = vec![0usize; num_colors];
+    for &c in &color {
+        counts[c as usize] += 1;
+    }
+    let mut classes: Vec<Vec<u32>> = counts.into_iter().map(Vec::with_capacity).collect();
     for (u, &c) in color.iter().enumerate() {
         classes[c as usize].push(u as u32);
     }
+    drop(color);
     classes
 }
 
@@ -1143,15 +1311,10 @@ pub enum TorusDim {
 
 pub type EdgeList = Vec<(u32, u32, i32)>;
 
-pub fn generate_torus_edges(
-    dim: TorusDim,
-    length: usize,
-    seed: u64,
-) -> Result<(usize, EdgeList), String> {
+fn torus_dimensions(dim: TorusDim, length: usize) -> Result<(usize, usize), String> {
     if length < 3 {
         return Err(format!("torus side length must be >= 3, got {}", length));
     }
-    let mut rng = ChaCha8Rng::seed_from_u64(seed);
     match dim {
         TorusDim::D2 => {
             let n = length
@@ -1163,21 +1326,7 @@ pub fn generate_torus_edges(
             if n > INDEX_MASK_U32 as usize {
                 return Err(format!("2D torus node count {} exceeds index limit", n));
             }
-            let mut edges = Vec::with_capacity(m);
-            for y in 0..length {
-                let ny = (y + 1) % length;
-                for x in 0..length {
-                    let nx = (x + 1) % length;
-                    let u = (y * length + x) as u32;
-                    let vx = (y * length + nx) as u32;
-                    let vy = (ny * length + x) as u32;
-                    let wx = if rng.random::<bool>() { 1i32 } else { -1i32 };
-                    let wy = if rng.random::<bool>() { 1i32 } else { -1i32 };
-                    edges.push(if u < vx { (u, vx, wx) } else { (vx, u, wx) });
-                    edges.push(if u < vy { (u, vy, wy) } else { (vy, u, wy) });
-                }
-            }
-            Ok((n, edges))
+            Ok((n, m))
         }
         TorusDim::D3 => {
             let l2 = length
@@ -1192,7 +1341,47 @@ pub fn generate_torus_edges(
             if n > INDEX_MASK_U32 as usize {
                 return Err(format!("3D torus node count {} exceeds index limit", n));
             }
-            let mut edges = Vec::with_capacity(m);
+            Ok((n, m))
+        }
+    }
+}
+
+fn for_each_torus_edge<E, F>(
+    dim: TorusDim,
+    length: usize,
+    seed: u64,
+    mut emit: F,
+) -> Result<(), E>
+where
+    F: FnMut(u32, u32, i32) -> Result<(), E>,
+{
+    let mut rng = ChaCha8Rng::seed_from_u64(seed);
+    match dim {
+        TorusDim::D2 => {
+            for y in 0..length {
+                let ny = (y + 1) % length;
+                for x in 0..length {
+                    let nx = (x + 1) % length;
+                    let u = (y * length + x) as u32;
+                    let vx = (y * length + nx) as u32;
+                    let vy = (ny * length + x) as u32;
+                    let wx = if rng.random::<bool>() { 1i32 } else { -1i32 };
+                    let wy = if rng.random::<bool>() { 1i32 } else { -1i32 };
+                    if u < vx {
+                        emit(u, vx, wx)?;
+                    } else {
+                        emit(vx, u, wx)?;
+                    }
+                    if u < vy {
+                        emit(u, vy, wy)?;
+                    } else {
+                        emit(vy, u, wy)?;
+                    }
+                }
+            }
+        }
+        TorusDim::D3 => {
+            let l2 = length * length;
             for z in 0..length {
                 let nz = (z + 1) % length;
                 for y in 0..length {
@@ -1205,14 +1394,32 @@ pub fn generate_torus_edges(
                         let vz = (nz * l2 + y * length + x) as u32;
                         for v in [vx, vy, vz] {
                             let w = if rng.random::<bool>() { 1i32 } else { -1i32 };
-                            edges.push(if u < v { (u, v, w) } else { (v, u, w) });
+                            if u < v {
+                                emit(u, v, w)?;
+                            } else {
+                                emit(v, u, w)?;
+                            }
                         }
                     }
                 }
             }
-            Ok((n, edges))
         }
     }
+    Ok(())
+}
+
+pub fn generate_torus_edges(
+    dim: TorusDim,
+    length: usize,
+    seed: u64,
+) -> Result<(usize, EdgeList), String> {
+    let (n, m) = torus_dimensions(dim, length)?;
+    let mut edges = Vec::with_capacity(m);
+    let _ = for_each_torus_edge(dim, length, seed, |u, v, w| {
+        edges.push((u, v, w));
+        Ok::<(), ()>(())
+    });
+    Ok((n, edges))
 }
 
 pub fn write_torus_gset(
@@ -1221,7 +1428,7 @@ pub fn write_torus_gset(
     length: usize,
     seed: u64,
 ) -> Result<(usize, usize), String> {
-    let (n, edges) = generate_torus_edges(dim, length, seed)?;
+    let (n, m) = torus_dimensions(dim, length)?;
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent).map_err(|e| {
@@ -1236,16 +1443,16 @@ pub fn write_torus_gset(
     let file = File::create(path)
         .map_err(|e| format!("failed to create '{}': {}", path.display(), e))?;
     let mut writer = BufWriter::with_capacity(64 * 1024, file);
-    writeln!(writer, "{} {}", n, edges.len())
+    writeln!(writer, "{} {}", n, m)
         .map_err(|e| format!("failed writing header to '{}': {}", path.display(), e))?;
-    for &(u, v, w) in &edges {
+    for_each_torus_edge(dim, length, seed, |u, v, w| {
         writeln!(writer, "{} {} {}", u + 1, v + 1, w)
-            .map_err(|e| format!("failed writing edge to '{}': {}", path.display(), e))?;
-    }
+            .map_err(|e| format!("failed writing edge to '{}': {}", path.display(), e))
+    })?;
     writer
         .flush()
         .map_err(|e| format!("failed flushing '{}': {}", path.display(), e))?;
-    Ok((n, edges.len()))
+    Ok((n, m))
 }
 
 #[cfg(test)]
@@ -1347,5 +1554,462 @@ mod tests {
         let a = generate_torus_edges(TorusDim::D2, 8, 12345).unwrap();
         let b = generate_torus_edges(TorusDim::D2, 8, 12345).unwrap();
         assert_eq!(a, b);
+    }
+
+    fn reference_rcm_order(graph: &Graph, coloring: &VertexColoring) -> (Vec<u32>, Vec<u32>) {
+        let n = graph.num_nodes();
+        if n == 0 {
+            return (Vec::new(), Vec::new());
+        }
+        let degrees: Vec<u32> = match graph.adj() {
+            Adjacency::UnitDeg4(_) => vec![4u32; n],
+            Adjacency::Csr { offsets, .. } => (0..n).map(|u| offsets[u + 1] - offsets[u]).collect(),
+        };
+        let mut by_degree: Vec<usize> = (0..n).collect();
+        by_degree.sort_unstable_by(|&a, &b| degrees[a].cmp(&degrees[b]).then_with(|| a.cmp(&b)));
+
+        let mut visited = vec![false; n];
+        let mut rcm_order = Vec::with_capacity(n);
+        let mut comp = Vec::new();
+        let mut nbr_buf = Vec::new();
+        let mut deg_cursor = 0usize;
+
+        while deg_cursor < n {
+            while deg_cursor < n && visited[by_degree[deg_cursor]] {
+                deg_cursor += 1;
+            }
+            if deg_cursor == n {
+                break;
+            }
+            let start = by_degree[deg_cursor];
+            deg_cursor += 1;
+            visited[start] = true;
+            comp.clear();
+            comp.push(start);
+            let mut head = 0usize;
+
+            while head < comp.len() {
+                let u = comp[head];
+                head += 1;
+                nbr_buf.clear();
+                match graph.adj() {
+                    Adjacency::UnitDeg4(adj4) => {
+                        for &entry in &adj4[u] {
+                            let v = (entry & INDEX_MASK_U32) as usize;
+                            if !visited[v] {
+                                nbr_buf.push(v);
+                            }
+                        }
+                    }
+                    Adjacency::Csr {
+                        offsets, nbr_idx, ..
+                    } => {
+                        let lo = offsets[u] as usize;
+                        let hi = offsets[u + 1] as usize;
+                        for &v_u32 in &nbr_idx[lo..hi] {
+                            let v = v_u32 as usize;
+                            if !visited[v] {
+                                nbr_buf.push(v);
+                            }
+                        }
+                    }
+                }
+                if nbr_buf.len() > 1 {
+                    nbr_buf.sort_unstable_by(|&a, &b| {
+                        degrees[a].cmp(&degrees[b]).then_with(|| a.cmp(&b))
+                    });
+                }
+                for &v in &nbr_buf {
+                    visited[v] = true;
+                    comp.push(v);
+                }
+            }
+
+            comp.reverse();
+            rcm_order.extend_from_slice(&comp);
+        }
+
+        let mut vertex_color = vec![0usize; n];
+        for (c, verts) in coloring.colors().iter().enumerate() {
+            for &u in verts {
+                vertex_color[u as usize] = c;
+            }
+        }
+        let mut color_buckets: Vec<Vec<u32>> = coloring
+            .colors()
+            .iter()
+            .map(|verts| Vec::with_capacity(verts.len()))
+            .collect();
+        for &old_u in &rcm_order {
+            color_buckets[vertex_color[old_u]].push(old_u as u32);
+        }
+        let mut new_to_old = Vec::with_capacity(n);
+        for bucket in &color_buckets {
+            new_to_old.extend_from_slice(bucket);
+        }
+        let mut old_to_new = vec![0u32; n];
+        for (new_u, &old_u) in new_to_old.iter().enumerate() {
+            old_to_new[old_u as usize] = new_u as u32;
+        }
+        (new_to_old, old_to_new)
+    }
+
+    #[test]
+    fn rcm_order_matches_reference_algorithm_exactly() {
+        let g_empty = Graph::from_edges(0, Vec::new()).unwrap();
+        let g_isolated = Graph::from_edges(7, Vec::new()).unwrap();
+
+        let (n_even, e_even) = generate_torus_edges(TorusDim::D2, 10, 42).unwrap();
+        let g_unit4 = Graph::from_edges(n_even, e_even.clone()).unwrap();
+        let g_reg_csr = Graph::from_edges_csr(n_even, e_even).unwrap();
+
+        let (n_odd, e_odd) = generate_torus_edges(TorusDim::D2, 9, 43).unwrap();
+        let g_odd = Graph::from_edges(n_odd, e_odd).unwrap();
+
+        let (n_3d, e_3d) = generate_torus_edges(TorusDim::D3, 4, 44).unwrap();
+        let g_3d = Graph::from_edges(n_3d, e_3d).unwrap();
+
+        let mut disc_edges = Vec::new();
+        for i in 0..8u32 {
+            disc_edges.push((i, (i + 1) % 8, 1));
+        }
+        disc_edges.push((0, 3, -2));
+        disc_edges.push((2, 6, 3));
+        for i in 12..25u32 {
+            disc_edges.push((i, 12 + ((i - 12 + 1) % 13), -1));
+        }
+        disc_edges.push((12, 17, 4));
+        disc_edges.push((13, 19, -5));
+        let g_disc = Graph::from_edges(30, disc_edges).unwrap();
+
+        let mut clique256_edges = Vec::with_capacity(256 * 255 / 2);
+        for u in 0..256u32 {
+            for v in (u + 1)..256u32 {
+                clique256_edges.push((u, v, if ((u + v) & 1) == 0 { 1 } else { -1 }));
+            }
+        }
+        let g_k256 = Graph::from_edges(256, clique256_edges).unwrap();
+
+        let mut clique_edges = Vec::with_capacity(260 * 259 / 2);
+        for u in 0..260u32 {
+            for v in (u + 1)..260u32 {
+                clique_edges.push((u, v, if ((u + v) & 1) == 0 { 1 } else { -1 }));
+            }
+        }
+        let g_k260 = Graph::from_edges(260, clique_edges).unwrap();
+
+        for (name, g) in [
+            ("empty", g_empty),
+            ("isolated", g_isolated),
+            ("unit4", g_unit4),
+            ("reg_csr", g_reg_csr),
+            ("odd_torus", g_odd),
+            ("3d_torus", g_3d),
+            ("disconnected", g_disc),
+            ("k256_exact_u8_boundary", g_k256),
+            ("k260_over_256_colors", g_k260),
+        ] {
+            let vc = VertexColoring::compute(&g);
+            if name == "k256_exact_u8_boundary" {
+                assert_eq!(vc.num_colors(), 256);
+            }
+            if name == "k260_over_256_colors" {
+                assert_eq!(vc.num_colors(), 260);
+            }
+            let actual = g.compute_color_contiguous_rcm_order(&vc);
+            let expected = reference_rcm_order(&g, &vc);
+            assert_eq!(actual, expected, "RCM permutation mismatch on {}", name);
+        }
+    }
+
+    #[test]
+    fn write_torus_gset_matches_generate_torus_edges_byte_for_byte() {
+        let base_dir = std::env::temp_dir().join(format!(
+            "phaseloom_stream_gset_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base_dir);
+        std::fs::create_dir_all(&base_dir).unwrap();
+
+        let cases = [
+            ("d2_l3", TorusDim::D2, 3usize, 11u64),
+            ("d2_l11", TorusDim::D2, 11usize, 999u64),
+            ("d2_l16", TorusDim::D2, 16usize, 4242u64),
+            ("d3_l3", TorusDim::D3, 3usize, 77u64),
+            ("d3_l5", TorusDim::D3, 5usize, 888u64),
+        ];
+
+        for (tag, dim, length, seed) in cases {
+            let path = base_dir.join(format!("{}.txt", tag));
+            let (n_written, m_written) = write_torus_gset(&path, dim, length, seed).unwrap();
+            let (n_gen, edges_gen) = generate_torus_edges(dim, length, seed).unwrap();
+            assert_eq!(n_written, n_gen);
+            assert_eq!(m_written, edges_gen.len());
+
+            let mut expected = String::new();
+            use std::fmt::Write as _;
+            writeln!(&mut expected, "{} {}", n_gen, edges_gen.len()).unwrap();
+            for &(u, v, w) in &edges_gen {
+                writeln!(&mut expected, "{} {} {}", u + 1, v + 1, w).unwrap();
+            }
+            let written_bytes = std::fs::read(&path).unwrap();
+            assert_eq!(
+                written_bytes,
+                expected.as_bytes(),
+                "byte-for-byte mismatch on {}",
+                tag
+            );
+
+            let loaded = load_gset_file(&path).unwrap();
+            assert_eq!(loaded.num_nodes(), n_gen);
+            assert_eq!(loaded.edges(), edges_gen.as_slice());
+            assert_eq!(loaded.edges.capacity(), loaded.edges.len());
+        }
+
+        let bad_path = base_dir.join("should_not_exist.txt");
+        assert!(write_torus_gset(&bad_path, TorusDim::D2, 2, 1).is_err());
+        assert!(!bad_path.exists());
+
+        let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn load_gset_file_bounds_preallocation_and_shrinks_excess_capacity() {
+        let base_dir = std::env::temp_dir().join(format!(
+            "phaseloom_gset_cap_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base_dir);
+        std::fs::create_dir_all(&base_dir).unwrap();
+
+        let no_newline_path = base_dir.join("no_newline.txt");
+        std::fs::write(&no_newline_path, "2 1\n1 2 1").unwrap();
+        let g_no_nl = load_gset_file(&no_newline_path).unwrap();
+        assert_eq!(g_no_nl.num_nodes(), 2);
+        assert_eq!(g_no_nl.edges(), &[(0, 1, 1)]);
+        assert_eq!(g_no_nl.edges.capacity(), g_no_nl.edges.len());
+
+        let fields_path = base_dir.join("with_fields.txt");
+        std::fs::write(
+            &fields_path,
+            "4 5\n1 2 3\n2 3 -4\n1 1 10\n2 2 -20\n4 4 30\n",
+        )
+        .unwrap();
+        let g_fields = load_gset_file(&fields_path).unwrap();
+        assert_eq!(g_fields.num_edges(), 2);
+        assert_eq!(g_fields.edges.capacity(), g_fields.edges.len());
+        assert_eq!(g_fields.fields(), &[10, -20, 0, 30]);
+
+        let malicious_path = base_dir.join("malicious.txt");
+        std::fs::write(&malicious_path, "4 1000000000\n1 2 1\n").unwrap();
+        assert!(load_gset_file(&malicious_path).is_err());
+
+        let zero_edges_path = base_dir.join("zero.txt");
+        std::fs::write(&zero_edges_path, "5 0\n").unwrap();
+        let g_zero = load_gset_file(&zero_edges_path).unwrap();
+        assert_eq!(g_zero.num_nodes(), 5);
+        assert_eq!(g_zero.num_edges(), 0);
+        assert_eq!(g_zero.edges.capacity(), 0);
+
+        let reader_fields = "4 4\n1 2 1\n1 1 5\n2 2 -3\n3 3 7\n";
+        let g_rf = load_gset_reader(Cursor::new(reader_fields), "reader_fields").unwrap();
+        assert_eq!(g_rf.num_edges(), 1);
+        assert_eq!(g_rf.edges.capacity(), g_rf.edges.len());
+
+        let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn try_bfs_two_color_u32_queue_handles_disconnected_and_cycles() {
+        let mut bip_edges = Vec::new();
+        for i in 0..6u32 {
+            bip_edges.push((i, (i + 1) % 6, 1));
+        }
+        bip_edges.push((10, 11, -1));
+        bip_edges.push((11, 12, 1));
+        let g_bip = Graph::from_edges(15, bip_edges).unwrap();
+        let vc_bip = VertexColoring::compute(&g_bip);
+        assert!(vc_bip.is_bipartite());
+        assert_eq!(vc_bip.num_colors(), 2);
+        verify_valid_vertex_coloring(&g_bip, &vc_bip);
+
+        let odd_edges = vec![(0, 1, 1), (1, 2, 1), (2, 0, 1), (4, 5, 1)];
+        let g_odd = Graph::from_edges(6, odd_edges).unwrap();
+        let vc_odd = VertexColoring::compute(&g_odd);
+        assert!(!vc_odd.is_bipartite());
+        verify_valid_vertex_coloring(&g_odd, &vc_odd);
+
+        let star_edges: Vec<(u32, u32, i32)> = (1..=50u32).map(|v| (0, v, 1)).collect();
+        let g_star = Graph::from_edges(51, star_edges).unwrap();
+        let vc_star = VertexColoring::compute(&g_star);
+        assert!(vc_star.is_bipartite());
+        assert_eq!(vc_star.colors().len(), 2);
+        assert_eq!(vc_star.colors()[0].len(), 1);
+        assert_eq!(vc_star.colors()[0].capacity(), 1);
+        assert_eq!(vc_star.colors()[1].len(), 50);
+        assert_eq!(vc_star.colors()[1].capacity(), 50);
+        verify_valid_vertex_coloring(&g_star, &vc_star);
+
+        let (n_o5, e_o5) = generate_torus_edges(TorusDim::D2, 11, 55).unwrap();
+        let g_o5 = Graph::from_edges(n_o5, e_o5).unwrap();
+        let vc_o5 = VertexColoring::compute(&g_o5);
+        assert!(!vc_o5.is_bipartite());
+        for cls in vc_o5.colors() {
+            assert_eq!(cls.capacity(), cls.len());
+        }
+    }
+
+    #[test]
+    fn rcm_reorder_and_guarded_preserve_nonzero_fields_and_drop_zero_fields() {
+        let (n, edges) = generate_torus_edges(TorusDim::D2, 18, 707).unwrap();
+        let g_zero_fields = Graph::from_edges_and_fields(n, edges.clone(), vec![0i32; n]).unwrap();
+        assert!(!g_zero_fields.has_fields());
+        assert!(g_zero_fields.fields().is_empty());
+
+        let fields: Vec<i32> = (0..n).map(|i| ((i as i32 * 37) % 101) - 50).collect();
+        let g = Graph::from_edges_and_fields(n, edges, fields.clone()).unwrap();
+        assert!(g.has_fields());
+
+        let (reord_ref, map_ref) = g.reorder_color_contiguous_rcm();
+        assert_eq!(reord_ref.fields().len(), n);
+        for (new_u, &old_u) in map_ref.iter().enumerate() {
+            assert_eq!(reord_ref.field_at(new_u), fields[old_u]);
+        }
+
+        let vc = VertexColoring::compute(&g);
+        assert!(g.should_rcm_reorder(&vc));
+        let (reord_guarded, maybe_map) = g
+            .clone()
+            .into_reordered_color_contiguous_rcm_guarded(&vc);
+        let map_guarded = maybe_map.expect("guarded RCM should apply to L=18 torus with fields");
+        assert_eq!(map_guarded, map_ref);
+        assert_eq!(reord_guarded.fields(), reord_ref.fields());
+        assert_eq!(reord_guarded.edges(), reord_ref.edges());
+
+        let mut rng = ChaCha8Rng::seed_from_u64(808);
+        for _ in 0..8 {
+            let mut old_bits = vec![0u64; g.num_words()];
+            for w in &mut old_bits {
+                *w = rng.random();
+            }
+            if let Some(last) = old_bits.last_mut() {
+                *last &= g.last_word_mask();
+            }
+            let new_bits = permute_bits_old_to_new(&old_bits, &map_guarded, g.last_word_mask());
+            let c_orig = g.calculate_cut_bits(&old_bits);
+            let c_reord = reord_guarded.calculate_cut_bits(&new_bits);
+            assert_eq!(c_orig, c_reord);
+            assert_eq!(
+                g.ising_energy_from_objective(c_orig),
+                reord_guarded.ising_energy_from_objective(c_reord)
+            );
+        }
+    }
+
+    #[test]
+    fn small_n_field_heavy_and_dos_gset_headers_bound_capacity() {
+        let mut field_heavy = String::from("4 202\n1 2 5\n3 4 -7\n");
+        for i in 0..200 {
+            let v = (i % 4) + 1;
+            field_heavy.push_str(&format!("{} {} 1\n", v, v));
+        }
+        let g = load_gset_reader_with_cap(
+            Cursor::new(field_heavy.as_str()),
+            "field_heavy",
+            Some(10_000_000),
+        )
+        .unwrap();
+        assert_eq!(g.num_nodes(), 4);
+        assert_eq!(g.num_edges(), 2);
+        assert_eq!(g.edges.capacity(), g.edges.len());
+        assert_eq!(g.fields(), &[50, 50, 50, 50]);
+
+        let huge_decl_small_n = "4 1000000000\n1 2 1\n";
+        assert!(load_gset_reader_with_cap(
+            Cursor::new(huge_decl_small_n),
+            "dos_small_n",
+            Some(usize::MAX),
+        )
+        .is_err());
+
+        let zero_n_huge_decl = "0 1000000000\n";
+        assert!(load_gset_reader_with_cap(
+            Cursor::new(zero_n_huge_decl),
+            "dos_zero_n",
+            Some(usize::MAX),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn csr_inplace_offsets_cursor_restores_exact_adjacency_across_edge_cases() {
+        let g_empty = Graph::from_edges_csr(0, Vec::new()).unwrap();
+        match g_empty.adj() {
+            Adjacency::Csr {
+                offsets,
+                nbr_idx,
+                nbr_w,
+            } => {
+                assert_eq!(offsets, &[0]);
+                assert!(nbr_idx.is_empty());
+                assert!(nbr_w.is_empty());
+            }
+            Adjacency::UnitDeg4(_) => panic!("expected CSR"),
+        }
+
+        let g_iso = Graph::from_edges_csr(5, Vec::new()).unwrap();
+        match g_iso.adj() {
+            Adjacency::Csr {
+                offsets,
+                nbr_idx,
+                nbr_w,
+            } => {
+                assert_eq!(offsets, &[0, 0, 0, 0, 0, 0]);
+                assert!(nbr_idx.is_empty());
+                assert!(nbr_w.is_empty());
+            }
+            Adjacency::UnitDeg4(_) => panic!("expected CSR"),
+        }
+
+        let mixed_edges = vec![(0, 3, -5), (1, 3, 2), (1, 4, 7), (4, 6, -9)];
+        let g_mixed = Graph::from_edges_csr(8, mixed_edges.clone()).unwrap();
+        match g_mixed.adj() {
+            Adjacency::Csr {
+                offsets,
+                nbr_idx,
+                nbr_w,
+            } => {
+                assert_eq!(offsets, &[0, 1, 3, 3, 5, 7, 7, 8, 8]);
+                assert_eq!(nbr_idx, &[3, 3, 4, 0, 1, 1, 6, 4]);
+                assert_eq!(nbr_w, &[-5, 2, 7, -5, 2, 7, -9, -9]);
+            }
+            Adjacency::UnitDeg4(_) => panic!("expected CSR"),
+        }
+
+        let (n_2d, e_2d) = generate_torus_edges(TorusDim::D2, 8, 314).unwrap();
+        let g_u4 = Graph::from_edges(n_2d, e_2d.clone()).unwrap();
+        let g_csr = Graph::from_edges_csr(n_2d, e_2d).unwrap();
+        match (g_u4.adj(), g_csr.adj()) {
+            (
+                Adjacency::UnitDeg4(adj4),
+                Adjacency::Csr {
+                    offsets,
+                    nbr_idx,
+                    nbr_w,
+                },
+            ) => {
+                for u in 0..n_2d {
+                    let lo = offsets[u] as usize;
+                    let hi = offsets[u + 1] as usize;
+                    assert_eq!(hi - lo, 4);
+                    for (k, &entry) in adj4[u].iter().enumerate() {
+                        assert_eq!(nbr_idx[lo + k], entry & INDEX_MASK_U32);
+                        let expected_w = if (entry & SIGN_BIT_U32) != 0 { -1 } else { 1 };
+                        assert_eq!(nbr_w[lo + k], expected_w);
+                    }
+                }
+            }
+            _ => panic!("expected UnitDeg4 and Csr"),
+        }
     }
 }

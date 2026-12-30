@@ -271,3 +271,191 @@ fn verify_torus_cert_rejects_dos_payloads() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn verify_torus_cert_rejects_streaming_and_blossom_tampering() {
+    let side = 32u32;
+    let mut chosen = None;
+    for seed in 1u64..=64 {
+        let torus = BitPackedTorus::generate_pm1(side, side, seed).unwrap();
+        let res = torus.certify_kw(6, 2, true).unwrap();
+        if res.certified_optimal && res.odd_faces >= 6 {
+            chosen = Some((seed, torus, res));
+            break;
+        }
+    }
+    let (seed, torus, res) = chosen.expect("found certified L=32 torus");
+    let dir = temp_bundle_dir(&format!("tamper_stream_L{}_s{}", side, seed));
+    let manifest = write_cert_bundle(&dir, &torus, seed, &res).unwrap();
+    let manifest_path = dir.join("manifest.json");
+    let dual_path = dir.join("dual_cert.bin");
+    let orig_manifest_raw = fs::read_to_string(&manifest_path).unwrap();
+    let orig_dual = fs::read(&dual_path).unwrap();
+    let n = torus.num_nodes();
+
+    let run_with_dual = |dual_bytes: &[u8], update_hash: bool| -> std::process::Output {
+        fs::write(&dual_path, dual_bytes).unwrap();
+        let mut mv: Value = serde_json::from_str(&orig_manifest_raw).unwrap();
+        if update_hash {
+            mv["sha256"]["dual_cert_bin"] = Value::String(sha256_hex(dual_bytes));
+        }
+        fs::write(&manifest_path, serde_json::to_string_pretty(&mv).unwrap()).unwrap();
+        run_verifier(&dir)
+    };
+
+    let mut trailing = orig_dual.clone();
+    trailing.push(0u8);
+    let out_trailing = run_with_dual(&trailing, true);
+    assert!(!out_trailing.status.success());
+    assert!(
+        String::from_utf8_lossy(&out_trailing.stderr).contains("trailing bytes"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&out_trailing.stderr)
+    );
+
+    let out_trailing_bad_hash = run_with_dual(&trailing, false);
+    assert!(!out_trailing_bad_hash.status.success());
+
+    let truncated = &orig_dual[..orig_dual.len() - 1];
+    let out_trunc = run_with_dual(truncated, true);
+    assert!(!out_trunc.status.success());
+
+    let mut bad_magic = orig_dual.clone();
+    bad_magic[0] = b'X';
+    let out_magic = run_with_dual(&bad_magic, true);
+    assert!(!out_magic.status.success());
+    assert!(String::from_utf8_lossy(&out_magic.stderr).contains("magic"));
+
+    let mut bad_dims = orig_dual.clone();
+    bad_dims[8..12].copy_from_slice(&(side + 1).to_le_bytes());
+    let out_dims = run_with_dual(&bad_dims, true);
+    assert!(!out_dims.status.success());
+    assert!(String::from_utf8_lossy(&out_dims.stderr).contains("dimensions"));
+
+    let mut bad_hash_manifest: Value = serde_json::from_str(&orig_manifest_raw).unwrap();
+    bad_hash_manifest["sha256"]["dual_cert_bin"] =
+        Value::String("0000000000000000000000000000000000000000000000000000000000000000".to_string());
+    fs::write(&dual_path, &orig_dual).unwrap();
+    fs::write(
+        &manifest_path,
+        serde_json::to_string_pretty(&bad_hash_manifest).unwrap(),
+    )
+    .unwrap();
+    let out_bad_hash = run_verifier(&dir);
+    assert!(!out_bad_hash.status.success());
+    assert!(String::from_utf8_lossy(&out_bad_hash.stderr).contains("SHA-256 mismatch"));
+
+    let word_bit = |words: &[u64], idx: usize| -> bool { ((words[idx >> 6] >> (idx & 63)) & 1) != 0 };
+    let mut defect_faces = Vec::new();
+    let mut non_defect_face = None;
+    let w = side as usize;
+    let h = side as usize;
+    for y in 0..h {
+        let ny = if y + 1 == h { 0 } else { y + 1 };
+        for x in 0..w {
+            let nx = if x + 1 == w { 0 } else { x + 1 };
+            let u = y * w + x;
+            let parity = word_bit(&torus.j_h, u)
+                ^ word_bit(&torus.j_h, ny * w + x)
+                ^ word_bit(&torus.j_v, u)
+                ^ word_bit(&torus.j_v, y * w + nx);
+            if parity {
+                defect_faces.push(u as u32);
+            } else if non_defect_face.is_none() {
+                non_defect_face = Some(u);
+            }
+        }
+    }
+    assert_eq!(defect_faces.len(), manifest.odd_faces);
+    let nd = non_defect_face.expect("non-defect face exists");
+
+    let build_custom_dual = |y_vec: &[u32], blossoms: &[(u32, u32, &[u32])]| -> Vec<u8> {
+        let mut obj = 0u64;
+        for &y in y_vec {
+            obj += u64::from(y);
+        }
+        for &(_, z, _) in blossoms {
+            obj += u64::from(z);
+        }
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"PLDC0001");
+        buf.extend_from_slice(&side.to_le_bytes());
+        buf.extend_from_slice(&side.to_le_bytes());
+        buf.extend_from_slice(&(manifest.odd_faces as u32).to_le_bytes());
+        buf.extend_from_slice(&obj.to_le_bytes());
+        for &y in y_vec {
+            push_varint_u32(&mut buf, y);
+        }
+        buf.extend_from_slice(&(blossoms.len() as u32).to_le_bytes());
+        for &(p, z, ms) in blossoms {
+            buf.extend_from_slice(&p.to_le_bytes());
+            buf.extend_from_slice(&z.to_le_bytes());
+            buf.extend_from_slice(&(ms.len() as u32).to_le_bytes());
+            for &m in ms {
+                buf.extend_from_slice(&m.to_le_bytes());
+            }
+        }
+        buf
+    };
+
+    let mut y_non_defect = vec![0u32; n];
+    y_non_defect[nd] = 2;
+    let out_nd = run_with_dual(&build_custom_dual(&y_non_defect, &[]), true);
+    assert!(!out_nd.status.success());
+    assert!(String::from_utf8_lossy(&out_nd.stderr).contains("non-defect dual face"));
+
+    let zeros = vec![0u32; n];
+    let even_members = [
+        defect_faces[0],
+        defect_faces[1],
+        defect_faces[2],
+        defect_faces[3],
+    ];
+    let out_even = run_with_dual(
+        &build_custom_dual(&zeros, &[(u32::MAX, 2, &even_members)]),
+        true,
+    );
+    assert!(!out_even.status.success());
+    assert!(String::from_utf8_lossy(&out_even.stderr).contains("invalid member count"));
+
+    let odd_members = [defect_faces[0], defect_faces[1], defect_faces[2]];
+    let out_zero_z = run_with_dual(
+        &build_custom_dual(&zeros, &[(u32::MAX, 0, &odd_members)]),
+        true,
+    );
+    assert!(!out_zero_z.status.success());
+    assert!(String::from_utf8_lossy(&out_zero_z.stderr).contains("z_2x"));
+
+    let dup_members = [defect_faces[0], defect_faces[0], defect_faces[1]];
+    let out_dup = run_with_dual(
+        &build_custom_dual(&zeros, &[(u32::MAX, 2, &dup_members)]),
+        true,
+    );
+    assert!(!out_dup.status.success());
+    assert!(String::from_utf8_lossy(&out_dup.stderr).contains("duplicate defect"));
+
+    let other_members = [defect_faces[2], defect_faces[3], defect_faces[4]];
+    let out_cycle = run_with_dual(
+        &build_custom_dual(&zeros, &[(1, 2, &odd_members), (0, 2, &other_members)]),
+        true,
+    );
+    assert!(!out_cycle.status.success());
+    assert!(String::from_utf8_lossy(&out_cycle.stderr).contains("cycle"));
+
+    let out_non_lam = run_with_dual(
+        &build_custom_dual(
+            &zeros,
+            &[(u32::MAX, 2, &odd_members), (u32::MAX, 2, &other_members)],
+        ),
+        true,
+    );
+    assert!(!out_non_lam.status.success());
+    assert!(String::from_utf8_lossy(&out_non_lam.stderr).contains("non-laminar"));
+
+    fs::write(&dual_path, &orig_dual).unwrap();
+    fs::write(&manifest_path, &orig_manifest_raw).unwrap();
+    let out_ok = run_verifier(&dir);
+    assert!(out_ok.status.success());
+
+    let _ = fs::remove_dir_all(&dir);
+}
