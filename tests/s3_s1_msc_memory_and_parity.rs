@@ -420,6 +420,7 @@ fn fused_align_and_binarize_s3_matches_unfused_reference_for_f64_and_f32() {
         let mut vecs_f32_0 = vecs_f32.pop().unwrap();
         if n > 5 {
             vecs_f32_0[0] = [0.0_f32, 0.0, 0.0, 1.0];
+            vecs_f32_0[1] = [0.0_f32, 0.0, 0.0, 0.0];
         }
         let vecs_f64_0: Vec<[f64; 4]> = vecs_f32_0
             .iter()
@@ -568,6 +569,13 @@ fn solve_s3_f32_w8_handles_no_rgcx_single_thread_partial_batches_and_dirty_gatin
     };
     let mut cfg_clean_4 = cfg_clean_1.clone();
     cfg_clean_4.cores = 4;
+    let cfg_zero_sweeps = S3FastConfig {
+        sweeps: 0,
+        ..S3FastConfig::default()
+    };
+    assert!(solve_s3_f32_w8(&g_torus, &vc_torus, &cfg_zero_sweeps).is_err());
+    assert!(solve_s3_f32_w8_with_color_graph(&g_torus, &s3_torus, &cfg_zero_sweeps).is_err());
+
     let rf1 = solve_s3_f32_w8(&g_ferro, &vc_ferro, &cfg_clean_1).unwrap();
     let rf4 = solve_s3_f32_w8(&g_ferro, &vc_ferro, &cfg_clean_4).unwrap();
     assert_eq!(rf1.best_cut, 0);
@@ -575,80 +583,123 @@ fn solve_s3_f32_w8_handles_no_rgcx_single_thread_partial_batches_and_dirty_gatin
     assert_eq!(rf1.best_bits, rf4.best_bits);
     assert_eq!(rf1.pass_stats, rf4.pass_stats);
     assert_eq!(rf1.rgcx_calls, 4);
+    assert!(rf1.pass_stats.skipped_identical_pairs > 0);
+    assert_eq!(rf1.pass_stats.exchanged_clusters, 0);
 
-    let cfg_no_rgcx = S3FastConfig {
-        replicas: 12,
-        sweeps: 48,
-        warmup_sweeps: 16,
-        interval: 16,
-        alpha_deg: 2.5,
-        retraction: S3RetractionMode::Projective,
-        no_rgcx: true,
-        pair_schedule: PairSchedule::Butterfly2,
-        s3_random_cuts: 4,
-        seed: 777,
-        cores: 1,
-    };
-    let res_no_rgcx = solve_s3_f32_w8(&g_torus, &vc_torus, &cfg_no_rgcx).unwrap();
+    for &rc in &[0usize, 4, 8, 70] {
+        let cfg_no_rgcx_1 = S3FastConfig {
+            replicas: 12,
+            sweeps: 48,
+            warmup_sweeps: 16,
+            interval: 16,
+            alpha_deg: 2.5,
+            retraction: S3RetractionMode::Projective,
+            no_rgcx: true,
+            pair_schedule: PairSchedule::Butterfly2,
+            s3_random_cuts: rc,
+            seed: 777 + rc as u64,
+            cores: 1,
+        };
+        let mut cfg_no_rgcx_4 = cfg_no_rgcx_1.clone();
+        cfg_no_rgcx_4.cores = 4;
+        let res_no_rgcx_1 = solve_s3_f32_w8(&g_torus, &vc_torus, &cfg_no_rgcx_1).unwrap();
+        let res_no_rgcx_4 = solve_s3_f32_w8(&g_torus, &vc_torus, &cfg_no_rgcx_4).unwrap();
+        assert_eq!(res_no_rgcx_1.best_cut, res_no_rgcx_4.best_cut);
+        assert_eq!(res_no_rgcx_1.best_bits, res_no_rgcx_4.best_bits);
+        assert_eq!(res_no_rgcx_1.cuts, res_no_rgcx_4.cuts);
 
-    let mut manual_batches = vec![
-        S3StateF32W8::new(
-            g_torus.num_nodes(),
-            &std::array::from_fn::<u64, 8, _>(|l| cfg_no_rgcx.seed.wrapping_add(l as u64)),
-        ),
-        S3StateF32W8::new(
-            g_torus.num_nodes(),
-            &std::array::from_fn::<u64, 8, _>(|l| {
-                cfg_no_rgcx.seed.wrapping_add((8 + l).min(11) as u64)
-            }),
-        ),
-    ];
-    let mut manual_reps: Vec<RgcxReplica<S3ReplicaF64>> = (0..12)
-        .map(|_| {
-            RgcxReplica::new(
-                vec![0u64; g_torus.num_words()],
-                i64::MIN,
-                S3ReplicaF64(vec![[0.0; 4]; g_torus.num_nodes()]),
-            )
-        })
-        .collect();
-    let mut manual_best_cut = i64::MIN;
-    let mut manual_best_bits = vec![0u64; g_torus.num_words()];
-    for pass_idx in 0..3usize {
-        for b in &mut manual_batches {
-            b.step_sweeps_with_mode(
-                &s3_torus,
-                16,
-                cfg_no_rgcx.alpha_deg.to_radians(),
-                cfg_no_rgcx.retraction,
-            );
-        }
-        for (batch, rep_chunk) in manual_batches.iter().zip(manual_reps.chunks_mut(8)) {
-            let mut dst: Vec<&mut [[f64; 4]]> = rep_chunk
-                .iter_mut()
-                .map(|rep| rep.cont.0.as_mut_slice())
-                .collect();
-            batch.unpack_into(&mut dst);
-        }
-        for (rep_idx, rep) in manual_reps.iter_mut().enumerate() {
-            let align_seed = cfg_no_rgcx
-                .seed
-                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-                .wrapping_add((pass_idx as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9))
-                .wrapping_add((rep_idx as u64).wrapping_mul(0x94D0_49BB_1331_11EB))
-                ^ 0x517C_C1B7_2722_0A95;
-            let mut rng = ChaCha8Rng::seed_from_u64(align_seed);
-            ref_unfused_align_and_binarize_f64(&g_torus, rep, cfg_no_rgcx.s3_random_cuts, &mut rng);
-            if rep.cut > manual_best_cut {
-                manual_best_cut = rep.cut;
-                manual_best_bits.clone_from(&rep.bits);
+        let mut manual_batches = vec![
+            S3StateF32W8::new(
+                g_torus.num_nodes(),
+                &std::array::from_fn::<u64, 8, _>(|l| cfg_no_rgcx_1.seed.wrapping_add(l as u64)),
+            ),
+            S3StateF32W8::new(
+                g_torus.num_nodes(),
+                &std::array::from_fn::<u64, 8, _>(|l| {
+                    cfg_no_rgcx_1.seed.wrapping_add((8 + l).min(11) as u64)
+                }),
+            ),
+        ];
+        let mut manual_reps: Vec<RgcxReplica<S3ReplicaF64>> = (0..12)
+            .map(|_| {
+                RgcxReplica::new(
+                    vec![0u64; g_torus.num_words()],
+                    i64::MIN,
+                    S3ReplicaF64(vec![[0.0; 4]; g_torus.num_nodes()]),
+                )
+            })
+            .collect();
+        let mut manual_best_cut = i64::MIN;
+        let mut manual_best_bits = vec![0u64; g_torus.num_words()];
+        for pass_idx in 0..3usize {
+            for b in &mut manual_batches {
+                b.step_sweeps_with_mode(
+                    &s3_torus,
+                    16,
+                    cfg_no_rgcx_1.alpha_deg.to_radians(),
+                    cfg_no_rgcx_1.retraction,
+                );
+            }
+            for (batch, rep_chunk) in manual_batches.iter().zip(manual_reps.chunks_mut(8)) {
+                let mut dst: Vec<&mut [[f64; 4]]> = rep_chunk
+                    .iter_mut()
+                    .map(|rep| rep.cont.0.as_mut_slice())
+                    .collect();
+                batch.unpack_into(&mut dst);
+            }
+            for (rep_idx, rep) in manual_reps.iter_mut().enumerate() {
+                let align_seed = cfg_no_rgcx_1
+                    .seed
+                    .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                    .wrapping_add((pass_idx as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9))
+                    .wrapping_add((rep_idx as u64).wrapping_mul(0x94D0_49BB_1331_11EB))
+                    ^ 0x517C_C1B7_2722_0A95;
+                let mut rng = ChaCha8Rng::seed_from_u64(align_seed);
+                ref_unfused_align_and_binarize_f64(
+                    &g_torus,
+                    rep,
+                    cfg_no_rgcx_1.s3_random_cuts,
+                    &mut rng,
+                );
+                if rep.cut > manual_best_cut {
+                    manual_best_cut = rep.cut;
+                    manual_best_bits.clone_from(&rep.bits);
+                }
             }
         }
+        let manual_cuts: Vec<i64> = manual_reps.iter().map(|r| r.cut).collect();
+        assert_eq!(res_no_rgcx_1.best_cut, manual_best_cut);
+        assert_eq!(res_no_rgcx_1.best_bits, manual_best_bits);
+        assert_eq!(res_no_rgcx_1.cuts, manual_cuts);
     }
-    let manual_cuts: Vec<i64> = manual_reps.iter().map(|r| r.cut).collect();
-    assert_eq!(res_no_rgcx.best_cut, manual_best_cut);
-    assert_eq!(res_no_rgcx.best_bits, manual_best_bits);
-    assert_eq!(res_no_rgcx.cuts, manual_cuts);
+
+    let (n_multi, e_multi) = generate_torus_edges(TorusDim::D2, 72, 19).unwrap();
+    assert!(n_multi > 4096);
+    let g_multi = Graph::from_edges(n_multi, e_multi).unwrap();
+    let vc_multi = VertexColoring::compute(&g_multi);
+    for &rc in &[4usize, 8] {
+        let cfg_m1 = S3FastConfig {
+            replicas: 10,
+            sweeps: 8,
+            warmup_sweeps: 8,
+            interval: 8,
+            alpha_deg: 2.0,
+            retraction: S3RetractionMode::Projective,
+            no_rgcx: true,
+            pair_schedule: PairSchedule::Butterfly2,
+            s3_random_cuts: rc,
+            seed: 313 + rc as u64,
+            cores: 1,
+        };
+        let mut cfg_m4 = cfg_m1.clone();
+        cfg_m4.cores = 4;
+        let rm1 = solve_s3_f32_w8(&g_multi, &vc_multi, &cfg_m1).unwrap();
+        let rm4 = solve_s3_f32_w8(&g_multi, &vc_multi, &cfg_m4).unwrap();
+        assert_eq!(rm1.best_cut, rm4.best_cut);
+        assert_eq!(rm1.best_bits, rm4.best_bits);
+        assert_eq!(rm1.cuts, rm4.cuts);
+        assert_eq!(rm1.best_cut, g_multi.calculate_cut_bits(&rm1.best_bits));
+    }
 
     let mut e_field = Vec::new();
     for i in 0..24u32 {
@@ -658,6 +709,7 @@ fn solve_s3_f32_w8_handles_no_rgcx_single_thread_partial_batches_and_dirty_gatin
     let h_field: Vec<i32> = (0..24).map(|i| (i % 5) - 2).collect();
     let g_field = Graph::from_edges_and_fields(24, e_field, h_field).unwrap();
     let vc_field = VertexColoring::compute(&g_field);
+    let s3_field = S3ColorGraph::from_graph(&g_field, &vc_field);
     for &no_rgcx in &[false, true] {
         let cfg1 = S3FastConfig {
             replicas: 12,
@@ -680,6 +732,67 @@ fn solve_s3_f32_w8_handles_no_rgcx_single_thread_partial_batches_and_dirty_gatin
         assert_eq!(rf1.best_bits, rf4.best_bits);
         assert_eq!(rf1.cuts, rf4.cuts);
         assert_eq!(rf1.best_cut, g_field.calculate_cut_bits(&rf1.best_bits));
+
+        if no_rgcx {
+            let mut f_batches = vec![
+                S3StateF32W8::new(
+                    g_field.num_nodes(),
+                    &std::array::from_fn::<u64, 8, _>(|l| cfg1.seed.wrapping_add(l as u64)),
+                ),
+                S3StateF32W8::new(
+                    g_field.num_nodes(),
+                    &std::array::from_fn::<u64, 8, _>(|l| {
+                        cfg1.seed.wrapping_add((8 + l).min(11) as u64)
+                    }),
+                ),
+            ];
+            let mut f_reps: Vec<RgcxReplica<S3ReplicaF64>> = (0..12)
+                .map(|_| {
+                    RgcxReplica::new(
+                        vec![0u64; g_field.num_words()],
+                        i64::MIN,
+                        S3ReplicaF64(vec![[0.0; 4]; g_field.num_nodes()]),
+                    )
+                })
+                .collect();
+            let mut f_best_cut = i64::MIN;
+            let mut f_best_bits = vec![0u64; g_field.num_words()];
+            for pass_idx in 0..3usize {
+                for b in &mut f_batches {
+                    b.step_sweeps_with_mode(
+                        &s3_field,
+                        16,
+                        cfg1.alpha_deg.to_radians(),
+                        cfg1.retraction,
+                    );
+                }
+                for (batch, rep_chunk) in f_batches.iter().zip(f_reps.chunks_mut(8)) {
+                    let mut dst: Vec<&mut [[f64; 4]]> = rep_chunk
+                        .iter_mut()
+                        .map(|rep| rep.cont.0.as_mut_slice())
+                        .collect();
+                    batch.unpack_into(&mut dst);
+                }
+                for (rep_idx, rep) in f_reps.iter_mut().enumerate() {
+                    let align_seed = cfg1
+                        .seed
+                        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                        .wrapping_add((pass_idx as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9))
+                        .wrapping_add((rep_idx as u64).wrapping_mul(0x94D0_49BB_1331_11EB))
+                        ^ 0x517C_C1B7_2722_0A95;
+                    let mut rng = ChaCha8Rng::seed_from_u64(align_seed);
+                    ref_unfused_align_and_binarize_f64(&g_field, rep, cfg1.s3_random_cuts, &mut rng);
+                    if rep.cut > f_best_cut {
+                        f_best_cut = rep.cut;
+                        f_best_bits.clone_from(&rep.bits);
+                    }
+                }
+            }
+            let f_cuts: Vec<i64> = f_reps.iter().map(|r| r.cut).collect();
+            assert_eq!(rf1.best_cut, f_best_cut);
+            assert_eq!(rf1.best_bits, f_best_bits);
+            assert_eq!(rf1.cuts, f_cuts);
+        }
     }
 }
 

@@ -38,13 +38,6 @@ pub trait VecF32: Copy + Send + Sync {
     fn rsqrt_nr1(self) -> Self;
     fn rsqrt_nr2(self) -> Self;
     fn select_gt(lhs: Self, rhs: Self, a: Self, b: Self) -> Self;
-
-    #[inline(always)]
-    fn lane_at(self, lane: usize) -> f32 {
-        let mut arr = Self::LaneArray::default();
-        self.store_array(&mut arr);
-        arr.as_ref()[lane]
-    }
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -272,19 +265,6 @@ mod arch {
                 Self(vbslq_f32(m, a.0, b.0))
             }
         }
-
-        #[inline(always)]
-        fn lane_at(self, lane: usize) -> f32 {
-            unsafe {
-                match lane {
-                    0 => vgetq_lane_f32::<0>(self.0),
-                    1 => vgetq_lane_f32::<1>(self.0),
-                    2 => vgetq_lane_f32::<2>(self.0),
-                    3 => vgetq_lane_f32::<3>(self.0),
-                    _ => panic!("lane index {} out of bounds for F32x4", lane),
-                }
-            }
-        }
     }
 
     #[derive(Clone, Copy)]
@@ -355,17 +335,6 @@ mod arch {
                 F32x4::select_gt(lhs.0, rhs.0, a.0, b.0),
                 F32x4::select_gt(lhs.1, rhs.1, a.1, b.1),
             )
-        }
-
-        #[inline(always)]
-        fn lane_at(self, lane: usize) -> f32 {
-            if lane < 4 {
-                self.0.lane_at(lane)
-            } else if lane < 8 {
-                self.1.lane_at(lane - 4)
-            } else {
-                panic!("lane index {} out of bounds for F32x8", lane);
-            }
         }
     }
 }
@@ -624,11 +593,6 @@ mod arch {
                 if lhs.0[3] > rhs.0[3] { a.0[3] } else { b.0[3] },
             ])
         }
-
-        #[inline(always)]
-        fn lane_at(self, lane: usize) -> f32 {
-            self.0[lane]
-        }
     }
 
     #[derive(Clone, Copy)]
@@ -701,17 +665,6 @@ mod arch {
                 F32x4::select_gt(lhs.0, rhs.0, a.0, b.0),
                 F32x4::select_gt(lhs.1, rhs.1, a.1, b.1),
             )
-        }
-
-        #[inline(always)]
-        fn lane_at(self, lane: usize) -> f32 {
-            if lane < 4 {
-                self.0.lane_at(lane)
-            } else if lane < 8 {
-                self.1.lane_at(lane - 4)
-            } else {
-                panic!("lane index {} out of bounds for F32x8", lane);
-            }
         }
     }
 }
@@ -1221,6 +1174,7 @@ pub struct S3AlignScratch {
     tmp_bits: Vec<u64>,
     plane_cand_u16: Vec<u16>,
     cand_u64: Vec<u64>,
+    rand_normals: Vec<[f64; 4]>,
 }
 
 fn jacobi_eigen_4x4(mut a: [[f64; 4]; 4]) -> ([f64; 4], [[f64; 4]; 4]) {
@@ -1298,6 +1252,7 @@ fn jacobi_eigen_4x4(mut a: [[f64; 4]; 4]) -> ([f64; 4], [[f64; 4]; 4]) {
     (evals, evecs)
 }
 
+#[derive(Clone, Copy)]
 enum HouseholderOp {
     Identity,
     Negate,
@@ -1413,30 +1368,6 @@ impl S3VecRead for [[f32; 4]] {
     }
 }
 
-struct S3F32LaneView<'a, V: VecF32> {
-    phases: &'a [[V; 4]],
-    lane: usize,
-}
-
-impl<V: VecF32> S3VecRead for S3F32LaneView<'_, V> {
-    #[inline(always)]
-    fn len(&self) -> usize {
-        self.phases.len()
-    }
-
-    #[inline(always)]
-    fn get_f64(&self, idx: usize) -> [f64; 4] {
-        let node = &self.phases[idx];
-        let l = self.lane;
-        [
-            f64::from(node[0].lane_at(l)),
-            f64::from(node[1].lane_at(l)),
-            f64::from(node[2].lane_at(l)),
-            f64::from(node[3].lane_at(l)),
-        ]
-    }
-}
-
 struct S3AlignSelection {
     e0_cut: i64,
     best_cut: i64,
@@ -1488,6 +1419,102 @@ fn plane_normal_from_diff(diff: &[i64; 65], v1: [f64; 4], v2: [f64; 4]) -> [f64;
     ]
 }
 
+#[inline]
+fn normalize_plane_eval_normal(plane_normal: [f64; 4]) -> Option<[f64; 4]> {
+    let pnorm = (plane_normal[0] * plane_normal[0]
+        + plane_normal[1] * plane_normal[1]
+        + plane_normal[2] * plane_normal[2]
+        + plane_normal[3] * plane_normal[3])
+    .sqrt();
+    if !(pnorm >= 1e-15 && pnorm.is_finite()) {
+        return None;
+    }
+    let m = [
+        plane_normal[0] / pnorm,
+        plane_normal[1] / pnorm,
+        plane_normal[2] / pnorm,
+        plane_normal[3] / pnorm,
+    ];
+    Some(if m[0] > 0.0 && m[0] <= 1.0 - 1e-13 {
+        [-m[0], -m[1], -m[2], -m[3]]
+    } else {
+        m
+    })
+}
+
+#[inline]
+fn eval_fused_edges_u16(
+    graph: &Graph,
+    packed: &[u16],
+    v1: [f64; 4],
+    v2: [f64; 4],
+) -> ([i64; 64], [f64; 4]) {
+    const K: usize = 64;
+    let mut diff = [0i64; K + 1];
+    let mut cand_cuts = [0i64; 64];
+    for &(u, v, w) in graph.edges() {
+        let pu = packed[u as usize];
+        let pv = packed[v as usize];
+        let w64 = i64::from(w);
+        let x = pu ^ pv;
+
+        for (k, slot) in cand_cuts[..8].iter_mut().enumerate() {
+            *slot += w64 & -(((x >> k) & 1) as i64);
+        }
+
+        let ku = ((pu >> 8) & 0x7F) as usize;
+        let kv = ((pv >> 8) & 0x7F) as usize;
+        let ka = ku.min(kv);
+        let kb = ku.max(kv);
+        let s = ((x as i16) >> 15) as i64;
+        diff[0] += w64 & s;
+        let delta = (w64 ^ s).wrapping_sub(s);
+        diff[ka] += delta;
+        diff[kb] -= delta;
+    }
+    let plane_normal = plane_normal_from_diff(&diff, v1, v2);
+    (cand_cuts, plane_normal)
+}
+
+#[inline]
+fn eval_fused_edges_u64(
+    graph: &Graph,
+    cand_slice: &[u64],
+    plane_slice: &[u8],
+    v1: [f64; 4],
+    v2: [f64; 4],
+) -> ([i64; 64], [f64; 4]) {
+    const K: usize = 64;
+    let mut diff = [0i64; K + 1];
+    let mut cand_cuts = [0i64; 64];
+    for &(u, v, w) in graph.edges() {
+        let ui = u as usize;
+        let vi = v as usize;
+        let w64 = i64::from(w);
+
+        let mut rem = cand_slice[ui] ^ cand_slice[vi];
+        while rem != 0 {
+            let tz = rem.trailing_zeros() as usize;
+            rem &= rem - 1;
+            cand_cuts[tz] += w64;
+        }
+
+        let eu = plane_slice[ui];
+        let ev = plane_slice[vi];
+        let ku = (eu & 0x7F) as usize;
+        let kv = (ev & 0x7F) as usize;
+        let ka = ku.min(kv);
+        let kb = ku.max(kv);
+        let s = (((eu ^ ev) as i8) >> 7) as i64;
+        diff[0] += w64 & s;
+        let delta = (w64 ^ s).wrapping_sub(s);
+        diff[ka] += delta;
+        diff[kb] -= delta;
+    }
+    let plane_normal = plane_normal_from_diff(&diff, v1, v2);
+    (cand_cuts, plane_normal)
+}
+
 fn align_select_s3_emergent_plane<S: S3VecRead + ?Sized>(
     graph: &Graph,
     vecs: &S,
@@ -1496,7 +1523,6 @@ fn align_select_s3_emergent_plane<S: S3VecRead + ?Sized>(
     rng: &mut ChaCha8Rng,
     scratch: &mut S3AlignScratch,
 ) -> S3AlignSelection {
-    const K: usize = 64;
     let n = graph.num_nodes();
     let num_words = graph.num_words();
     assert_eq!(vecs.len(), n);
@@ -1526,9 +1552,10 @@ fn align_select_s3_emergent_plane<S: S3VecRead + ?Sized>(
         };
     }
 
-    let mut rand_normals: Vec<[f64; 4]> = Vec::with_capacity(num_random_cuts);
+    scratch.rand_normals.clear();
+    scratch.rand_normals.reserve(num_random_cuts);
     for _ in 0..num_random_cuts {
-        rand_normals.push(random_unit_4d(rng));
+        scratch.rand_normals.push(random_unit_4d(rng));
     }
 
     let mut c00 = 0.0_f64;
@@ -1543,39 +1570,42 @@ fn align_select_s3_emergent_plane<S: S3VecRead + ?Sized>(
     let mut c33 = 0.0_f64;
 
     let (e0_cut, plane_normal, k_fast, cand_cuts_fast) = if num_random_cuts <= 7 {
-        let num_fast = 1 + num_random_cuts;
         if scratch.plane_cand_u16.len() < n {
             scratch.plane_cand_u16.resize(n, 0);
         }
-        for (w, word_slot) in bits.iter_mut().take(num_words).enumerate() {
-            let base = w << 6;
-            let end = (base + 64).min(n);
-            let mut e0_word = 0u64;
-            for i in base..end {
-                let v = vecs.get_f64(i);
-                c00 += v[0] * v[0];
-                c01 += v[0] * v[1];
-                c02 += v[0] * v[2];
-                c03 += v[0] * v[3];
-                c11 += v[1] * v[1];
-                c12 += v[1] * v[2];
-                c13 += v[1] * v[3];
-                c22 += v[2] * v[2];
-                c23 += v[2] * v[3];
-                c33 += v[3] * v[3];
+        {
+            let rand_normals = scratch.rand_normals.as_slice();
+            let packed = &mut scratch.plane_cand_u16[..n];
+            for (w, word_slot) in bits.iter_mut().take(num_words).enumerate() {
+                let base = w << 6;
+                let end = (base + 64).min(n);
+                let mut e0_word = 0u64;
+                for (offset, slot) in packed[base..end].iter_mut().enumerate() {
+                    let v = vecs.get_f64(base + offset);
+                    c00 += v[0] * v[0];
+                    c01 += v[0] * v[1];
+                    c02 += v[0] * v[2];
+                    c03 += v[0] * v[3];
+                    c11 += v[1] * v[1];
+                    c12 += v[1] * v[2];
+                    c13 += v[1] * v[3];
+                    c22 += v[2] * v[2];
+                    c23 += v[2] * v[3];
+                    c33 += v[3] * v[3];
 
-                let b0 = u8::from(v[0] >= 0.0);
-                e0_word |= u64::from(b0) << (i - base);
-                let mut mask = b0;
-                for (k, nr) in rand_normals.iter().enumerate() {
-                    let dot = v[0] * nr[0] + v[1] * nr[1] + v[2] * nr[2] + v[3] * nr[3];
-                    if dot >= 0.0 {
-                        mask |= 1u8 << (k + 1);
+                    let b0 = u8::from(v[0] >= 0.0);
+                    e0_word |= u64::from(b0) << offset;
+                    let mut mask = b0;
+                    for (k, nr) in rand_normals.iter().enumerate() {
+                        let dot = v[0] * nr[0] + v[1] * nr[1] + v[2] * nr[2] + v[3] * nr[3];
+                        if dot >= 0.0 {
+                            mask |= 1u8 << (k + 1);
+                        }
                     }
+                    *slot = u16::from(mask);
                 }
-                scratch.plane_cand_u16[i] = u16::from(mask);
+                *word_slot = e0_word;
             }
-            *word_slot = e0_word;
         }
         if bits.len() > num_words {
             bits[num_words..].fill(0);
@@ -1595,38 +1625,8 @@ fn align_select_s3_emergent_plane<S: S3VecRead + ?Sized>(
             *slot |= u16::from(entry) << 8;
         }
 
-        let mut diff = [0i64; K + 1];
-        let mut cand_cuts = [0i64; 64];
-        let packed = &scratch.plane_cand_u16[..n];
-        for &(u, v, w) in graph.edges() {
-            let pu = packed[u as usize];
-            let pv = packed[v as usize];
-            let w64 = i64::from(w);
-            let x = pu ^ pv;
-
-            let cdiff = x & 0x00FF;
-            if cdiff != 0 {
-                for (k, slot) in cand_cuts.iter_mut().take(num_fast).enumerate() {
-                    *slot += w64 & -(((cdiff >> k) & 1) as i64);
-                }
-            }
-
-            let ku = ((pu >> 8) & 0x7F) as usize;
-            let kv = ((pv >> 8) & 0x7F) as usize;
-            let (ka, kb) = if ku <= kv { (ku, kv) } else { (kv, ku) };
-            if (x & 0x8000) != 0 {
-                diff[0] += w64;
-                if ka < kb {
-                    diff[ka] -= w64;
-                    diff[kb] += w64;
-                }
-            } else if ka < kb {
-                diff[ka] += w64;
-                diff[kb] -= w64;
-            }
-        }
-
-        let plane_normal = plane_normal_from_diff(&diff, v1, v2);
+        let (cand_cuts, plane_normal) =
+            eval_fused_edges_u16(graph, &scratch.plane_cand_u16[..n], v1, v2);
         (cand_cuts[0], plane_normal, num_random_cuts, cand_cuts)
     } else {
         let k_fast = num_random_cuts.min(63);
@@ -1636,35 +1636,39 @@ fn align_select_s3_emergent_plane<S: S3VecRead + ?Sized>(
         if scratch.k_flip.len() < n {
             scratch.k_flip.resize(n, 0);
         }
-        for (w, word_slot) in bits.iter_mut().take(num_words).enumerate() {
-            let base = w << 6;
-            let end = (base + 64).min(n);
-            let mut e0_word = 0u64;
-            for i in base..end {
-                let v = vecs.get_f64(i);
-                c00 += v[0] * v[0];
-                c01 += v[0] * v[1];
-                c02 += v[0] * v[2];
-                c03 += v[0] * v[3];
-                c11 += v[1] * v[1];
-                c12 += v[1] * v[2];
-                c13 += v[1] * v[3];
-                c22 += v[2] * v[2];
-                c23 += v[2] * v[3];
-                c33 += v[3] * v[3];
+        {
+            let rand_normals = &scratch.rand_normals[..k_fast];
+            let cand_u64 = &mut scratch.cand_u64[..n];
+            for (w, word_slot) in bits.iter_mut().take(num_words).enumerate() {
+                let base = w << 6;
+                let end = (base + 64).min(n);
+                let mut e0_word = 0u64;
+                for (offset, slot) in cand_u64[base..end].iter_mut().enumerate() {
+                    let v = vecs.get_f64(base + offset);
+                    c00 += v[0] * v[0];
+                    c01 += v[0] * v[1];
+                    c02 += v[0] * v[2];
+                    c03 += v[0] * v[3];
+                    c11 += v[1] * v[1];
+                    c12 += v[1] * v[2];
+                    c13 += v[1] * v[3];
+                    c22 += v[2] * v[2];
+                    c23 += v[2] * v[3];
+                    c33 += v[3] * v[3];
 
-                let b0 = u64::from(v[0] >= 0.0);
-                e0_word |= b0 << (i - base);
-                let mut mask = b0;
-                for (k, nr) in rand_normals[..k_fast].iter().enumerate() {
-                    let dot = v[0] * nr[0] + v[1] * nr[1] + v[2] * nr[2] + v[3] * nr[3];
-                    if dot >= 0.0 {
-                        mask |= 1u64 << (k + 1);
+                    let b0 = u64::from(v[0] >= 0.0);
+                    e0_word |= b0 << offset;
+                    let mut mask = b0;
+                    for (k, nr) in rand_normals.iter().enumerate() {
+                        let dot = v[0] * nr[0] + v[1] * nr[1] + v[2] * nr[2] + v[3] * nr[3];
+                        if dot >= 0.0 {
+                            mask |= 1u64 << (k + 1);
+                        }
                     }
+                    *slot = mask;
                 }
-                scratch.cand_u64[i] = mask;
+                *word_slot = e0_word;
             }
-            *word_slot = e0_word;
         }
         if bits.len() > num_words {
             bits[num_words..].fill(0);
@@ -1683,40 +1687,8 @@ fn align_select_s3_emergent_plane<S: S3VecRead + ?Sized>(
             *slot = encode_plane_entry(vecs.get_f64(i), v1, v2);
         }
 
-        let mut diff = [0i64; K + 1];
-        let mut cand_cuts = [0i64; 64];
-        let cand_slice = &scratch.cand_u64[..n];
-        let plane_slice = &scratch.k_flip[..n];
-        for &(u, v, w) in graph.edges() {
-            let ui = u as usize;
-            let vi = v as usize;
-            let w64 = i64::from(w);
-
-            let mut rem = cand_slice[ui] ^ cand_slice[vi];
-            while rem != 0 {
-                let tz = rem.trailing_zeros() as usize;
-                rem &= rem - 1;
-                cand_cuts[tz] += w64;
-            }
-
-            let eu = plane_slice[ui];
-            let ev = plane_slice[vi];
-            let ku = (eu & 0x7F) as usize;
-            let kv = (ev & 0x7F) as usize;
-            let (ka, kb) = if ku <= kv { (ku, kv) } else { (kv, ku) };
-            if ((eu ^ ev) & 0x80) != 0 {
-                diff[0] += w64;
-                if ka < kb {
-                    diff[ka] -= w64;
-                    diff[kb] += w64;
-                }
-            } else if ka < kb {
-                diff[ka] += w64;
-                diff[kb] -= w64;
-            }
-        }
-
-        let plane_normal = plane_normal_from_diff(&diff, v1, v2);
+        let (cand_cuts, plane_normal) =
+            eval_fused_edges_u64(graph, &scratch.cand_u64[..n], &scratch.k_flip[..n], v1, v2);
         (cand_cuts[0], plane_normal, k_fast, cand_cuts)
     };
 
@@ -1724,23 +1696,7 @@ fn align_select_s3_emergent_plane<S: S3VecRead + ?Sized>(
     let mut best_normal = [1.0_f64, 0.0, 0.0, 0.0];
     let mut need_householder = false;
 
-    let pnorm = (plane_normal[0] * plane_normal[0]
-        + plane_normal[1] * plane_normal[1]
-        + plane_normal[2] * plane_normal[2]
-        + plane_normal[3] * plane_normal[3])
-    .sqrt();
-    if pnorm >= 1e-15 && pnorm.is_finite() {
-        let m = [
-            plane_normal[0] / pnorm,
-            plane_normal[1] / pnorm,
-            plane_normal[2] / pnorm,
-            plane_normal[3] / pnorm,
-        ];
-        let eval_n = if m[0] > 0.0 && m[0] <= 1.0 - 1e-13 {
-            [-m[0], -m[1], -m[2], -m[3]]
-        } else {
-            m
-        };
+    if let Some(eval_n) = normalize_plane_eval_normal(plane_normal) {
         if scratch.tmp_bits.len() < num_words {
             scratch.tmp_bits.resize(num_words, 0);
         }
@@ -1766,7 +1722,7 @@ fn align_select_s3_emergent_plane<S: S3VecRead + ?Sized>(
         }
     }
 
-    for (k, &nr) in rand_normals[..k_fast].iter().enumerate() {
+    for (k, &nr) in scratch.rand_normals[..k_fast].iter().enumerate() {
         let c = cand_cuts_fast[k + 1];
         if c > best_cut {
             best_cut = c;
@@ -1776,8 +1732,10 @@ fn align_select_s3_emergent_plane<S: S3VecRead + ?Sized>(
     }
 
     if num_random_cuts > k_fast {
+        let rand_normals = scratch.rand_normals.as_slice();
+        let cand_u64 = &mut scratch.cand_u64[..n];
         for chunk in rand_normals[k_fast..].chunks(64) {
-            for (i, slot) in scratch.cand_u64.iter_mut().take(n).enumerate() {
+            for (i, slot) in cand_u64.iter_mut().enumerate() {
                 let v = vecs.get_f64(i);
                 let mut mask = 0u64;
                 for (k, nr) in chunk.iter().enumerate() {
@@ -1789,9 +1747,8 @@ fn align_select_s3_emergent_plane<S: S3VecRead + ?Sized>(
                 *slot = mask;
             }
             let mut chunk_cuts = [0i64; 64];
-            let cand_slice = &scratch.cand_u64[..n];
             for &(u, v, w) in graph.edges() {
-                let mut rem = cand_slice[u as usize] ^ cand_slice[v as usize];
+                let mut rem = cand_u64[u as usize] ^ cand_u64[v as usize];
                 if rem == 0 {
                     continue;
                 }
@@ -1964,73 +1921,790 @@ pub fn align_and_binarize_s3_emergent_plane_f32(
     rep.cont_flipped = false;
 }
 
-fn align_and_binarize_s3_f32_lane_ro<V: VecF32>(
+struct BatchBitsTask<'a> {
+    phases: &'a [[F32x8; 4]],
+    bits: [&'a mut [u64]; 8],
+}
+
+struct BatchV1U16Task<'a> {
+    phases: &'a [[F32x8; 4]],
+    bits: [&'a mut [u64]; 8],
+    packed: [&'a mut [u16]; 8],
+}
+
+struct BatchV1U64Task<'a> {
+    phases: &'a [[F32x8; 4]],
+    bits: [&'a mut [u64]; 8],
+    cand: [&'a mut [u64]; 8],
+}
+
+struct BatchU16Task<'a> {
+    phases: &'a [[F32x8; 4]],
+    out: [&'a mut [u16]; 8],
+}
+
+struct BatchU8Task<'a> {
+    phases: &'a [[F32x8; 4]],
+    out: [&'a mut [u8]; 8],
+}
+
+struct BatchU64Task<'a> {
+    phases: &'a [[F32x8; 4]],
+    out: [&'a mut [u64]; 8],
+}
+
+fn align_and_binarize_s3_f32_batch_ro(
     graph: &Graph,
-    state: &S3StateF32<V>,
-    lane: usize,
-    rep: &mut RgcxReplica<()>,
+    state: &S3StateF32W8,
+    rep_chunk: &mut [RgcxReplica<()>],
+    seeds: &[u64],
     num_random_cuts: usize,
-    rng: &mut ChaCha8Rng,
-    scratch: &mut S3AlignScratch,
+    scratches: &mut [S3AlignScratch],
+    parallel: bool,
 ) {
-    assert!(lane < V::LANES);
-    let view = S3F32LaneView {
-        phases: &state.phases,
-        lane,
+    const CHUNK_WORDS: usize = 64;
+    const CHUNK_NODES: usize = CHUNK_WORDS * 64;
+
+    let count = rep_chunk.len();
+    assert!(count > 0 && count <= 8);
+    assert_eq!(seeds.len(), count);
+    assert!(scratches.len() >= count);
+
+    let n = graph.num_nodes();
+    let num_words = graph.num_words();
+    assert_eq!(state.phases.len(), n);
+    for rep in rep_chunk.iter() {
+        assert!(rep.bits.len() >= num_words);
+    }
+
+    if graph.has_fields() {
+        let num_chunks = n.div_ceil(CHUNK_NODES);
+        let mut bits_iters: Vec<std::slice::ChunksMut<'_, u64>> = rep_chunk
+            .iter_mut()
+            .map(|rep| rep.bits[..num_words].chunks_mut(CHUNK_WORDS))
+            .collect();
+        let mut tasks: Vec<BatchBitsTask<'_>> = Vec::with_capacity(num_chunks);
+        for p_chunk in state.phases.chunks(CHUNK_NODES) {
+            let mut b_arr: [&mut [u64]; 8] = Default::default();
+            for (l, iter) in bits_iters.iter_mut().enumerate() {
+                b_arr[l] = iter.next().expect("bits chunk");
+            }
+            tasks.push(BatchBitsTask {
+                phases: p_chunk,
+                bits: b_arr,
+            });
+        }
+        let run_fields = |task: &mut BatchBitsTask<'_>| {
+            let chunk_nodes = task.phases.len();
+            let chunk_words = task.bits[0].len();
+            for w in 0..chunk_words {
+                let base = w << 6;
+                let end = (base + 64).min(chunk_nodes);
+                let mut words = [0u64; 8];
+                for local_i in base..end {
+                    let mut a0 = [0.0_f32; 8];
+                    task.phases[local_i][0].store_array(&mut a0);
+                    let bit_pos = local_i - base;
+                    for (l, word) in words.iter_mut().take(count).enumerate() {
+                        *word |= u64::from(a0[l] >= 0.0_f32) << bit_pos;
+                    }
+                }
+                for (dst_bits, &word) in task.bits.iter_mut().take(count).zip(words.iter()) {
+                    dst_bits[w] = word;
+                }
+            }
+        };
+        if parallel && tasks.len() > 1 {
+            tasks.par_iter_mut().for_each(run_fields);
+        } else {
+            for task in &mut tasks {
+                run_fields(task);
+            }
+        }
+        let eval_lane = |rep: &mut RgcxReplica<()>| {
+            if rep.bits.len() > num_words {
+                rep.bits[num_words..].fill(0);
+            }
+            rep.cut = graph.calculate_cut_bits(&rep.bits);
+            rep.cont_flipped = false;
+        };
+        if parallel && count > 1 {
+            rep_chunk.par_iter_mut().for_each(eval_lane);
+        } else {
+            for rep in rep_chunk.iter_mut() {
+                eval_lane(rep);
+            }
+        }
+        return;
+    }
+
+    for (sc, &seed) in scratches.iter_mut().take(count).zip(seeds.iter()) {
+        let mut rng = ChaCha8Rng::seed_from_u64(seed);
+        sc.rand_normals.clear();
+        sc.rand_normals.reserve(num_random_cuts);
+        for _ in 0..num_random_cuts {
+            sc.rand_normals.push(random_unit_4d(&mut rng));
+        }
+    }
+
+    let num_chunks = n.div_ceil(CHUNK_NODES);
+    let mut total_cov = [[0.0_f64; 10]; 8];
+    let k_fast = if num_random_cuts <= 7 {
+        let mut rand_refs: [&[[f64; 4]]; 8] = [&[]; 8];
+        let mut packed_iters: Vec<std::slice::ChunksMut<'_, u16>> = Vec::with_capacity(count);
+        for (l, sc) in scratches.iter_mut().take(count).enumerate() {
+            if sc.plane_cand_u16.len() < n {
+                sc.plane_cand_u16.resize(n, 0);
+            }
+            rand_refs[l] = sc.rand_normals.as_slice();
+            packed_iters.push(sc.plane_cand_u16[..n].chunks_mut(CHUNK_NODES));
+        }
+        let mut bits_iters: Vec<std::slice::ChunksMut<'_, u64>> = rep_chunk
+            .iter_mut()
+            .map(|rep| rep.bits[..num_words].chunks_mut(CHUNK_WORDS))
+            .collect();
+        let mut tasks: Vec<BatchV1U16Task<'_>> = Vec::with_capacity(num_chunks);
+        for p_chunk in state.phases.chunks(CHUNK_NODES) {
+            let mut b_arr: [&mut [u64]; 8] = Default::default();
+            let mut u_arr: [&mut [u16]; 8] = Default::default();
+            for l in 0..count {
+                b_arr[l] = bits_iters[l].next().expect("bits chunk");
+                u_arr[l] = packed_iters[l].next().expect("packed chunk");
+            }
+            tasks.push(BatchV1U16Task {
+                phases: p_chunk,
+                bits: b_arr,
+                packed: u_arr,
+            });
+        }
+        let run_v1 = |task: &mut BatchV1U16Task<'_>| -> [[f64; 10]; 8] {
+            let mut cov10 = [[0.0_f64; 10]; 8];
+            let chunk_nodes = task.phases.len();
+            let chunk_words = task.bits[0].len();
+            for w in 0..chunk_words {
+                let base = w << 6;
+                let end = (base + 64).min(chunk_nodes);
+                let mut e0_words = [0u64; 8];
+                for local_i in base..end {
+                    let node = &task.phases[local_i];
+                    let mut a0 = [0.0_f32; 8];
+                    let mut a1 = [0.0_f32; 8];
+                    let mut a2 = [0.0_f32; 8];
+                    let mut a3 = [0.0_f32; 8];
+                    node[0].store_array(&mut a0);
+                    node[1].store_array(&mut a1);
+                    node[2].store_array(&mut a2);
+                    node[3].store_array(&mut a3);
+                    let bit_pos = local_i - base;
+                    for l in 0..count {
+                        let v0 = f64::from(a0[l]);
+                        let v1 = f64::from(a1[l]);
+                        let v2 = f64::from(a2[l]);
+                        let v3 = f64::from(a3[l]);
+                        let cv = &mut cov10[l];
+                        cv[0] += v0 * v0;
+                        cv[1] += v0 * v1;
+                        cv[2] += v0 * v2;
+                        cv[3] += v0 * v3;
+                        cv[4] += v1 * v1;
+                        cv[5] += v1 * v2;
+                        cv[6] += v1 * v3;
+                        cv[7] += v2 * v2;
+                        cv[8] += v2 * v3;
+                        cv[9] += v3 * v3;
+
+                        let b0 = u8::from(v0 >= 0.0);
+                        e0_words[l] |= u64::from(b0) << bit_pos;
+                        let mut mask = b0;
+                        for (k, nr) in rand_refs[l].iter().enumerate() {
+                            let dot = v0 * nr[0] + v1 * nr[1] + v2 * nr[2] + v3 * nr[3];
+                            if dot >= 0.0 {
+                                mask |= 1u8 << (k + 1);
+                            }
+                        }
+                        task.packed[l][local_i] = u16::from(mask);
+                    }
+                }
+                for (dst_bits, &word) in task.bits.iter_mut().take(count).zip(e0_words.iter()) {
+                    dst_bits[w] = word;
+                }
+            }
+            cov10
+        };
+        let parts: Vec<[[f64; 10]; 8]> = if parallel && tasks.len() > 1 {
+            tasks.par_iter_mut().map(run_v1).collect()
+        } else {
+            tasks.iter_mut().map(run_v1).collect()
+        };
+        if let Some((first, rest)) = parts.split_first() {
+            total_cov = *first;
+            for part in rest {
+                for l in 0..count {
+                    for c in 0..10 {
+                        total_cov[l][c] += part[l][c];
+                    }
+                }
+            }
+        }
+        num_random_cuts
+    } else {
+        let k_fast = num_random_cuts.min(63);
+        let mut rand_refs: [&[[f64; 4]]; 8] = [&[]; 8];
+        let mut cand_iters: Vec<std::slice::ChunksMut<'_, u64>> = Vec::with_capacity(count);
+        for (l, sc) in scratches.iter_mut().take(count).enumerate() {
+            if sc.cand_u64.len() < n {
+                sc.cand_u64.resize(n, 0);
+            }
+            if sc.k_flip.len() < n {
+                sc.k_flip.resize(n, 0);
+            }
+            rand_refs[l] = &sc.rand_normals[..k_fast];
+            cand_iters.push(sc.cand_u64[..n].chunks_mut(CHUNK_NODES));
+        }
+        let mut bits_iters: Vec<std::slice::ChunksMut<'_, u64>> = rep_chunk
+            .iter_mut()
+            .map(|rep| rep.bits[..num_words].chunks_mut(CHUNK_WORDS))
+            .collect();
+        let mut tasks: Vec<BatchV1U64Task<'_>> = Vec::with_capacity(num_chunks);
+        for p_chunk in state.phases.chunks(CHUNK_NODES) {
+            let mut b_arr: [&mut [u64]; 8] = Default::default();
+            let mut c_arr: [&mut [u64]; 8] = Default::default();
+            for l in 0..count {
+                b_arr[l] = bits_iters[l].next().expect("bits chunk");
+                c_arr[l] = cand_iters[l].next().expect("cand chunk");
+            }
+            tasks.push(BatchV1U64Task {
+                phases: p_chunk,
+                bits: b_arr,
+                cand: c_arr,
+            });
+        }
+        let run_v1 = |task: &mut BatchV1U64Task<'_>| -> [[f64; 10]; 8] {
+            let mut cov10 = [[0.0_f64; 10]; 8];
+            let chunk_nodes = task.phases.len();
+            let chunk_words = task.bits[0].len();
+            for w in 0..chunk_words {
+                let base = w << 6;
+                let end = (base + 64).min(chunk_nodes);
+                let mut e0_words = [0u64; 8];
+                for local_i in base..end {
+                    let node = &task.phases[local_i];
+                    let mut a0 = [0.0_f32; 8];
+                    let mut a1 = [0.0_f32; 8];
+                    let mut a2 = [0.0_f32; 8];
+                    let mut a3 = [0.0_f32; 8];
+                    node[0].store_array(&mut a0);
+                    node[1].store_array(&mut a1);
+                    node[2].store_array(&mut a2);
+                    node[3].store_array(&mut a3);
+                    let bit_pos = local_i - base;
+                    for l in 0..count {
+                        let v0 = f64::from(a0[l]);
+                        let v1 = f64::from(a1[l]);
+                        let v2 = f64::from(a2[l]);
+                        let v3 = f64::from(a3[l]);
+                        let cv = &mut cov10[l];
+                        cv[0] += v0 * v0;
+                        cv[1] += v0 * v1;
+                        cv[2] += v0 * v2;
+                        cv[3] += v0 * v3;
+                        cv[4] += v1 * v1;
+                        cv[5] += v1 * v2;
+                        cv[6] += v1 * v3;
+                        cv[7] += v2 * v2;
+                        cv[8] += v2 * v3;
+                        cv[9] += v3 * v3;
+
+                        let b0 = u64::from(v0 >= 0.0);
+                        e0_words[l] |= b0 << bit_pos;
+                        let mut mask = b0;
+                        for (k, nr) in rand_refs[l].iter().enumerate() {
+                            let dot = v0 * nr[0] + v1 * nr[1] + v2 * nr[2] + v3 * nr[3];
+                            if dot >= 0.0 {
+                                mask |= 1u64 << (k + 1);
+                            }
+                        }
+                        task.cand[l][local_i] = mask;
+                    }
+                }
+                for (dst_bits, &word) in task.bits.iter_mut().take(count).zip(e0_words.iter()) {
+                    dst_bits[w] = word;
+                }
+            }
+            cov10
+        };
+        let parts: Vec<[[f64; 10]; 8]> = if parallel && tasks.len() > 1 {
+            tasks.par_iter_mut().map(run_v1).collect()
+        } else {
+            tasks.iter_mut().map(run_v1).collect()
+        };
+        if let Some((first, rest)) = parts.split_first() {
+            total_cov = *first;
+            for part in rest {
+                for l in 0..count {
+                    for c in 0..10 {
+                        total_cov[l][c] += part[l][c];
+                    }
+                }
+            }
+        }
+        k_fast
     };
-    let sel = align_select_s3_emergent_plane(
-        graph,
-        &view,
-        &mut rep.bits,
-        num_random_cuts,
-        rng,
-        scratch,
-    );
-    if sel.need_householder {
-        let n = graph.num_nodes();
-        let num_words = graph.num_words();
-        match prepare_householder_op(sel.best_normal) {
-            HouseholderOp::Identity => {
-                rep.cut = sel.e0_cut;
+
+    for rep in rep_chunk.iter_mut() {
+        if rep.bits.len() > num_words {
+            rep.bits[num_words..].fill(0);
+        }
+    }
+
+    let mut v1s = [[0.0_f64; 4]; 8];
+    let mut v2s = [[0.0_f64; 4]; 8];
+    for l in 0..count {
+        let cv = total_cov[l];
+        let cov = [
+            [cv[0], cv[1], cv[2], cv[3]],
+            [cv[1], cv[4], cv[5], cv[6]],
+            [cv[2], cv[5], cv[7], cv[8]],
+            [cv[3], cv[6], cv[8], cv[9]],
+        ];
+        let (_evals, evecs) = jacobi_eigen_4x4(cov);
+        v1s[l] = evecs[0];
+        v2s[l] = evecs[1];
+    }
+
+    if num_random_cuts <= 7 {
+        let mut packed_iters: Vec<std::slice::ChunksMut<'_, u16>> = scratches
+            .iter_mut()
+            .take(count)
+            .map(|sc| sc.plane_cand_u16[..n].chunks_mut(CHUNK_NODES))
+            .collect();
+        let mut tasks: Vec<BatchU16Task<'_>> = Vec::with_capacity(num_chunks);
+        for p_chunk in state.phases.chunks(CHUNK_NODES) {
+            let mut u_arr: [&mut [u16]; 8] = Default::default();
+            for l in 0..count {
+                u_arr[l] = packed_iters[l].next().expect("packed chunk");
             }
-            HouseholderOp::Negate => {
-                for (w, word_slot) in rep.bits.iter_mut().take(num_words).enumerate() {
-                    let base = w << 6;
-                    let end = (base + 64).min(n);
-                    let mut word = 0u64;
-                    for i in base..end {
-                        let v0 = view.get_f64(i)[0];
-                        if -v0 >= 0.0 {
-                            word |= 1u64 << (i - base);
-                        }
-                    }
-                    *word_slot = word;
+            tasks.push(BatchU16Task {
+                phases: p_chunk,
+                out: u_arr,
+            });
+        }
+        let run_v2 = |task: &mut BatchU16Task<'_>| {
+            for (local_i, node) in task.phases.iter().enumerate() {
+                let mut a0 = [0.0_f32; 8];
+                let mut a1 = [0.0_f32; 8];
+                let mut a2 = [0.0_f32; 8];
+                let mut a3 = [0.0_f32; 8];
+                node[0].store_array(&mut a0);
+                node[1].store_array(&mut a1);
+                node[2].store_array(&mut a2);
+                node[3].store_array(&mut a3);
+                for l in 0..count {
+                    let p = [
+                        f64::from(a0[l]),
+                        f64::from(a1[l]),
+                        f64::from(a2[l]),
+                        f64::from(a3[l]),
+                    ];
+                    let entry = encode_plane_entry(p, v1s[l], v2s[l]);
+                    task.out[l][local_i] |= u16::from(entry) << 8;
                 }
-                rep.cut = graph.calculate_cut_bits(&rep.bits);
             }
-            HouseholderOp::Reflect { w, inv_half_w2 } => {
-                for (word_idx, word_slot) in rep.bits.iter_mut().take(num_words).enumerate() {
-                    let base = word_idx << 6;
-                    let end = (base + 64).min(n);
-                    let mut word = 0u64;
-                    for i in base..end {
-                        let v = view.get_f64(i);
-                        let dot = w[0] * v[0] + w[1] * v[1] + w[2] * v[2] + w[3] * v[3];
-                        let scale = dot * inv_half_w2;
-                        let r0 = v[0] - scale * w[0];
-                        if r0 >= 0.0 {
-                            word |= 1u64 << (i - base);
-                        }
-                    }
-                    *word_slot = word;
-                }
-                rep.cut = graph.calculate_cut_bits(&rep.bits);
+        };
+        if parallel && tasks.len() > 1 {
+            tasks.par_iter_mut().for_each(run_v2);
+        } else {
+            for task in &mut tasks {
+                run_v2(task);
             }
         }
     } else {
-        rep.cut = sel.best_cut;
+        let mut kflip_iters: Vec<std::slice::ChunksMut<'_, u8>> = scratches
+            .iter_mut()
+            .take(count)
+            .map(|sc| sc.k_flip[..n].chunks_mut(CHUNK_NODES))
+            .collect();
+        let mut tasks: Vec<BatchU8Task<'_>> = Vec::with_capacity(num_chunks);
+        for p_chunk in state.phases.chunks(CHUNK_NODES) {
+            let mut k_arr: [&mut [u8]; 8] = Default::default();
+            for l in 0..count {
+                k_arr[l] = kflip_iters[l].next().expect("kflip chunk");
+            }
+            tasks.push(BatchU8Task {
+                phases: p_chunk,
+                out: k_arr,
+            });
+        }
+        let run_v2 = |task: &mut BatchU8Task<'_>| {
+            for (local_i, node) in task.phases.iter().enumerate() {
+                let mut a0 = [0.0_f32; 8];
+                let mut a1 = [0.0_f32; 8];
+                let mut a2 = [0.0_f32; 8];
+                let mut a3 = [0.0_f32; 8];
+                node[0].store_array(&mut a0);
+                node[1].store_array(&mut a1);
+                node[2].store_array(&mut a2);
+                node[3].store_array(&mut a3);
+                for l in 0..count {
+                    let p = [
+                        f64::from(a0[l]),
+                        f64::from(a1[l]),
+                        f64::from(a2[l]),
+                        f64::from(a3[l]),
+                    ];
+                    task.out[l][local_i] = encode_plane_entry(p, v1s[l], v2s[l]);
+                }
+            }
+        };
+        if parallel && tasks.len() > 1 {
+            tasks.par_iter_mut().for_each(run_v2);
+        } else {
+            for task in &mut tasks {
+                run_v2(task);
+            }
+        }
     }
-    rep.cont_flipped = false;
+
+    let eval_e1 = |(l, sc): (usize, &S3AlignScratch)| -> ([i64; 64], Option<[f64; 4]>) {
+        let (cand_cuts, plane_normal) = if num_random_cuts <= 7 {
+            eval_fused_edges_u16(graph, &sc.plane_cand_u16[..n], v1s[l], v2s[l])
+        } else {
+            eval_fused_edges_u64(graph, &sc.cand_u64[..n], &sc.k_flip[..n], v1s[l], v2s[l])
+        };
+        (cand_cuts, normalize_plane_eval_normal(plane_normal))
+    };
+    let e1_results: Vec<([i64; 64], Option<[f64; 4]>)> = if parallel && count > 1 {
+        scratches[..count]
+            .par_iter()
+            .enumerate()
+            .map(eval_e1)
+            .collect()
+    } else {
+        scratches[..count].iter().enumerate().map(eval_e1).collect()
+    };
+
+    let mut eval_ns: [Option<[f64; 4]>; 8] = [None; 8];
+    let mut any_plane = false;
+    for (l, &(_, en)) in e1_results.iter().enumerate() {
+        eval_ns[l] = en;
+        if en.is_some() {
+            any_plane = true;
+        }
+    }
+
+    if any_plane {
+        let mut tmp_iters: Vec<std::slice::ChunksMut<'_, u64>> = scratches
+            .iter_mut()
+            .take(count)
+            .map(|sc| {
+                if sc.tmp_bits.len() < num_words {
+                    sc.tmp_bits.resize(num_words, 0);
+                }
+                sc.tmp_bits[..num_words].chunks_mut(CHUNK_WORDS)
+            })
+            .collect();
+        let mut tasks: Vec<BatchBitsTask<'_>> = Vec::with_capacity(num_chunks);
+        for p_chunk in state.phases.chunks(CHUNK_NODES) {
+            let mut t_arr: [&mut [u64]; 8] = Default::default();
+            for (l, iter) in tmp_iters.iter_mut().enumerate() {
+                t_arr[l] = iter.next().expect("tmp_bits chunk");
+            }
+            tasks.push(BatchBitsTask {
+                phases: p_chunk,
+                bits: t_arr,
+            });
+        }
+        let run_v3 = |task: &mut BatchBitsTask<'_>| {
+            let chunk_nodes = task.phases.len();
+            let chunk_words = task.bits[0].len();
+            for w in 0..chunk_words {
+                let base = w << 6;
+                let end = (base + 64).min(chunk_nodes);
+                let mut words = [0u64; 8];
+                for local_i in base..end {
+                    let node = &task.phases[local_i];
+                    let mut a0 = [0.0_f32; 8];
+                    let mut a1 = [0.0_f32; 8];
+                    let mut a2 = [0.0_f32; 8];
+                    let mut a3 = [0.0_f32; 8];
+                    node[0].store_array(&mut a0);
+                    node[1].store_array(&mut a1);
+                    node[2].store_array(&mut a2);
+                    node[3].store_array(&mut a3);
+                    let bit_pos = local_i - base;
+                    for (l, en_opt) in eval_ns.iter().take(count).enumerate() {
+                        if let Some(en) = en_opt {
+                            let dot = f64::from(a0[l]) * en[0]
+                                + f64::from(a1[l]) * en[1]
+                                + f64::from(a2[l]) * en[2]
+                                + f64::from(a3[l]) * en[3];
+                            if dot >= 0.0 {
+                                words[l] |= 1u64 << bit_pos;
+                            }
+                        }
+                    }
+                }
+                for (l, en_opt) in eval_ns.iter().take(count).enumerate() {
+                    if en_opt.is_some() {
+                        task.bits[l][w] = words[l];
+                    }
+                }
+            }
+        };
+        if parallel && tasks.len() > 1 {
+            tasks.par_iter_mut().for_each(run_v3);
+        } else {
+            for task in &mut tasks {
+                run_v3(task);
+            }
+        }
+    }
+
+    let eval_e2 = |(l, sc): (usize, &S3AlignScratch)| -> S3AlignSelection {
+        let (cand_cuts, eval_n_opt) = e1_results[l];
+        let e0_cut = cand_cuts[0];
+        let mut best_cut = e0_cut;
+        let mut best_normal = [1.0_f64, 0.0, 0.0, 0.0];
+        let mut need_householder = false;
+
+        if let Some(eval_n) = eval_n_opt {
+            let exact_plane_cut = graph.calculate_cut_bits(&sc.tmp_bits[..num_words]);
+            if exact_plane_cut > best_cut {
+                best_cut = exact_plane_cut;
+                best_normal = eval_n;
+                need_householder = true;
+            }
+        }
+
+        for (k, &nr) in sc.rand_normals[..k_fast].iter().enumerate() {
+            let c = cand_cuts[k + 1];
+            if c > best_cut {
+                best_cut = c;
+                best_normal = nr;
+                need_householder = true;
+            }
+        }
+
+        S3AlignSelection {
+            e0_cut,
+            best_cut,
+            best_normal,
+            need_householder,
+        }
+    };
+    let mut selections: Vec<S3AlignSelection> = if parallel && count > 1 {
+        scratches[..count]
+            .par_iter()
+            .enumerate()
+            .map(eval_e2)
+            .collect()
+    } else {
+        scratches[..count].iter().enumerate().map(eval_e2).collect()
+    };
+
+    if num_random_cuts > k_fast {
+        let mut offset = k_fast;
+        while offset < num_random_cuts {
+            let chunk_len = (num_random_cuts - offset).min(64);
+            let mut rand_refs: [&[[f64; 4]]; 8] = [&[]; 8];
+            let mut cand_iters: Vec<std::slice::ChunksMut<'_, u64>> = Vec::with_capacity(count);
+            for (l, sc) in scratches.iter_mut().take(count).enumerate() {
+                rand_refs[l] = &sc.rand_normals[offset..offset + chunk_len];
+                cand_iters.push(sc.cand_u64[..n].chunks_mut(CHUNK_NODES));
+            }
+            let mut tasks: Vec<BatchU64Task<'_>> = Vec::with_capacity(num_chunks);
+            for p_chunk in state.phases.chunks(CHUNK_NODES) {
+                let mut c_arr: [&mut [u64]; 8] = Default::default();
+                for l in 0..count {
+                    c_arr[l] = cand_iters[l].next().expect("tail cand chunk");
+                }
+                tasks.push(BatchU64Task {
+                    phases: p_chunk,
+                    out: c_arr,
+                });
+            }
+            let run_tail = |task: &mut BatchU64Task<'_>| {
+                for (local_i, node) in task.phases.iter().enumerate() {
+                    let mut a0 = [0.0_f32; 8];
+                    let mut a1 = [0.0_f32; 8];
+                    let mut a2 = [0.0_f32; 8];
+                    let mut a3 = [0.0_f32; 8];
+                    node[0].store_array(&mut a0);
+                    node[1].store_array(&mut a1);
+                    node[2].store_array(&mut a2);
+                    node[3].store_array(&mut a3);
+                    for l in 0..count {
+                        let v0 = f64::from(a0[l]);
+                        let v1 = f64::from(a1[l]);
+                        let v2 = f64::from(a2[l]);
+                        let v3 = f64::from(a3[l]);
+                        let mut mask = 0u64;
+                        for (k, nr) in rand_refs[l].iter().enumerate() {
+                            let dot = v0 * nr[0] + v1 * nr[1] + v2 * nr[2] + v3 * nr[3];
+                            if dot >= 0.0 {
+                                mask |= 1u64 << k;
+                            }
+                        }
+                        task.out[l][local_i] = mask;
+                    }
+                }
+            };
+            if parallel && tasks.len() > 1 {
+                tasks.par_iter_mut().for_each(run_tail);
+            } else {
+                for task in &mut tasks {
+                    run_tail(task);
+                }
+            }
+
+            let eval_tail = |(sc, sel): (&S3AlignScratch, &mut S3AlignSelection)| {
+                let mut chunk_cuts = [0i64; 64];
+                let cand_slice = &sc.cand_u64[..n];
+                for &(u, v, w) in graph.edges() {
+                    let mut rem = cand_slice[u as usize] ^ cand_slice[v as usize];
+                    if rem == 0 {
+                        continue;
+                    }
+                    let w64 = i64::from(w);
+                    while rem != 0 {
+                        let tz = rem.trailing_zeros() as usize;
+                        rem &= rem - 1;
+                        chunk_cuts[tz] += w64;
+                    }
+                }
+                for (k, &nr) in sc.rand_normals[offset..offset + chunk_len]
+                    .iter()
+                    .enumerate()
+                {
+                    let c = chunk_cuts[k];
+                    if c > sel.best_cut {
+                        sel.best_cut = c;
+                        sel.best_normal = nr;
+                        sel.need_householder = true;
+                    }
+                }
+            };
+            if parallel && count > 1 {
+                scratches[..count]
+                    .par_iter()
+                    .zip(selections.par_iter_mut())
+                    .for_each(eval_tail);
+            } else {
+                for pair in scratches[..count].iter().zip(selections.iter_mut()) {
+                    eval_tail(pair);
+                }
+            }
+            offset += chunk_len;
+        }
+    }
+
+    let mut ops: [Option<HouseholderOp>; 8] = [None; 8];
+    let mut any_rebinarize = false;
+    for (l, (rep, sel)) in rep_chunk.iter_mut().zip(selections.iter()).enumerate() {
+        if sel.need_householder {
+            match prepare_householder_op(sel.best_normal) {
+                HouseholderOp::Identity => {
+                    rep.cut = sel.e0_cut;
+                }
+                op => {
+                    ops[l] = Some(op);
+                    any_rebinarize = true;
+                }
+            }
+        } else {
+            rep.cut = sel.best_cut;
+        }
+    }
+
+    if any_rebinarize {
+        let mut bits_iters: Vec<std::slice::ChunksMut<'_, u64>> = rep_chunk
+            .iter_mut()
+            .map(|rep| rep.bits[..num_words].chunks_mut(CHUNK_WORDS))
+            .collect();
+        let mut tasks: Vec<BatchBitsTask<'_>> = Vec::with_capacity(num_chunks);
+        for p_chunk in state.phases.chunks(CHUNK_NODES) {
+            let mut b_arr: [&mut [u64]; 8] = Default::default();
+            for (l, iter) in bits_iters.iter_mut().enumerate() {
+                b_arr[l] = iter.next().expect("bits chunk");
+            }
+            tasks.push(BatchBitsTask {
+                phases: p_chunk,
+                bits: b_arr,
+            });
+        }
+        let run_v4 = |task: &mut BatchBitsTask<'_>| {
+            let chunk_nodes = task.phases.len();
+            let chunk_words = task.bits[0].len();
+            for w in 0..chunk_words {
+                let base = w << 6;
+                let end = (base + 64).min(chunk_nodes);
+                let mut words = [0u64; 8];
+                for local_i in base..end {
+                    let node = &task.phases[local_i];
+                    let mut a0 = [0.0_f32; 8];
+                    let mut a1 = [0.0_f32; 8];
+                    let mut a2 = [0.0_f32; 8];
+                    let mut a3 = [0.0_f32; 8];
+                    node[0].store_array(&mut a0);
+                    node[1].store_array(&mut a1);
+                    node[2].store_array(&mut a2);
+                    node[3].store_array(&mut a3);
+                    let bit_pos = local_i - base;
+                    for (l, op_opt) in ops.iter().take(count).enumerate() {
+                        match op_opt {
+                            Some(HouseholderOp::Negate) => {
+                                if -f64::from(a0[l]) >= 0.0 {
+                                    words[l] |= 1u64 << bit_pos;
+                                }
+                            }
+                            Some(HouseholderOp::Reflect { w: hw, inv_half_w2 }) => {
+                                let v0 = f64::from(a0[l]);
+                                let v1 = f64::from(a1[l]);
+                                let v2 = f64::from(a2[l]);
+                                let v3 = f64::from(a3[l]);
+                                let dot =
+                                    hw[0] * v0 + hw[1] * v1 + hw[2] * v2 + hw[3] * v3;
+                                let r0 = v0 - (dot * inv_half_w2) * hw[0];
+                                if r0 >= 0.0 {
+                                    words[l] |= 1u64 << bit_pos;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                for (l, op_opt) in ops.iter().take(count).enumerate() {
+                    if op_opt.is_some() {
+                        task.bits[l][w] = words[l];
+                    }
+                }
+            }
+        };
+        if parallel && tasks.len() > 1 {
+            tasks.par_iter_mut().for_each(run_v4);
+        } else {
+            for task in &mut tasks {
+                run_v4(task);
+            }
+        }
+
+        let eval_e3 = |(l, rep): (usize, &mut RgcxReplica<()>)| {
+            if ops[l].is_some() {
+                rep.cut = graph.calculate_cut_bits(&rep.bits);
+            }
+        };
+        if parallel && count > 1 {
+            rep_chunk.par_iter_mut().enumerate().for_each(eval_e3);
+        } else {
+            for pair in rep_chunk.iter_mut().enumerate() {
+                eval_e3(pair);
+            }
+        }
+    }
+
+    for rep in rep_chunk.iter_mut() {
+        rep.cont_flipped = false;
+    }
 }
 
 #[inline(always)]
@@ -2723,13 +3397,6 @@ fn run_s3_f32_w8_loop(
         (0..num_batches).map(make_batch).collect()
     };
 
-    let align_cap = if parallel {
-        effective_cores.min(r).max(1)
-    } else {
-        1
-    };
-    let align_pool = ScratchPool::new((0..align_cap).map(|_| S3AlignScratch::default()).collect());
-
     let mut best_cut_overall = i64::MIN;
     let mut best_bits_overall = vec![0u64; graph.num_words()];
     let mut dynamics_s = 0.0_f64;
@@ -2747,6 +3414,8 @@ fn run_s3_f32_w8_loop(
         let mut replicas: Vec<RgcxReplica<()>> = (0..r)
             .map(|_| RgcxReplica::new(vec![0u64; graph.num_words()], i64::MIN, ()))
             .collect();
+        let mut batch_scratches: Vec<S3AlignScratch> =
+            (0..r.min(8)).map(|_| S3AlignScratch::default()).collect();
 
         while sweep < cfg.sweeps {
             let step_len = if first_chunk {
@@ -2770,40 +3439,23 @@ fn run_s3_f32_w8_loop(
             dynamics_s += t0.elapsed().as_secs_f64();
 
             let t1 = Instant::now();
-            if parallel && r > 1 {
-                replicas.par_iter_mut().enumerate().for_each_init(
-                    || align_pool.checkout(S3AlignScratch::default),
-                    |scratch, (rep_idx, rep)| {
-                        let mut rng = ChaCha8Rng::seed_from_u64(derive_s3_fast_align_seed(
-                            cfg.seed, pass_idx, rep_idx,
-                        ));
-                        align_and_binarize_s3_f32_lane_ro(
-                            graph,
-                            &batches[rep_idx / 8],
-                            rep_idx % 8,
-                            rep,
-                            s3_rc,
-                            &mut rng,
-                            scratch,
-                        );
-                    },
-                );
-            } else {
-                let mut scratch = align_pool.checkout(S3AlignScratch::default);
-                for (rep_idx, rep) in replicas.iter_mut().enumerate() {
-                    let mut rng = ChaCha8Rng::seed_from_u64(derive_s3_fast_align_seed(
-                        cfg.seed, pass_idx, rep_idx,
-                    ));
-                    align_and_binarize_s3_f32_lane_ro(
-                        graph,
-                        &batches[rep_idx / 8],
-                        rep_idx % 8,
-                        rep,
-                        s3_rc,
-                        &mut rng,
-                        &mut scratch,
-                    );
+            for (b_idx, (batch, rep_chunk)) in
+                batches.iter().zip(replicas.chunks_mut(8)).enumerate()
+            {
+                let count = rep_chunk.len();
+                let mut seeds = [0u64; 8];
+                for (l, slot) in seeds.iter_mut().take(count).enumerate() {
+                    *slot = derive_s3_fast_align_seed(cfg.seed, pass_idx, b_idx * 8 + l);
                 }
+                align_and_binarize_s3_f32_batch_ro(
+                    graph,
+                    batch,
+                    rep_chunk,
+                    &seeds[..count],
+                    s3_rc,
+                    &mut batch_scratches[..count],
+                    parallel,
+                );
             }
             align_s += t1.elapsed().as_secs_f64();
 
@@ -2829,6 +3481,13 @@ fn run_s3_f32_w8_loop(
             rgcx_s,
         };
     }
+
+    let align_cap = if parallel {
+        effective_cores.min(r).max(1)
+    } else {
+        1
+    };
+    let align_pool = ScratchPool::new((0..align_cap).map(|_| S3AlignScratch::default()).collect());
 
     let num_words = graph.num_words();
     let mut replicas: Vec<RgcxReplica<S3ReplicaF32>> = if parallel && r > 1 {
@@ -2993,6 +3652,9 @@ pub fn solve_s3_f32_w8_with_color_graph(
     if cfg.replicas == 0 {
         return Err("replicas must be >= 1".to_string());
     }
+    if cfg.sweeps == 0 {
+        return Err("sweeps must be >= 1".to_string());
+    }
     if cfg.interval == 0 {
         return Err("interval must be >= 1".to_string());
     }
@@ -3051,6 +3713,9 @@ pub fn solve_s3_f32_w8(
 ) -> Result<S3FastResult, String> {
     if cfg.replicas == 0 {
         return Err("replicas must be >= 1".to_string());
+    }
+    if cfg.sweeps == 0 {
+        return Err("sweeps must be >= 1".to_string());
     }
     if cfg.interval == 0 {
         return Err("interval must be >= 1".to_string());
