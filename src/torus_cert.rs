@@ -289,11 +289,13 @@ impl Grid {
                 });
             }
         }
-        let defects = odd
-            .iter()
-            .enumerate()
-            .filter_map(|(face, &set)| set.then_some(face))
-            .collect();
+        let defect_count = odd.iter().filter(|&&set| set).count();
+        let mut defects = Vec::with_capacity(defect_count);
+        for (face, &set) in odd.iter().enumerate() {
+            if set {
+                defects.push(face);
+            }
+        }
         Some(Self {
             width,
             height,
@@ -312,7 +314,6 @@ impl Grid {
         let w = self.width;
         let h = self.height;
         let n = w * h;
-        let mut repaired = vec![false; self.edges.len()];
         if n > (u32::MAX as usize) / 4 {
             return Err(format!(
                 "torus vertex count {} exceeds warpblossom index limit",
@@ -343,7 +344,7 @@ impl Grid {
             } else {
                 None
             };
-            return Ok((repaired, warm_opt));
+            return Ok((vec![false; self.edges.len()], warm_opt));
         }
 
         let mut shifted_defects: Vec<NodeId> = Vec::with_capacity(self.defects.len());
@@ -360,21 +361,24 @@ impl Grid {
             shifted_defects.sort_unstable();
         }
 
-        let mut solver = WarpBlossomSolver::new(topo, WeightMode::UnitWeight, cfg)
-            .map_err(|e| format!("warpblossom init failed: {}", e))?;
-
-        let (sol, warm_opt) = if keep_warm_state && native_coords {
-            let (sol, warm) = solver
-                .solve_with_warm_state(&shifted_defects, None)
-                .map_err(|e| format!("warpblossom torus solve failed: {}", e))?;
-            (sol, Some(warm))
-        } else {
-            let sol = solver
-                .solve(&shifted_defects, None)
-                .map_err(|e| format!("warpblossom torus solve failed: {}", e))?;
-            (sol, None)
+        let (sol, warm_opt) = {
+            let mut solver = WarpBlossomSolver::new(topo, WeightMode::UnitWeight, cfg)
+                .map_err(|e| format!("warpblossom init failed: {}", e))?;
+            if keep_warm_state && native_coords {
+                let (sol, warm) = solver
+                    .solve_with_warm_state(&shifted_defects, None)
+                    .map_err(|e| format!("warpblossom torus solve failed: {}", e))?;
+                (sol, Some(warm))
+            } else {
+                let sol = solver
+                    .solve(&shifted_defects, None)
+                    .map_err(|e| format!("warpblossom torus solve failed: {}", e))?;
+                (sol, None)
+            }
         };
+        drop(shifted_defects);
 
+        let mut repaired = vec![false; self.edges.len()];
         for pair in &sol.pairs {
             let u_s = pair.u.index();
             let v_s = pair
@@ -414,13 +418,16 @@ impl Grid {
                 }
             }
         }
+        let sol_total_weight = sol.total_weight;
+        let sol_dual_objective_2x = sol.dual_objective_2x;
+        drop(sol);
 
         let repair_cost = repaired.iter().filter(|&&b| b).count();
         let expected_dual = i64::try_from(repair_cost)
             .ok()
             .and_then(|len| len.checked_mul(2))
             .ok_or_else(|| "matching repair size overflow".to_string())?;
-        if repair_cost as u64 != sol.total_weight || sol.dual_objective_2x != expected_dual {
+        if repair_cost as u64 != sol_total_weight || sol_dual_objective_2x != expected_dual {
             return Err("matching cost differs from the solver dual bound".into());
         }
         Ok((repaired, warm_opt))
@@ -452,6 +459,7 @@ impl Grid {
         if face_parity.contains(&true) {
             return Err("matching failed a face parity check".into());
         }
+        drop(face_parity);
         let horizontal = (0..self.width).fold(false, |parity, x| parity ^ cut_edges[2 * x]);
         let vertical = (0..self.height).fold(false, |parity, y| {
             parity ^ cut_edges[2 * y * self.width + 1]
@@ -530,7 +538,12 @@ pub fn certify_torus_graph_with_options(
                 rng.random_range(0..grid.height),
             )
         };
-        let want_warm = keep_warm_state && index == 0;
+        drop(std::mem::take(&mut last_repair));
+        let want_warm = keep_warm_state
+            && index == 0
+            && attempts == 1
+            && grid.width >= 4
+            && grid.height >= 4;
         let (repair, warm_opt) = grid.minimum_repair(shift, threads, want_warm)?;
         let (attempt, witness) = grid.candidate(&repair, graph.edges())?;
         let upper = grid.positive - attempt.matching_cost as i64;
@@ -540,18 +553,20 @@ pub fn certify_torus_graph_with_options(
         result.upper_bound = upper;
         last_winding = attempt.winding;
         last_repair = repair;
-        if index == 0 {
-            last_warm = warm_opt;
-        } else {
-            last_warm = None;
-        }
         result.attempts.push(attempt);
         if result.first_witness.is_none() && witness.is_some() {
             result.first_feasible_try = Some(index + 1);
             result.first_witness = witness;
+            drop(warm_opt);
+            last_warm = None;
             if stop_on_first {
                 break;
             }
+        } else if result.first_witness.is_none() {
+            last_warm = warm_opt;
+        } else {
+            drop(warm_opt);
+            last_warm = None;
         }
     }
 
@@ -662,5 +677,107 @@ mod tests {
         let g = Graph::from_edges_and_fields(n, edges, fields).unwrap();
         assert!(detect_signed_torus_dimensions(&g).is_none());
         assert!(certify_torus_graph(&g, 1, 0, true).unwrap().is_none());
+    }
+
+    #[test]
+    fn certify_torus_graph_with_options_warm_state_consistency_across_attempts() {
+        use crate::kw_window::solve_kw_from_repair_with_warm;
+
+        let mut saw_direct_single = false;
+        let mut saw_nonzero_single = false;
+        let mut saw_multi_found = false;
+        let mut saw_multi_unfound = false;
+
+        for seed in 1u64..=64 {
+            let (n, edges) = generate_torus_edges(TorusDim::D2, 16, seed).unwrap();
+            let g = Graph::from_edges(n, edges).unwrap();
+
+            let (d1_nowarm, _r1_nowarm, w1_nowarm) =
+                certify_torus_graph_with_options(&g, 1, seed, true, 1, false)
+                    .unwrap()
+                    .unwrap();
+            assert!(w1_nowarm.is_none());
+
+            let (d1, r1, w1) = certify_torus_graph_with_options(&g, 1, seed, true, 1, true)
+                .unwrap()
+                .unwrap();
+            assert_eq!(d1.upper_bound, d1_nowarm.upper_bound);
+            if d1.first_witness.is_some() {
+                assert!(w1.is_none());
+                assert!(!r1.winding[0] && !r1.winding[1]);
+                saw_direct_single = true;
+            } else {
+                assert!(w1.is_some());
+                assert!(r1.winding[0] || r1.winding[1]);
+                let kw_warm = solve_kw_from_repair_with_warm(&g, &r1, w1, 4, 1).unwrap();
+                let kw_cold = solve_kw_from_repair_with_warm(&g, &r1, None, 4, 1).unwrap();
+                assert_eq!(kw_warm.upper_bound, d1.upper_bound);
+                assert_eq!(kw_warm.init_cut, kw_cold.init_cut);
+                assert_eq!(kw_warm.best_cut, g.calculate_cut_bits(&kw_warm.best_bits));
+                assert!(kw_warm.best_cut <= d1.upper_bound);
+                if !kw_warm.window_records.is_empty() && !kw_cold.window_records.is_empty() {
+                    assert_eq!(
+                        kw_warm.window_records[0].cut_after,
+                        kw_cold.window_records[0].cut_after
+                    );
+                    assert_eq!(
+                        kw_warm.window_records[0].repair_cost,
+                        kw_cold.window_records[0].repair_cost
+                    );
+                }
+                saw_nonzero_single = true;
+            }
+
+            let (dm, rm, wm) = certify_torus_graph_with_options(&g, 4, seed, true, 1, true)
+                .unwrap()
+                .unwrap();
+            assert!(wm.is_none());
+            assert_eq!(dm.upper_bound, d1.upper_bound);
+            if dm.first_witness.is_some() {
+                saw_multi_found = true;
+            } else {
+                assert_eq!(dm.attempts.len(), 4);
+                let kw_multi = solve_kw_from_repair_with_warm(&g, &rm, wm, 4, 1).unwrap();
+                assert_eq!(kw_multi.upper_bound, dm.upper_bound);
+                assert_eq!(kw_multi.best_cut, g.calculate_cut_bits(&kw_multi.best_bits));
+                assert!(kw_multi.best_cut >= kw_multi.init_cut);
+                assert!(kw_multi.best_cut <= dm.upper_bound);
+                saw_multi_unfound = true;
+            }
+
+            let (dm_all, _rm_all, wm_all) =
+                certify_torus_graph_with_options(&g, 3, seed, false, 1, true)
+                    .unwrap()
+                    .unwrap();
+            assert!(wm_all.is_none());
+            assert_eq!(dm_all.attempts.len(), 3);
+            assert_eq!(dm_all.upper_bound, d1.upper_bound);
+
+            if saw_direct_single && saw_nonzero_single && saw_multi_found && saw_multi_unfound {
+                break;
+            }
+        }
+
+        assert!(saw_direct_single);
+        assert!(saw_nonzero_single);
+        assert!(saw_multi_found);
+        assert!(saw_multi_unfound);
+
+        let (n, edges) = generate_torus_edges(TorusDim::D2, 4, 1).unwrap();
+        let g = Graph::from_edges(n, edges).unwrap();
+        assert!(certify_torus_graph_with_options(&g, 0, 1, true, 1, true).is_err());
+
+        let mut saw_small_nonzero = false;
+        for signs in [0u32, 1, 0x15555, 0x295e, 0x37a94, 0x3ffff] {
+            let g3 = small_torus_graph(signs);
+            let (d3, _r3, w3) = certify_torus_graph_with_options(&g3, 1, 0, true, 1, true)
+                .unwrap()
+                .unwrap();
+            assert!(w3.is_none());
+            if d3.first_witness.is_none() {
+                saw_small_nonzero = true;
+            }
+        }
+        assert!(saw_small_nonzero);
     }
 }

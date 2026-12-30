@@ -688,7 +688,7 @@ fn run() -> Result<(), String> {
                         let kw = solve_kw_from_repair_with_warm(
                             &graph,
                             &repair,
-                            torus_warm.as_ref(),
+                            torus_warm,
                             kw_windows,
                             n_cores,
                         )?;

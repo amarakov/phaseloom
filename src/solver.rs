@@ -2268,7 +2268,7 @@ pub fn run_solve_batch(
                 let kw = solve_kw_from_repair_with_warm(
                     &graph,
                     &repair,
-                    torus_warm.as_ref(),
+                    torus_warm,
                     config.kw_windows,
                     cert_threads,
                 )?;
