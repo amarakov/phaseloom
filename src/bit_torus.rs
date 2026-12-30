@@ -121,6 +121,16 @@ fn push_varint_u32(out: &mut Vec<u8>, mut v: u32) {
     }
 }
 
+#[inline]
+fn varint_u32_len(mut v: u32) -> usize {
+    let mut len = 1usize;
+    while v >= 0x80 {
+        v >>= 7;
+        len += 1;
+    }
+    len
+}
+
 fn encode_dual_cert_bytes(
     width: u32,
     height: u32,
@@ -137,7 +147,30 @@ fn encode_dual_cert_bytes(
             n
         ));
     }
-    let mut out = Vec::with_capacity(28 + n + blossom_duals.len() * 32);
+    let n_blossoms = u32::try_from(blossom_duals.len())
+        .map_err(|_| "blossom count exceeds u32".to_string())?;
+    let mut total_bytes = 32usize;
+    for &y in node_duals_2x {
+        if y < 0 {
+            return Err(format!("negative node dual {} in certificate", y));
+        }
+        total_bytes = total_bytes
+            .checked_add(varint_u32_len(y as u32))
+            .ok_or_else(|| "dual certificate size overflow".to_string())?;
+    }
+    for b in blossom_duals {
+        let member_count = u32::try_from(b.member_nodes.len())
+            .map_err(|_| "blossom member count exceeds u32".to_string())?;
+        let entry_bytes = (member_count as usize)
+            .checked_mul(4)
+            .and_then(|m| m.checked_add(12))
+            .ok_or_else(|| "dual certificate size overflow".to_string())?;
+        total_bytes = total_bytes
+            .checked_add(entry_bytes)
+            .ok_or_else(|| "dual certificate size overflow".to_string())?;
+    }
+
+    let mut out = Vec::with_capacity(total_bytes);
     out.extend_from_slice(DUAL_CERT_MAGIC);
     out.extend_from_slice(&width.to_le_bytes());
     out.extend_from_slice(&height.to_le_bytes());
@@ -145,14 +178,9 @@ fn encode_dual_cert_bytes(
     out.extend_from_slice(&dual_objective_2x.to_le_bytes());
 
     for &y in node_duals_2x {
-        if y < 0 {
-            return Err(format!("negative node dual {} in certificate", y));
-        }
         push_varint_u32(&mut out, y as u32);
     }
 
-    let n_blossoms = u32::try_from(blossom_duals.len())
-        .map_err(|_| "blossom count exceeds u32".to_string())?;
     out.extend_from_slice(&n_blossoms.to_le_bytes());
 
     let mut id_map: HashMap<u32, u32> = HashMap::with_capacity(blossom_duals.len());
@@ -168,8 +196,7 @@ fn encode_dual_cert_bytes(
                 .get(&b.parent.0)
                 .ok_or_else(|| format!("missing parent blossom id {}", b.parent.0))?
         };
-        let member_count = u32::try_from(b.member_nodes.len())
-            .map_err(|_| "blossom member count exceeds u32".to_string())?;
+        let member_count = b.member_nodes.len() as u32;
         out.extend_from_slice(&parent_dense.to_le_bytes());
         out.extend_from_slice(&b.z_2x.to_le_bytes());
         out.extend_from_slice(&member_count.to_le_bytes());
@@ -178,6 +205,8 @@ fn encode_dual_cert_bytes(
         }
     }
 
+    debug_assert_eq!(out.len(), total_bytes);
+    debug_assert_eq!(out.capacity(), total_bytes);
     Ok(out)
 }
 
@@ -282,7 +311,23 @@ impl BitPackedTorus {
     pub fn odd_face_defects(&self) -> Vec<NodeId> {
         let w = self.width as usize;
         let h = self.height as usize;
-        let mut defects = Vec::with_capacity((w * h) / 2 + 16);
+        let mut count = 0usize;
+        for y in 0..h {
+            let row = y * w;
+            let next_row = if y + 1 == h { 0 } else { row + w };
+            for x in 0..w {
+                let nx = if x + 1 == w { 0 } else { x + 1 };
+                let u = row + x;
+                let parity = get_bit(&self.j_h, u)
+                    ^ get_bit(&self.j_h, next_row + x)
+                    ^ get_bit(&self.j_v, u)
+                    ^ get_bit(&self.j_v, row + nx);
+                if parity {
+                    count += 1;
+                }
+            }
+        }
+        let mut defects = Vec::with_capacity(count);
         for y in 0..h {
             let row = y * w;
             let next_row = if y + 1 == h { 0 } else { row + w };
@@ -298,6 +343,8 @@ impl BitPackedTorus {
                 }
             }
         }
+        debug_assert_eq!(defects.len(), count);
+        debug_assert_eq!(defects.capacity(), count);
         defects
     }
 
@@ -378,19 +425,21 @@ impl BitPackedTorus {
         spins
     }
 
-    fn build_kw_window_defects(
+    fn build_kw_window_defects_into(
         &self,
         spins: &[u64],
         ax: usize,
         ay: usize,
-    ) -> (Vec<NodeId>, Vec<u64>) {
+        prefer_cut_eff_h: &mut [u64],
+    ) -> Vec<NodeId> {
         let w = self.width as usize;
         let h = self.height as usize;
         let iw = w - 2;
         let ih = h - 2;
         let dw = iw + 1;
         let dh = ih + 1;
-        let mut prefer_cut_eff_h = vec![0u64; (dw * ih).div_ceil(64)];
+        debug_assert_eq!(prefer_cut_eff_h.len(), (dw * ih).div_ceil(64));
+        prefer_cut_eff_h.fill(0);
         let mut face_odd = vec![0u64; (dw * dh).div_ceil(64)];
 
         for iy in 0..ih {
@@ -409,7 +458,7 @@ impl BitPackedTorus {
                     pref ^= get_bit(spins, row_base + tx_right);
                 }
                 if pref {
-                    set_bit(&mut prefer_cut_eff_h, row_h + gx, true);
+                    set_bit(prefer_cut_eff_h, row_h + gx, true);
                     toggle_bit(&mut face_odd, row_h + gx);
                     toggle_bit(&mut face_odd, next_row_h + gx);
                 }
@@ -439,21 +488,25 @@ impl BitPackedTorus {
         }
 
         let num_faces = dw * dh;
-        let mut defects = Vec::with_capacity(num_faces / 2 + 16);
+        if let Some(last) = face_odd.last_mut() {
+            *last &= last_word_mask(num_faces);
+        }
+        let defect_count: usize = face_odd.iter().map(|w| w.count_ones() as usize).sum();
+        let mut defects = Vec::with_capacity(defect_count);
         for (wi, &word) in face_odd.iter().enumerate() {
             let mut rem = word;
             let base = wi << 6;
             while rem != 0 {
                 let tz = rem.trailing_zeros() as usize;
                 let f = base + tz;
-                if f < num_faces {
-                    defects.push(NodeId(f as u32));
-                }
+                defects.push(NodeId(f as u32));
                 rem &= rem - 1;
             }
         }
+        debug_assert_eq!(defects.len(), defect_count);
+        debug_assert_eq!(defects.capacity(), defect_count);
         assert_eq!(defects.len() % 2, 0);
-        (defects, prefer_cut_eff_h)
+        defects
     }
 
     pub fn certify_kw(
@@ -486,46 +539,30 @@ impl BitPackedTorus {
             ..SolverConfig::default()
         };
 
-        let (sol, mut torus_warm, dual_cert_bytes) = {
+        let (sol, mut torus_warm, dual_cert) = {
             let mut solver = WarpBlossomSolver::new(torus_topo, WeightMode::UnitWeight, cfg)
                 .map_err(|e| format!("warpblossom torus init failed: {}", e))?;
             if kw_windows > 0 && self.width >= 4 && self.height >= 4 {
                 let (sol, warm) = solver
                     .solve_with_warm_state(&defects, None)
                     .map_err(|e| format!("warpblossom torus solve failed: {}", e))?;
-                let dc = if keep_dual_cert {
-                    Some(encode_dual_cert_bytes(
-                        self.width,
-                        self.height,
-                        odd_faces as u32,
-                        sol.dual_objective_2x as u64,
-                        warm.node_duals_2x(),
-                        warm.blossom_duals(),
-                    )?)
-                } else {
-                    None
-                };
-                (sol, Some(warm), dc)
+                drop(solver);
+                (sol, Some(warm), None)
             } else if keep_dual_cert {
                 let (sol, cert) = solver
                     .solve_with_certificate(&defects, None)
                     .map_err(|e| format!("warpblossom torus cert solve failed: {}", e))?;
-                let dc = encode_dual_cert_bytes(
-                    self.width,
-                    self.height,
-                    odd_faces as u32,
-                    cert.dual_objective_2x as u64,
-                    &cert.node_duals_2x,
-                    &cert.blossom_duals,
-                )?;
-                (sol, None, Some(dc))
+                drop(solver);
+                (sol, None, Some(cert))
             } else {
                 let sol = solver
                     .solve(&defects, None)
                     .map_err(|e| format!("warpblossom torus solve failed: {}", e))?;
+                drop(solver);
                 (sol, None, None)
             }
         };
+        drop(defects);
 
         let mut repaired_h = vec![0u64; n_words];
         let mut repaired_v = vec![0u64; n_words];
@@ -568,6 +605,9 @@ impl BitPackedTorus {
                 }
             }
         }
+        let matching_cost = sol.total_weight;
+        let sol_dual_objective_2x = sol.dual_objective_2x;
+        drop(sol);
 
         let mut repaired_count = 0u64;
         for &word in &repaired_h {
@@ -580,7 +620,7 @@ impl BitPackedTorus {
             .ok()
             .and_then(|c| c.checked_mul(2))
             .ok_or_else(|| "matching repair size overflow".to_string())?;
-        if repaired_count != sol.total_weight || sol.dual_objective_2x != expected_dual_2x {
+        if repaired_count != matching_cost || sol_dual_objective_2x != expected_dual_2x {
             return Err("torus repair count differs from solver dual bound".to_string());
         }
 
@@ -595,7 +635,6 @@ impl BitPackedTorus {
         }
         let winding = [wind_h, wind_v];
         let direct = !wind_h && !wind_v;
-        let matching_cost = sol.total_weight;
         let upper_bound_u = p - (matching_cost as i64);
 
         let mut spins = self.project_seam_spins_compact(&repaired_h, &repaired_v, w / 2, h / 2);
@@ -615,6 +654,35 @@ impl BitPackedTorus {
                 init_cut, upper_bound_u
             ));
         }
+
+        let dual_cert_bytes = if keep_dual_cert {
+            if let Some(cert) = dual_cert {
+                let dc = encode_dual_cert_bytes(
+                    self.width,
+                    self.height,
+                    odd_faces as u32,
+                    cert.dual_objective_2x as u64,
+                    &cert.node_duals_2x,
+                    &cert.blossom_duals,
+                )?;
+                drop(cert);
+                Some(dc)
+            } else if let Some(ref warm) = torus_warm {
+                Some(encode_dual_cert_bytes(
+                    self.width,
+                    self.height,
+                    odd_faces as u32,
+                    sol_dual_objective_2x as u64,
+                    warm.node_duals_2x(),
+                    warm.blossom_duals(),
+                )?)
+            } else {
+                None
+            }
+        } else {
+            drop(dual_cert);
+            None
+        };
         let cert_s = t_cert.elapsed().as_secs_f64();
 
         if direct || init_cut == upper_bound_u || kw_windows == 0 || self.width < 4 || self.height < 4 {
@@ -655,12 +723,14 @@ impl BitPackedTorus {
         let mut cur_warm: WarmState = torus_warm
             .take()
             .ok_or_else(|| "missing torus warm state for kw window".to_string())?;
+        let mut prefer_cut_eff_h = vec![0u64; (dw * ih).div_ceil(64)];
         let mut cur_cut = init_cut;
         let mut windows_used = 0usize;
 
         for win_idx in 0..kw_windows {
             let (ax, ay) = kw_window_anchor(w, h, win_idx);
-            let (win_defects, prefer_cut_eff_h) = self.build_kw_window_defects(&spins, ax, ay);
+            let win_defects =
+                self.build_kw_window_defects_into(&spins, ax, ay, &mut prefer_cut_eff_h);
             let placement = WindowPlacement::from_kw_anchor(
                 self.width,
                 self.height,
@@ -670,9 +740,9 @@ impl BitPackedTorus {
             let (win_sol, next_warm) = kw_solver
                 .re_solve_window(&cur_warm, placement, &win_defects, None)
                 .map_err(|e| format!("warpblossom kw window {} failed: {}", win_idx, e))?;
+            drop(win_defects);
             cur_warm = next_warm;
 
-            let mut repaired_h = vec![0u64; (dw * ih).div_ceil(64)];
             for pair in &win_sol.pairs {
                 let f1 = pair.u.index();
                 let f2 = pair
@@ -683,24 +753,24 @@ impl BitPackedTorus {
                 let mut y = f1 / dw;
                 let y2 = f2 / dw;
                 while y < y2 {
-                    toggle_bit(&mut repaired_h, y * dw + x2);
+                    toggle_bit(&mut prefer_cut_eff_h, y * dw + x2);
                     y += 1;
                 }
                 while y > y2 {
                     y -= 1;
-                    toggle_bit(&mut repaired_h, y * dw + x2);
+                    toggle_bit(&mut prefer_cut_eff_h, y * dw + x2);
                 }
             }
+            drop(win_sol);
 
             for iy in 0..ih {
                 let ty = (ay + 2 + iy) % h;
                 let row_base = ty * w;
                 let row_h = iy * dw;
-                let mut cur = get_bit(&prefer_cut_eff_h, row_h) ^ get_bit(&repaired_h, row_h);
+                let mut cur = get_bit(&prefer_cut_eff_h, row_h);
                 set_bit(&mut spins, row_base + (ax + 2) % w, cur);
                 for ix in 1..iw {
-                    cur ^=
-                        get_bit(&prefer_cut_eff_h, row_h + ix) ^ get_bit(&repaired_h, row_h + ix);
+                    cur ^= get_bit(&prefer_cut_eff_h, row_h + ix);
                     set_bit(&mut spins, row_base + (ax + 2 + ix) % w, cur);
                 }
             }
@@ -728,6 +798,8 @@ impl BitPackedTorus {
             }
         }
         drop(cur_warm);
+        drop(kw_solver);
+        drop(prefer_cut_eff_h);
         let kw_s = t_kw.elapsed().as_secs_f64();
 
         Ok(BitTorusCertResult {
@@ -891,5 +963,64 @@ mod tests {
             assert_eq!(r1.witness_cut, torus.cut_bits(&r1.spins));
             assert_eq!(r4.witness_cut, torus.cut_bits(&r4.spins));
         }
+    }
+
+    #[test]
+    fn bit_torus_certify_kw_parity_threads_keep_dual_and_exact_capacities() {
+        let mut saw_direct = false;
+        let mut saw_multi_window = false;
+        for &(w, h, seed) in &[
+            (32u32, 32u32, 1u64),
+            (32u32, 32u32, 3u64),
+            (32u32, 32u32, 5u64),
+            (32u32, 32u32, 6u64),
+            (40u32, 20u32, 11u64),
+        ] {
+            let torus = BitPackedTorus::generate_pm1(w, h, seed).unwrap();
+            let defects = torus.odd_face_defects();
+            assert_eq!(defects.len(), defects.capacity());
+
+            let r1_dual = torus.certify_kw(6, 1, true).unwrap();
+            let r1_nodual = torus.certify_kw(6, 1, false).unwrap();
+            let r1_kw0_dual = torus.certify_kw(0, 1, true).unwrap();
+            let r2_dual = torus.certify_kw(6, 2, true).unwrap();
+            let r4_nodual = torus.certify_kw(6, 4, false).unwrap();
+
+            assert!(r1_nodual.dual_cert_bytes.is_none());
+            assert!(r4_nodual.dual_cert_bytes.is_none());
+
+            let dc1 = r1_dual.dual_cert_bytes.as_ref().unwrap();
+            let dc0 = r1_kw0_dual.dual_cert_bytes.as_ref().unwrap();
+            let dc2 = r2_dual.dual_cert_bytes.as_ref().unwrap();
+            assert_eq!(dc1.len(), dc1.capacity());
+            assert_eq!(dc0.len(), dc0.capacity());
+            assert_eq!(dc2.len(), dc2.capacity());
+            assert_eq!(dc1, dc0);
+
+            assert_eq!(r1_dual.spins, r1_nodual.spins);
+            assert_eq!(r1_dual.witness_cut, r1_nodual.witness_cut);
+            assert_eq!(r1_dual.windows_used, r1_nodual.windows_used);
+
+            for r in [&r1_dual, &r1_nodual, &r1_kw0_dual, &r2_dual, &r4_nodual] {
+                assert_eq!(r.positive_edges_p, r1_dual.positive_edges_p);
+                assert_eq!(r.odd_faces, defects.len());
+                assert_eq!(r.matching_cost, r1_dual.matching_cost);
+                assert_eq!(r.upper_bound_u, r1_dual.upper_bound_u);
+                assert_eq!(r.witness_cut, torus.cut_bits(&r.spins));
+                assert!(r.witness_cut >= r.init_cut);
+                assert!(r.witness_cut <= r.upper_bound_u);
+                assert_eq!(r.certified_optimal, r.witness_cut == r.upper_bound_u);
+            }
+            assert_eq!(r1_kw0_dual.windows_used, 0);
+
+            if r1_dual.certified_direct {
+                saw_direct = true;
+            }
+            if r1_dual.windows_used >= 2 {
+                saw_multi_window = true;
+            }
+        }
+        assert!(saw_direct);
+        assert!(saw_multi_window);
     }
 }
