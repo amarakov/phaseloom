@@ -459,6 +459,7 @@ impl Grid {
         if face_parity.contains(&true) {
             return Err("matching failed a face parity check".into());
         }
+        drop(face_parity);
         let horizontal = (0..self.width).fold(false, |parity, x| parity ^ cut_edges[2 * x]);
         let vertical = (0..self.height).fold(false, |parity, y| {
             parity ^ cut_edges[2 * y * self.width + 1]
@@ -538,7 +539,11 @@ pub fn certify_torus_graph_with_options(
             )
         };
         drop(std::mem::take(&mut last_repair));
-        let want_warm = keep_warm_state && index == 0 && attempts == 1;
+        let want_warm = keep_warm_state
+            && index == 0
+            && attempts == 1
+            && grid.width >= 4
+            && grid.height >= 4;
         let (repair, warm_opt) = grid.minimum_repair(shift, threads, want_warm)?;
         let (attempt, witness) = grid.candidate(&repair, graph.edges())?;
         let upper = grid.positive - attempt.matching_cost as i64;
@@ -761,5 +766,18 @@ mod tests {
         let (n, edges) = generate_torus_edges(TorusDim::D2, 4, 1).unwrap();
         let g = Graph::from_edges(n, edges).unwrap();
         assert!(certify_torus_graph_with_options(&g, 0, 1, true, 1, true).is_err());
+
+        let mut saw_small_nonzero = false;
+        for signs in [0u32, 1, 0x15555, 0x295e, 0x37a94, 0x3ffff] {
+            let g3 = small_torus_graph(signs);
+            let (d3, _r3, w3) = certify_torus_graph_with_options(&g3, 1, 0, true, 1, true)
+                .unwrap()
+                .unwrap();
+            assert!(w3.is_none());
+            if d3.first_witness.is_none() {
+                saw_small_nonzero = true;
+            }
+        }
+        assert!(saw_small_nonzero);
     }
 }

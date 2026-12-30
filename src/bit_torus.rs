@@ -206,7 +206,6 @@ fn encode_dual_cert_bytes(
     }
 
     debug_assert_eq!(out.len(), total_bytes);
-    debug_assert_eq!(out.capacity(), total_bytes);
     Ok(out)
 }
 
@@ -344,7 +343,6 @@ impl BitPackedTorus {
             }
         }
         debug_assert_eq!(defects.len(), count);
-        debug_assert_eq!(defects.capacity(), count);
         defects
     }
 
@@ -504,7 +502,6 @@ impl BitPackedTorus {
             }
         }
         debug_assert_eq!(defects.len(), defect_count);
-        debug_assert_eq!(defects.capacity(), defect_count);
         assert_eq!(defects.len() % 2, 0);
         defects
     }
@@ -978,7 +975,10 @@ mod tests {
         ] {
             let torus = BitPackedTorus::generate_pm1(w, h, seed).unwrap();
             let defects = torus.odd_face_defects();
-            assert_eq!(defects.len(), defects.capacity());
+            assert_eq!(
+                defects.capacity(),
+                Vec::<NodeId>::with_capacity(defects.len()).capacity()
+            );
 
             let r1_dual = torus.certify_kw(6, 1, true).unwrap();
             let r1_nodual = torus.certify_kw(6, 1, false).unwrap();
@@ -992,9 +992,18 @@ mod tests {
             let dc1 = r1_dual.dual_cert_bytes.as_ref().unwrap();
             let dc0 = r1_kw0_dual.dual_cert_bytes.as_ref().unwrap();
             let dc2 = r2_dual.dual_cert_bytes.as_ref().unwrap();
-            assert_eq!(dc1.len(), dc1.capacity());
-            assert_eq!(dc0.len(), dc0.capacity());
-            assert_eq!(dc2.len(), dc2.capacity());
+            assert_eq!(
+                dc1.capacity(),
+                Vec::<u8>::with_capacity(dc1.len()).capacity()
+            );
+            assert_eq!(
+                dc0.capacity(),
+                Vec::<u8>::with_capacity(dc0.len()).capacity()
+            );
+            assert_eq!(
+                dc2.capacity(),
+                Vec::<u8>::with_capacity(dc2.len()).capacity()
+            );
             assert_eq!(dc1, dc0);
 
             assert_eq!(r1_dual.spins, r1_nodual.spins);
@@ -1022,5 +1031,87 @@ mod tests {
         }
         assert!(saw_direct);
         assert!(saw_multi_window);
+    }
+
+    #[test]
+    fn bit_torus_zero_defect_and_dual_cert_varint_edge_cases() {
+        let all_pos = BitPackedTorus {
+            width: 4,
+            height: 4,
+            j_h: vec![0xFFFFu64],
+            j_v: vec![0xFFFFu64],
+        };
+        let empty_defects = all_pos.odd_face_defects();
+        assert!(empty_defects.is_empty());
+        assert_eq!(
+            empty_defects.capacity(),
+            Vec::<NodeId>::with_capacity(0).capacity()
+        );
+        let r_kw = all_pos.certify_kw(6, 1, true).unwrap();
+        let r_kw0 = all_pos.certify_kw(0, 1, true).unwrap();
+        assert_eq!(r_kw.odd_faces, 0);
+        assert_eq!(r_kw.matching_cost, 0);
+        assert_eq!(r_kw.positive_edges_p, 32);
+        assert_eq!(r_kw.upper_bound_u, 32);
+        assert_eq!(r_kw.witness_cut, 32);
+        assert!(r_kw.certified_direct);
+        assert!(r_kw.certified_optimal);
+        assert_eq!(r_kw.windows_used, 0);
+        let dc_kw = r_kw.dual_cert_bytes.as_ref().unwrap();
+        let dc_kw0 = r_kw0.dual_cert_bytes.as_ref().unwrap();
+        assert_eq!(dc_kw, dc_kw0);
+        assert_eq!(dc_kw.len(), 32 + 16);
+
+        let nonzero_wind_zero_defect = BitPackedTorus {
+            width: 4,
+            height: 4,
+            j_h: vec![(1u64 << 0) | (1u64 << 4) | (1u64 << 8) | (1u64 << 12)],
+            j_v: vec![0u64],
+        };
+        assert!(nonzero_wind_zero_defect.odd_face_defects().is_empty());
+        let r_wind = nonzero_wind_zero_defect.certify_kw(4, 1, true).unwrap();
+        assert_eq!(r_wind.odd_faces, 0);
+        assert_eq!(r_wind.matching_cost, 0);
+        assert_eq!(r_wind.upper_bound_u, 4);
+        assert_eq!(r_wind.winding, [true, false]);
+        assert!(!r_wind.certified_direct);
+        assert_eq!(r_wind.witness_cut, nonzero_wind_zero_defect.cut_bits(&r_wind.spins));
+        assert!(r_wind.witness_cut <= r_wind.upper_bound_u);
+        assert!(r_wind.dual_cert_bytes.is_some());
+
+        for &v in &[
+            0u32,
+            1,
+            127,
+            128,
+            16383,
+            16384,
+            (1u32 << 21) - 1,
+            1u32 << 21,
+            (1u32 << 28) - 1,
+            1u32 << 28,
+            u32::MAX,
+        ] {
+            let mut buf = Vec::new();
+            push_varint_u32(&mut buf, v);
+            assert_eq!(buf.len(), varint_u32_len(v));
+        }
+
+        let err_len = encode_dual_cert_bytes(4, 4, 0, 0, &[0i32; 15], &[]);
+        assert!(err_len.is_err());
+
+        let mut neg_duals = vec![0i32; 16];
+        neg_duals[7] = -2;
+        let err_neg = encode_dual_cert_bytes(4, 4, 0, 0, &neg_duals, &[]);
+        assert!(err_neg.is_err());
+
+        let bad_blossom = BlossomDualEntry {
+            blossom_id: warpblossom::BlossomId(10),
+            z_2x: 2,
+            parent: warpblossom::BlossomId(99),
+            member_nodes: vec![NodeId(0), NodeId(1), NodeId(2)],
+        };
+        let err_parent = encode_dual_cert_bytes(4, 4, 0, 0, &[0i32; 16], &[bad_blossom]);
+        assert!(err_parent.is_err());
     }
 }

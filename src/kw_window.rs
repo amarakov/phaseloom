@@ -512,6 +512,7 @@ pub fn solve_kw_from_repair_with_warm(
     for win_idx in 0..kw_windows {
         let (ax, ay) = kw_window_anchor(w, h, win_idx);
         let tw = Instant::now();
+        let cold_serial_win0 = win_idx == 0 && cur_warm.is_none() && threads <= 1;
         let (res, next_warm) = grid.solve_window_with_warm(
             graph,
             &cur_spins,
@@ -537,6 +538,11 @@ pub fn solve_kw_from_repair_with_warm(
         cur_spins = res.spins;
         if cur_cut == u {
             break;
+        }
+        if cold_serial_win0 && win_idx + 1 < kw_windows {
+            drop(solver);
+            solver = WarpBlossomSolver::new(topo, WeightMode::UnitWeight, cfg)
+                .map_err(|e| format!("warpblossom kw solver reinit failed: {}", e))?;
         }
     }
     drop(cur_warm);
@@ -573,7 +579,7 @@ pub fn solve_kw_certified_torus(
     kw_windows: usize,
 ) -> Result<Option<KwSolveResult>, String> {
     let threads = rayon::current_num_threads().max(1);
-    let Some((_dec, repair, torus_warm)) = certify_torus_graph_with_options(
+    let Some((_, repair, torus_warm)) = certify_torus_graph_with_options(
         graph,
         certify_attempts,
         seed,
@@ -739,6 +745,8 @@ mod tests {
     #[test]
     fn solve_kw_from_repair_with_warm_ownership_multi_window_parity() {
         let mut tested_multi_window = 0usize;
+        let mut tested_cold_serial_multi_window = 0usize;
+        let mut tested_mt_warm = 0usize;
         for &(side, base_seed) in &[(16usize, 3000u64), (24usize, 4000u64)] {
             for offset in 0..32u64 {
                 let seed = base_seed + offset;
@@ -761,16 +769,21 @@ mod tests {
                 let warm_res =
                     solve_kw_from_repair_with_warm(&g, &repair, torus_warm, 6, 1).unwrap();
                 let cold_res = solve_kw_from_repair_with_warm(&g, &repair, None, 6, 1).unwrap();
-                let mt_res = solve_kw_from_repair_with_warm(&g, &repair, None, 6, 2).unwrap();
+                let mt_cold_res = solve_kw_from_repair_with_warm(&g, &repair, None, 6, 2).unwrap();
 
                 assert_eq!(warm_res.upper_bound, dec.upper_bound);
                 assert_eq!(warm_res.init_cut, cold_res.init_cut);
                 assert_eq!(warm_res.best_cut, g.calculate_cut_bits(&warm_res.best_bits));
                 assert_eq!(cold_res.best_cut, g.calculate_cut_bits(&cold_res.best_bits));
-                assert_eq!(mt_res.best_cut, g.calculate_cut_bits(&mt_res.best_bits));
+                assert_eq!(
+                    mt_cold_res.best_cut,
+                    g.calculate_cut_bits(&mt_cold_res.best_bits)
+                );
                 assert!(warm_res.best_cut >= warm_res.init_cut);
                 assert!(warm_res.best_cut <= dec.upper_bound);
-                assert!(mt_res.best_cut <= dec.upper_bound);
+                assert!(cold_res.best_cut >= cold_res.init_cut);
+                assert!(cold_res.best_cut <= dec.upper_bound);
+                assert!(mt_cold_res.best_cut <= dec.upper_bound);
                 assert_eq!(
                     warm_res.certified_optimal,
                     warm_res.best_cut == dec.upper_bound
@@ -799,6 +812,54 @@ mod tests {
                     prev = rec.cut_after;
                 }
                 assert_eq!(prev, warm_res.best_cut);
+
+                let mut prev_cold = cold_res.init_cut;
+                for rec in &cold_res.window_records {
+                    assert_eq!(rec.cut_before, prev_cold);
+                    assert!(rec.cut_after >= rec.cut_before);
+                    assert!(rec.cut_after <= dec.upper_bound);
+                    prev_cold = rec.cut_after;
+                }
+                assert_eq!(prev_cold, cold_res.best_cut);
+
+                if cold_res.windows_run >= 2 {
+                    tested_cold_serial_multi_window += 1;
+                }
+
+                let (dec_mt, repair_mt, torus_warm_mt) =
+                    certify_torus_graph_with_options(&g, 1, seed, true, 2, true)
+                        .unwrap()
+                        .unwrap();
+                assert_eq!(dec_mt.upper_bound, dec.upper_bound);
+                if dec_mt.first_witness.is_none() {
+                    assert!(torus_warm_mt.is_some());
+                    let mt_warm_res =
+                        solve_kw_from_repair_with_warm(&g, &repair_mt, torus_warm_mt, 6, 2)
+                            .unwrap();
+                    let mt_ref_cold =
+                        solve_kw_from_repair_with_warm(&g, &repair_mt, None, 6, 2).unwrap();
+                    assert_eq!(mt_warm_res.upper_bound, dec_mt.upper_bound);
+                    assert_eq!(mt_warm_res.init_cut, mt_ref_cold.init_cut);
+                    assert_eq!(
+                        mt_warm_res.best_cut,
+                        g.calculate_cut_bits(&mt_warm_res.best_bits)
+                    );
+                    assert!(mt_warm_res.best_cut >= mt_warm_res.init_cut);
+                    assert!(mt_warm_res.best_cut <= dec_mt.upper_bound);
+                    if !mt_warm_res.window_records.is_empty()
+                        && !mt_ref_cold.window_records.is_empty()
+                    {
+                        assert_eq!(
+                            mt_warm_res.window_records[0].cut_after,
+                            mt_ref_cold.window_records[0].cut_after
+                        );
+                        assert_eq!(
+                            mt_warm_res.window_records[0].repair_cost,
+                            mt_ref_cold.window_records[0].repair_cost
+                        );
+                    }
+                    tested_mt_warm += 1;
+                }
 
                 if warm_res.windows_run >= 2 {
                     tested_multi_window += 1;
@@ -832,12 +893,17 @@ mod tests {
                         spins = wres.spins;
                     }
                     drop(cur_warm);
-                    if tested_multi_window >= 2 {
+                    if tested_multi_window >= 2
+                        && tested_cold_serial_multi_window >= 2
+                        && tested_mt_warm >= 2
+                    {
                         break;
                     }
                 }
             }
         }
         assert!(tested_multi_window >= 2);
+        assert!(tested_cold_serial_multi_window >= 2);
+        assert!(tested_mt_warm >= 2);
     }
 }
