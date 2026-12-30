@@ -227,6 +227,13 @@ impl<R: Read> HashingBufReader<R> {
     }
 }
 
+#[inline]
+fn reserve_blossom_members(b_members: &mut Vec<u32>, member_count: usize) -> Result<(), String> {
+    b_members
+        .try_reserve(member_count)
+        .map_err(|e| format!("failed to grow blossom member table: {}", e))
+}
+
 fn parse_dual_cert_reader<R: Read>(
     reader: R,
     file_len: u64,
@@ -358,7 +365,7 @@ fn parse_dual_cert_reader<R: Read>(
         .try_reserve_exact(expected_total_members)
         .map_err(|e| format!("failed to allocate blossom member table: {}", e))?;
 
-    for _ in 0..num_blossoms {
+    for bi in 0..num_blossoms {
         let parent = r.read_u32_le()?;
         let z_2x = r.read_u32_le()?;
         let member_count = r.read_u32_le()? as usize;
@@ -372,7 +379,10 @@ fn parse_dual_cert_reader<R: Read>(
             ));
         }
         let rem_member_bytes = r.remaining_bound();
-        if (member_count as u64) > rem_member_bytes / 4 {
+        let min_future_bytes = ((num_blossoms - 1 - bi) as u64) * 24;
+        if rem_member_bytes < min_future_bytes
+            || (member_count as u64) > (rem_member_bytes - min_future_bytes) / 4
+        {
             return Err(format!(
                 "blossom member count {} exceeds remaining byte capacity ({} bytes)",
                 member_count, rem_member_bytes
@@ -384,12 +394,7 @@ fn parse_dual_cert_reader<R: Read>(
                 member_count, expected_num_defects
             ));
         }
-        let rem_cap = b_members.capacity() - b_members.len();
-        if member_count > rem_cap {
-            b_members
-                .try_reserve(member_count - rem_cap)
-                .map_err(|e| format!("failed to grow blossom member table: {}", e))?;
-        }
+        reserve_blossom_members(&mut b_members, member_count)?;
         for _ in 0..member_count {
             b_members.push(r.read_u32_le()?);
         }
@@ -1416,6 +1421,9 @@ mod tests {
             &valid_hash,
         )
         .unwrap();
+        assert_eq!(valid_cert.b_members.len(), 15);
+        assert_eq!(valid_cert.b_members.capacity(), 15);
+        assert_eq!(valid_cert.b_member_offsets, vec![0, 3, 10, 15]);
         assert_eq!(
             verify_edmonds_dual(w, h, defects.len(), defect_idx.clone(), valid_cert).unwrap(),
             4
@@ -1662,6 +1670,44 @@ mod tests {
             "unexpected err: {}",
             err_mc
         );
+
+        let mut steal_future_budget = Vec::new();
+        steal_future_budget.extend_from_slice(DUAL_CERT_MAGIC);
+        steal_future_budget.extend_from_slice(&w.to_le_bytes());
+        steal_future_budget.extend_from_slice(&h.to_le_bytes());
+        steal_future_budget.extend_from_slice(&(defects.len() as u32).to_le_bytes());
+        steal_future_budget.extend_from_slice(&4u64.to_le_bytes());
+        steal_future_budget.resize(28 + n, 0u8);
+        steal_future_budget.extend_from_slice(&2u32.to_le_bytes());
+        steal_future_budget.extend_from_slice(&NONE_U32.to_le_bytes());
+        steal_future_budget.extend_from_slice(&2u32.to_le_bytes());
+        steal_future_budget.extend_from_slice(&7u32.to_le_bytes());
+        for _ in 0..9 {
+            steal_future_budget.extend_from_slice(&defects[0].to_le_bytes());
+        }
+        let err_steal = parse_dual_cert_reader(
+            Cursor::new(&steal_future_budget),
+            steal_future_budget.len() as u64,
+            w,
+            h,
+            &defect_idx,
+            defects.len(),
+            &sha256_hex(&steal_future_budget),
+        )
+        .err()
+        .expect("blossom 0 claiming bytes needed by blossom 1 must fail immediately");
+        assert!(
+            err_steal.contains("exceeds remaining byte capacity"),
+            "unexpected err: {}",
+            err_steal
+        );
+
+        let mut grow_buf: Vec<u32> = Vec::with_capacity(5);
+        grow_buf.extend_from_slice(&[10, 20]);
+        assert_eq!(grow_buf.capacity() - grow_buf.len(), 3);
+        reserve_blossom_members(&mut grow_buf, 5).unwrap();
+        assert!(grow_buf.capacity() >= 7);
+        assert!(reserve_blossom_members(&mut grow_buf, usize::MAX).is_err());
     }
 
     #[test]
@@ -1722,6 +1768,9 @@ mod tests {
             &sha256_hex(&valid_bytes),
         )
         .unwrap();
+        assert_eq!(valid_cert.b_members.len(), 13);
+        assert_eq!(valid_cert.b_members.capacity(), 13);
+        assert_eq!(valid_cert.b_member_offsets, vec![0, 3, 6, 13]);
         assert_eq!(
             verify_edmonds_dual(w, h, defects.len(), defect_idx.clone(), valid_cert).unwrap(),
             4
