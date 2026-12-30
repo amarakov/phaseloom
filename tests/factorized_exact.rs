@@ -1829,3 +1829,413 @@ fn factorized_fixed_transverse_potential_eliminates_equatorial_null_space() {
         final_mean_q0
     );
 }
+
+#[test]
+fn lazy_f32_shadows_not_allocated_for_sa_or_exact_f64() {
+    let model = build_random_factorized(36, 4, 6, 0.75, 0.4, 9101);
+    assert!(model.f32_ready());
+    assert!(!model.f32_shadows_initialized());
+
+    let cloned = model.clone();
+    assert!(!cloned.f32_shadows_initialized());
+
+    for cores in [1usize, 2] {
+        let cfg_sa = FactorizedSolveConfig {
+            kernel: FactorizedKernel::Sa,
+            replicas: 4,
+            sweeps: 16,
+            warmup: 8,
+            interval: 8,
+            quench: true,
+            seed: 11,
+            cores,
+            ..Default::default()
+        };
+        let r_sa = solve_factorized(&model, &cfg_sa).expect("SA solve");
+        assert!(!r_sa.f32_simd_used);
+        assert!(!model.f32_shadows_initialized());
+    }
+
+    for kernel in [FactorizedKernel::S1, FactorizedKernel::S3] {
+        let cfg_f64 = FactorizedSolveConfig {
+            kernel,
+            replicas: 4,
+            sweeps: 16,
+            warmup: 8,
+            interval: 8,
+            quench: false,
+            seed: 12,
+            cores: 2,
+            exact_f64: true,
+            ..Default::default()
+        };
+        let r_f64 = solve_factorized(&model, &cfg_f64).expect("exact f64 solve");
+        assert!(!r_f64.f32_simd_used);
+        assert!(!model.f32_shadows_initialized());
+    }
+
+    let cfg_zero_sw = FactorizedSolveConfig {
+        kernel: FactorizedKernel::S1,
+        replicas: 4,
+        sweeps: 0,
+        warmup: 0,
+        interval: 8,
+        seed: 13,
+        cores: 1,
+        exact_f64: false,
+        ..Default::default()
+    };
+    let r_zero = solve_factorized(&model, &cfg_zero_sw).expect("zero-sweep solve");
+    assert!(r_zero.f32_simd_used);
+    assert!(!model.f32_shadows_initialized());
+
+    let cfg_f32 = FactorizedSolveConfig {
+        kernel: FactorizedKernel::S1,
+        replicas: 4,
+        sweeps: 16,
+        warmup: 8,
+        interval: 8,
+        seed: 14,
+        cores: 2,
+        exact_f64: false,
+        ..Default::default()
+    };
+    let r_f32 = solve_factorized(&model, &cfg_f32).expect("f32 W8 solve");
+    assert!(r_f32.f32_simd_used);
+    assert!(model.f32_shadows_initialized());
+    assert!(!cloned.f32_shadows_initialized());
+
+    let non_f32_model = FactorizedIsing::new(
+        2,
+        2,
+        vec![0, 1, 2],
+        vec![0, 1],
+        vec![1e13, 1.0],
+        vec![0.0, 0.0],
+        1.0,
+        Vec::new(),
+        Vec::new(),
+    )
+    .expect("valid large-value model");
+    assert!(!non_f32_model.f32_ready());
+    assert!(!non_f32_model.f32_shadows_initialized());
+    let r_fallback = solve_factorized(&non_f32_model, &cfg_f32).expect("fallback f64 solve");
+    assert!(!r_fallback.f32_simd_used);
+    assert!(!non_f32_model.f32_shadows_initialized());
+}
+
+#[test]
+fn f32_w8_rgcx_quench_and_partial_batch_matrix_exact_and_deterministic() {
+    let model = build_random_factorized(42, 5, 6, 0.85, 0.45, 9202);
+    assert!(model.f32_ready());
+
+    for kernel in [FactorizedKernel::S1, FactorizedKernel::S3] {
+        for no_rgcx in [false, true] {
+            for quench in [false, true] {
+                for replicas in [1usize, 3, 7, 9, 13] {
+                    let cfg1 = FactorizedSolveConfig {
+                        kernel,
+                        replicas,
+                        sweeps: 24,
+                        warmup: 8,
+                        interval: 8,
+                        quench,
+                        no_rgcx,
+                        pair_schedule: PairSchedule::Butterfly2,
+                        seed: 313,
+                        cores: 1,
+                        exact_f64: false,
+                        ..Default::default()
+                    };
+                    let mut cfg4 = cfg1.clone();
+                    cfg4.cores = 4;
+
+                    let r1 = solve_factorized(&model, &cfg1).expect("cores=1 solve");
+                    let r4 = solve_factorized(&model, &cfg4).expect("cores=4 solve");
+
+                    assert!(r1.f32_simd_used);
+                    assert!(r4.f32_simd_used);
+                    assert_eq!(r1.rgcx_enabled, !no_rgcx && replicas >= 2);
+                    assert_eq!(r1.best_x, r4.best_x);
+                    assert!((r1.best_energy - r4.best_energy).abs() < 1e-12);
+                    assert_eq!(r1.rgcx_stats, r4.rgcx_stats);
+                    assert_eq!(r1.quench_flips, r4.quench_flips);
+
+                    let exact = model.eval_binary_breakdown(&r1.best_x);
+                    assert!((r1.best_energy - exact.total).abs() < 1e-10);
+                    assert!((r1.best_data_energy - exact.data).abs() < 1e-10);
+                    assert!((r1.best_reg_energy - exact.reg).abs() < 1e-10);
+                    assert!((r1.best_linear_energy - exact.linear).abs() < 1e-10);
+                }
+            }
+        }
+
+        let cfg_timed_no_rgcx = FactorizedSolveConfig {
+            kernel,
+            replicas: 10,
+            sweeps: 24,
+            warmup: 8,
+            interval: 8,
+            quench: true,
+            no_rgcx: true,
+            time_limit_s: Some(60.0),
+            seed: 414,
+            cores: 2,
+            exact_f64: false,
+            ..Default::default()
+        };
+        let r_timed = solve_factorized(&model, &cfg_timed_no_rgcx).expect("timed no_rgcx solve");
+        assert!(r_timed.f32_simd_used);
+        assert!(!r_timed.rgcx_enabled);
+        assert_eq!(r_timed.sweeps_executed, 24);
+        assert!((r_timed.best_energy - model.eval_binary(&r_timed.best_x)).abs() < 1e-10);
+
+        let cfg_all_1 = FactorizedSolveConfig {
+            kernel,
+            replicas: 10,
+            sweeps: 24,
+            warmup: 8,
+            interval: 8,
+            quench: true,
+            no_rgcx: false,
+            pair_schedule: PairSchedule::All,
+            seed: 515,
+            cores: 1,
+            exact_f64: false,
+            ..Default::default()
+        };
+        let mut cfg_all_4 = cfg_all_1.clone();
+        cfg_all_4.cores = 4;
+        let r_all_1 = solve_factorized(&model, &cfg_all_1).expect("PairSchedule::All cores=1");
+        let r_all_4 = solve_factorized(&model, &cfg_all_4).expect("PairSchedule::All cores=4");
+        assert_eq!(r_all_1.best_x, r_all_4.best_x);
+        assert_eq!(r_all_1.rgcx_stats, r_all_4.rgcx_stats);
+        assert!((r_all_1.best_energy - model.eval_binary(&r_all_1.best_x)).abs() < 1e-10);
+    }
+}
+
+#[test]
+fn partial_batch_active_lanes_s1_and_s3_exact_field_and_lazy_chunk_parity() {
+    let model = build_random_factorized(40, 5, 6, 0.85, 0.5, 9303);
+    let n = model.num_vars();
+    let m = model.num_meas();
+    let alpha = 22.0_f64.to_radians();
+
+    for active in [1usize, 3, 5] {
+        let mut rng = ChaCha8Rng::seed_from_u64(9303 + active as u64);
+        let u_init: Vec<Vec<[f64; 2]>> = (0..active)
+            .map(|_| {
+                (0..n)
+                    .map(|_| {
+                        let ang = rng.random_range(0.0_f64..(2.0 * std::f64::consts::PI));
+                        let (s, c) = ang.sin_cos();
+                        [c, s]
+                    })
+                    .collect()
+            })
+            .collect();
+        let u_refs: Vec<&[[f64; 2]]> = u_init.iter().map(|v| v.as_slice()).collect();
+
+        let mut b_single = FactorizedBatchS1F32::new(n, m, active, 7001 + active as u64);
+        let mut b_chunked = FactorizedBatchS1F32::new(n, m, active, 7001 + active as u64);
+        b_single.pack_from_slices(&model, &u_refs);
+        b_chunked.pack_from_slices(&model, &u_refs);
+
+        let ray_all: Vec<Vec<[f64; 2]>> = u_init
+            .iter()
+            .map(|u| model.compute_ray_residual_s1(u))
+            .collect();
+        for i in 0..n {
+            let f_simd = b_single.local_field_lanes(&model, i);
+            for l in 0..active {
+                let f_ex = model.local_field_fixed_s1(&u_init[l], &ray_all[l], i);
+                let scale = f_ex[0].abs().max(f_ex[1].abs()).max(1.0);
+                for (c, &ex_c) in f_ex.iter().enumerate() {
+                    assert!((f64::from(f_simd[l][c]) - ex_c).abs() < 1e-4 * scale);
+                }
+            }
+        }
+
+        let e0: Vec<f64> = u_init
+            .iter()
+            .map(|u| model.eval_fixed_potential_s1(u))
+            .collect();
+        b_single.step_sweeps(&model, 16, alpha);
+        b_chunked.step_sweeps(&model, 8, alpha);
+        b_chunked.step_sweeps(&model, 8, alpha);
+
+        let mut out_single = vec![vec![[0.0_f64; 2]; n]; active];
+        let mut out_chunked = vec![vec![[0.0_f64; 2]; n]; active];
+        {
+            let mut refs_s: Vec<&mut [[f64; 2]]> =
+                out_single.iter_mut().map(|v| v.as_mut_slice()).collect();
+            let mut refs_c: Vec<&mut [[f64; 2]]> =
+                out_chunked.iter_mut().map(|v| v.as_mut_slice()).collect();
+            b_single.unpack_into_slices(&mut refs_s);
+            b_chunked.unpack_into_slices(&mut refs_c);
+        }
+        assert_eq!(out_single, out_chunked);
+        for l in 0..active {
+            for u in &out_single[l] {
+                assert!((u[0].hypot(u[1]) - 1.0).abs() < 1e-5);
+            }
+            assert!(model.eval_fixed_potential_s1(&out_single[l]) <= e0[l] + 1e-3);
+        }
+
+        let q_init: Vec<Vec<[f64; 4]>> = (0..active)
+            .map(|_| {
+                (0..n)
+                    .map(|_| {
+                        let v: [f64; 4] = [
+                            StandardNormal.sample(&mut rng),
+                            StandardNormal.sample(&mut rng),
+                            StandardNormal.sample(&mut rng),
+                            StandardNormal.sample(&mut rng),
+                        ];
+                        let inv = 1.0 / (v[0] * v[0] + v[1] * v[1] + v[2] * v[2] + v[3] * v[3]).sqrt();
+                        [v[0] * inv, v[1] * inv, v[2] * inv, v[3] * inv]
+                    })
+                    .collect()
+            })
+            .collect();
+        let q_refs: Vec<&[[f64; 4]]> = q_init.iter().map(|v| v.as_slice()).collect();
+
+        let mut b3_single = FactorizedBatchS3F32::new(n, m, active, 8001 + active as u64);
+        let mut b3_chunked = FactorizedBatchS3F32::new(n, m, active, 8001 + active as u64);
+        b3_single.pack_from_slices(&model, &q_refs);
+        b3_chunked.pack_from_slices(&model, &q_refs);
+
+        let ray3_all: Vec<Vec<[f64; 4]>> = q_init
+            .iter()
+            .map(|q| model.compute_ray_residual_s3(q))
+            .collect();
+        for i in 0..n {
+            let f_simd = b3_single.local_field_lanes(&model, i);
+            for l in 0..active {
+                let f_ex = model.local_field_fixed_s3(&q_init[l], &ray3_all[l], i);
+                let scale = f_ex.iter().map(|v| v.abs()).fold(1.0_f64, f64::max);
+                for (c, &ex_c) in f_ex.iter().enumerate() {
+                    assert!((f64::from(f_simd[l][c]) - ex_c).abs() < 1e-4 * scale);
+                }
+            }
+        }
+
+        let e3_0: Vec<f64> = q_init
+            .iter()
+            .map(|q| model.eval_fixed_potential_s3(q))
+            .collect();
+        b3_single.step_sweeps(&model, 16, alpha);
+        b3_chunked.step_sweeps(&model, 8, alpha);
+        b3_chunked.step_sweeps(&model, 8, alpha);
+
+        let mut out3_single = vec![vec![[0.0_f64; 4]; n]; active];
+        let mut out3_chunked = vec![vec![[0.0_f64; 4]; n]; active];
+        {
+            let mut refs_s: Vec<&mut [[f64; 4]]> =
+                out3_single.iter_mut().map(|v| v.as_mut_slice()).collect();
+            let mut refs_c: Vec<&mut [[f64; 4]]> =
+                out3_chunked.iter_mut().map(|v| v.as_mut_slice()).collect();
+            b3_single.unpack_into_slices(&mut refs_s);
+            b3_chunked.unpack_into_slices(&mut refs_c);
+        }
+        assert_eq!(out3_single, out3_chunked);
+        for l in 0..active {
+            for q in &out3_single[l] {
+                let nrm = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
+                assert!((nrm - 1.0).abs() < 1e-5);
+            }
+            assert!(model.eval_fixed_potential_s3(&out3_single[l]) <= e3_0[l] + 1e-3);
+        }
+    }
+}
+
+#[test]
+fn inplace_csc_and_reg_coalescing_edge_cases() {
+    let empty_model = FactorizedIsing::new(
+        0,
+        0,
+        vec![0],
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        1.0,
+        Vec::new(),
+        Vec::new(),
+    )
+    .expect("empty model");
+    assert_eq!(empty_model.num_vars(), 0);
+    assert_eq!(empty_model.num_meas(), 0);
+    assert_eq!(empty_model.nnz(), 0);
+
+    let model = FactorizedIsing::new(
+        5,
+        6,
+        vec![0, 0, 2, 5, 5, 8, 10],
+        vec![1, 3, 2, 2, 0, 4, 1, 4, 0, 3],
+        vec![0.5, 1.2, 0.7, -0.7, 0.0, 0.4, 0.9, 0.6, 0.3, 0.8],
+        vec![0.5, -0.2, 1.1, 0.4, 0.9],
+        0.9,
+        vec![
+            (4, 1, 0.3),
+            (1, 4, -0.3),
+            (5, 2, 0.4),
+            (2, 5, 0.25),
+            (0, 5, 0.15),
+            (5, 3, 0.2),
+            (1, 3, 0.1),
+        ],
+        vec![0.1, -0.2, 0.3, -0.4, 0.5, -0.1],
+    )
+    .expect("edge-case coalesced model");
+
+    assert_eq!(model.col_offsets(), &[0, 0, 2, 2, 2, 4, 6]);
+    assert_eq!(model.row_idx(), &[1, 3, 1, 4, 0, 3]);
+    assert_eq!(model.reg_edges().len(), 4);
+
+    let explicit = model.to_explicit_ising_qubo();
+    for mask in 0u8..64u8 {
+        let x: Vec<u8> = (0..6).map(|k| (mask >> k) & 1).collect();
+        let e_mf = model.eval_binary(&x);
+        let e_ex = explicit.eval_binary(&x);
+        assert!((e_mf - e_ex).abs() < 1e-10);
+    }
+}
+
+#[test]
+fn swap_quench_large_n_bounded_candidates_and_mixed_signs_exact() {
+    let n = 600usize;
+    let col_offsets: Vec<u32> = (0..=(n as u32)).collect();
+    let row_idx = vec![0u32; n];
+    let mut values = vec![1.0_f64; n];
+    for v in values.iter_mut().skip(n / 2) {
+        *v = -1.0;
+    }
+    let mu = 100.0_f64;
+    let b = vec![0.0_f64];
+    let mut reg_edges = Vec::new();
+    for i in 0..10 {
+        reg_edges.push(((2 * i) as u32, (n / 2 + 2 * i) as u32, 0.5));
+        reg_edges.push(((2 * i + 1) as u32, (2 * i) as u32, 0.25));
+    }
+    let mut linear = vec![0.1_f64; n];
+    for k in 0..12 {
+        linear[k] = -3.0;
+        linear[n / 2 + k] = -3.0;
+    }
+    let model = FactorizedIsing::new(1, n, col_offsets, row_idx, values, b, mu, reg_edges, linear)
+        .expect("valid 600-var mixed-sign model");
+
+    let mut x = vec![0u8; n];
+    let mut res = model.compute_scalar_residual(&x);
+    let e_before = model.eval_binary(&x);
+    for i in 0..n {
+        assert!(model.single_flip_delta(&x, &res, i) > 4900.0);
+    }
+    let (e_after, flips) = model.quench_binary(&mut x, &mut res, 16);
+    assert!(flips >= 24);
+    assert!(e_after < e_before - 50.0);
+    assert!((e_after - model.eval_binary(&x)).abs() < 1e-9);
+    let fresh_res = model.compute_scalar_residual(&x);
+    assert!((res[0] - fresh_res[0]).abs() < 1e-10);
+    assert!(res[0].abs() < 1e-10);
+}
