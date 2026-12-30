@@ -1,4 +1,4 @@
-# phaseloom v0.5.1
+# phaseloom v0.6.0
 
 | Component | Module | Mechanism |
 | --- | --- | --- |
