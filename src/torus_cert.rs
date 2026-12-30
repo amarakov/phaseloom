@@ -1,6 +1,6 @@
 use crate::bit_torus::{
     check_zero_face_parity_xor, cut_bits_packed, get_bit, odd_face_defects_packed,
-    project_seam_spins_packed, set_bit, toggle_bit, verify_spins_match_cut_xor,
+    project_seam_spins_packed, toggle_bit, verify_spins_match_cut_xor,
 };
 use crate::graph::{Adjacency, Graph, INDEX_MASK_U32, SIGN_BIT_U32};
 use rand::{Rng, SeedableRng};
@@ -69,7 +69,7 @@ pub fn project_mwpm_seam_spins(
 ) -> Vec<u64> {
     let w = repair.width;
     let h = repair.height;
-    let n = w * h;
+    let n = w.checked_mul(h).expect("torus dimensions overflow usize");
     let n_words = n.div_ceil(64);
     assert_eq!(repair.prefer_cut_h.len(), n_words);
     assert_eq!(repair.prefer_cut_v.len(), n_words);
@@ -211,14 +211,13 @@ impl Grid {
                 let u = row + x;
                 let right = row + if x + 1 == width { 0 } else { x + 1 };
                 let down = next_row + x;
-                if lookup_prefer_cut(&adj4[u], right)? {
-                    set_bit(&mut prefer_cut_h, u, true);
-                    positive += 1;
-                }
-                if lookup_prefer_cut(&adj4[u], down)? {
-                    set_bit(&mut prefer_cut_v, u, true);
-                    positive += 1;
-                }
+                let h_pos = lookup_prefer_cut(&adj4[u], right)?;
+                let v_pos = lookup_prefer_cut(&adj4[u], down)?;
+                let word_idx = u >> 6;
+                let shift = u & 63;
+                prefer_cut_h[word_idx] |= u64::from(h_pos) << shift;
+                prefer_cut_v[word_idx] |= u64::from(v_pos) << shift;
+                positive += i64::from(h_pos) + i64::from(v_pos);
             }
         }
         let defects = odd_face_defects_packed(width, height, &prefer_cut_h, &prefer_cut_v);
@@ -518,8 +517,10 @@ pub fn certify_torus_graph_with_dims(
                 rng.random_range(0..grid.height),
             )
         };
-        drop(std::mem::take(&mut last_repaired_h));
-        drop(std::mem::take(&mut last_repaired_v));
+        if !result.has_direct_witness {
+            drop(std::mem::take(&mut last_repaired_h));
+            drop(std::mem::take(&mut last_repaired_v));
+        }
         let want_warm = keep_warm_state
             && index == 0
             && attempts == 1
@@ -532,10 +533,14 @@ pub fn certify_torus_graph_with_dims(
             return Err("matching upper bound changed across attempts".into());
         }
         result.upper_bound = upper;
-        last_winding = attempt.winding;
-        last_repaired_h = repair_bits.h;
-        last_repaired_v = repair_bits.v;
         let found_witness = attempt.cut.is_some();
+        if !result.has_direct_witness {
+            last_winding = attempt.winding;
+            last_repaired_h = repair_bits.h;
+            last_repaired_v = repair_bits.v;
+        } else {
+            drop(repair_bits);
+        }
         result.attempts.push(attempt);
         if !result.has_direct_witness && found_witness {
             result.first_feasible_try = Some(index + 1);
@@ -758,13 +763,21 @@ mod tests {
                 saw_multi_unfound = true;
             }
 
-            let (dm_all, _rm_all, wm_all) =
+            let (dm_all, rm_all, wm_all) =
                 certify_torus_graph_with_options(&g, 3, seed, false, 1, true)
                     .unwrap()
                     .unwrap();
             assert!(wm_all.is_none());
             assert_eq!(dm_all.attempts.len(), 3);
             assert_eq!(dm_all.upper_bound, d1.upper_bound);
+            assert_eq!(
+                dm_all.has_direct_witness,
+                !rm_all.winding[0] && !rm_all.winding[1]
+            );
+            if dm_all.has_direct_witness {
+                let bits = project_mwpm_seam_spins(&rm_all, 0, 0);
+                assert_eq!(g.calculate_cut_bits(&bits), dm_all.upper_bound);
+            }
 
             if saw_direct_single && saw_nonzero_single && saw_multi_found && saw_multi_unfound {
                 break;
@@ -792,5 +805,97 @@ mod tests {
             }
         }
         assert!(saw_small_nonzero);
+    }
+
+    #[test]
+    fn certify_multi_attempt_no_stop_preserves_first_direct_witness_over_later_nonzero_winding() {
+        let mut saw_earlier_direct_then_later_nonzero = false;
+        for seed in 1u64..=128 {
+            let (n, edges) = generate_torus_edges(TorusDim::D2, 16, seed).unwrap();
+            let g = Graph::from_edges(n, edges).unwrap();
+            let (dec, repair, warm) =
+                certify_torus_graph_with_options(&g, 6, seed, false, 1, true)
+                    .unwrap()
+                    .unwrap();
+            assert!(warm.is_none());
+            assert_eq!(dec.attempts.len(), 6);
+            assert_eq!(
+                dec.has_direct_witness,
+                !repair.winding[0] && !repair.winding[1]
+            );
+            if dec.has_direct_witness {
+                let first_idx = dec.first_feasible_try.unwrap() - 1;
+                let has_later_nonzero = dec.attempts[(first_idx + 1)..]
+                    .iter()
+                    .any(|a| a.winding[0] || a.winding[1]);
+                let bits = project_mwpm_seam_spins(&repair, 0, 0);
+                assert_eq!(g.calculate_cut_bits(&bits), dec.upper_bound);
+                let bits_mid = project_mwpm_seam_spins(&repair, 7, 11);
+                assert_eq!(g.calculate_cut_bits(&bits_mid), dec.upper_bound);
+                if has_later_nonzero {
+                    saw_earlier_direct_then_later_nonzero = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_earlier_direct_then_later_nonzero);
+    }
+
+    #[test]
+    fn certify_torus_graph_with_dims_validates_valid_transposed_and_invalid_dims() {
+        let w = 6usize;
+        let h = 4usize;
+        let n = w * h;
+        let mut rng = ChaCha8Rng::seed_from_u64(4242);
+        let mut edges = Vec::with_capacity(2 * n);
+        for y in 0..h {
+            let ny = if y + 1 == h { 0 } else { y + 1 };
+            for x in 0..w {
+                let nx = if x + 1 == w { 0 } else { x + 1 };
+                let u = y * w + x;
+                for v in [y * w + nx, ny * w + x] {
+                    let wt = if rng.random_bool(0.5) { 1i32 } else { -1i32 };
+                    let (a, b) = if u < v {
+                        (u as u32, v as u32)
+                    } else {
+                        (v as u32, u as u32)
+                    };
+                    edges.push((a, b, wt));
+                }
+            }
+        }
+        let g = Graph::from_edges(n, edges).unwrap();
+
+        let (dec_auto, rep_auto, _) =
+            certify_torus_graph_with_dims(&g, None, 1, 1, true, 1, false)
+                .unwrap()
+                .unwrap();
+        let (dec_valid, rep_valid, _) =
+            certify_torus_graph_with_dims(&g, Some((w, h)), 1, 1, true, 1, false)
+                .unwrap()
+                .unwrap();
+        assert_eq!(dec_auto, dec_valid);
+        assert_eq!(rep_auto, rep_valid);
+
+        assert!(
+            certify_torus_graph_with_dims(&g, Some((h, w)), 1, 1, true, 1, false)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            certify_torus_graph_with_dims(&g, Some((w + 1, h)), 1, 1, true, 1, false)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            certify_torus_graph_with_dims(&g, Some((2, 12)), 1, 1, true, 1, false)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            certify_torus_graph_with_dims(&g, Some((usize::MAX, 2)), 1, 1, true, 1, false)
+                .unwrap()
+                .is_none()
+        );
     }
 }

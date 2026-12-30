@@ -463,18 +463,10 @@ fn bitpacked_kw_window_known_old_cut_from_repair_and_warm_parity() {
             for win_idx in 0..3 {
                 let (ax, ay) = kw_window_anchor(w, h, win_idx);
                 let (res_a, next_a) = grid_graph
-                    .solve_window_with_warm(&g, &spins_a, ax, ay, &mut solver_a, warm_a.take(), None)
+                    .solve_window_with_warm(&g, &spins_a, ax, ay, &mut solver_a, warm_a.take())
                     .unwrap();
                 let (res_b, next_b) = grid_repair
-                    .solve_window_with_warm(
-                        &g,
-                        &spins_b,
-                        ax,
-                        ay,
-                        &mut solver_b,
-                        warm_b.take(),
-                        Some(cur_cut),
-                    )
+                    .solve_window_with_warm(&g, &spins_b, ax, ay, &mut solver_b, warm_b.take())
                     .unwrap();
                 assert_eq!(res_a, res_b);
                 assert_eq!(res_b.old_cut, cur_cut);

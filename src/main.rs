@@ -363,7 +363,7 @@ fn run() -> Result<(), String> {
                     if res.best_cut > best_cut {
                         best_cut = res.best_cut;
                         best_ising = res.best_ising_energy;
-                        if emit_spins {
+                        if emit_spins && json_out.is_some() {
                             best_bits = std::mem::take(&mut res.best_bits);
                         }
                     }
