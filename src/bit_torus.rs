@@ -75,7 +75,7 @@ pub struct BitTorusCertResult {
 }
 
 #[inline]
-fn last_word_mask(n: usize) -> u64 {
+pub(crate) fn last_word_mask(n: usize) -> u64 {
     let rem = n & 63;
     if n == 0 {
         0
@@ -87,23 +87,643 @@ fn last_word_mask(n: usize) -> u64 {
 }
 
 #[inline]
-fn get_bit(words: &[u64], idx: usize) -> bool {
+pub(crate) fn get_bit(words: &[u64], idx: usize) -> bool {
     ((words[idx >> 6] >> (idx & 63)) & 1) != 0
 }
 
 #[inline]
-fn set_bit(words: &mut [u64], idx: usize, val: bool) {
-    let mask = 1u64 << (idx & 63);
-    if val {
-        words[idx >> 6] |= mask;
-    } else {
-        words[idx >> 6] &= !mask;
-    }
+pub(crate) fn set_bit(words: &mut [u64], idx: usize, val: bool) {
+    let slot = &mut words[idx >> 6];
+    let shift = idx & 63;
+    *slot = (*slot & !(1u64 << shift)) | (u64::from(val) << shift);
 }
 
 #[inline]
-fn toggle_bit(words: &mut [u64], idx: usize) {
+pub(crate) fn toggle_bit(words: &mut [u64], idx: usize) {
     words[idx >> 6] ^= 1u64 << (idx & 63);
+}
+
+pub fn cut_bits_packed(w: usize, h: usize, j_h: &[u64], j_v: &[u64], spins: &[u64]) -> i64 {
+    let n = w.checked_mul(h).expect("torus dimensions overflow usize");
+    if n == 0 {
+        return 0;
+    }
+    let n_words = n.div_ceil(64);
+    assert!(j_h.len() >= n_words);
+    assert!(j_v.len() >= n_words);
+    assert!(spins.len() >= n_words);
+
+    let last_mask = last_word_mask(n);
+    let mut total_cut = 0u64;
+    let mut pos_cut = 0u64;
+
+    if n_words > 1 {
+        let s_lo = &spins[..n_words - 1];
+        let s_hi = &spins[1..n_words];
+        let jh_lo = &j_h[..n_words - 1];
+        for k in 0..(n_words - 1) {
+            let s_cur = s_lo[k];
+            let s_next = s_hi[k];
+            let s_shr1 = (s_cur >> 1) | (s_next << 63);
+            let diff = s_cur ^ s_shr1;
+            total_cut += u64::from(diff.count_ones());
+            pos_cut += u64::from((diff & jh_lo[k]).count_ones());
+        }
+    }
+    {
+        let last_idx = n_words - 1;
+        let s_cur = spins[last_idx] & last_mask;
+        let diff = s_cur ^ (s_cur >> 1);
+        total_cut += u64::from(diff.count_ones());
+        pos_cut += u64::from((diff & j_h[last_idx]).count_ones());
+    }
+
+    let n_inner = n - w;
+    let full_words = n_inner >> 6;
+    let word_shift = w >> 6;
+    let bit_shift = w & 63;
+
+    if full_words > 0 {
+        let s_cur = &spins[..full_words];
+        let s_shift = &spins[word_shift..word_shift + full_words];
+        let jv = &j_v[..full_words];
+        if bit_shift == 0 {
+            for k in 0..full_words {
+                let diff = s_cur[k] ^ s_shift[k];
+                total_cut += u64::from(diff.count_ones());
+                pos_cut += u64::from((diff & jv[k]).count_ones());
+            }
+        } else {
+            let inv_shift = 64 - bit_shift;
+            let s_shift_next = &spins[word_shift + 1..word_shift + 1 + full_words];
+            for k in 0..full_words {
+                let s_down = (s_shift[k] >> bit_shift) | (s_shift_next[k] << inv_shift);
+                let diff = s_cur[k] ^ s_down;
+                total_cut += u64::from(diff.count_ones());
+                pos_cut += u64::from((diff & jv[k]).count_ones());
+            }
+        }
+    }
+
+    let mut cut = 2 * (pos_cut as i64) - (total_cut as i64);
+
+    let mut row = 0usize;
+    for _ in 0..(h - 1) {
+        let next_row = row + w;
+        let u_end = next_row - 1;
+        let s_row = get_bit(spins, row);
+        let s_next_row = get_bit(spins, next_row);
+        if s_row != s_next_row {
+            let s_end = get_bit(spins, u_end);
+            let w_edge = if get_bit(j_h, u_end) { 1i64 } else { -1i64 };
+            if s_end != s_row {
+                cut += w_edge;
+            } else {
+                cut -= w_edge;
+            }
+        }
+        row = next_row;
+    }
+    {
+        let u_end = n - 1;
+        let s_row = get_bit(spins, row);
+        if s_row {
+            let s_end = get_bit(spins, u_end);
+            let w_edge = if get_bit(j_h, u_end) { 1i64 } else { -1i64 };
+            if !s_end {
+                cut += w_edge;
+            } else {
+                cut -= w_edge;
+            }
+        }
+    }
+
+    for u in (full_words << 6)..n_inner {
+        if get_bit(spins, u) != get_bit(spins, u + w) {
+            cut += if get_bit(j_v, u) { 1 } else { -1 };
+        }
+    }
+    for x in 0..w {
+        let u = n_inner + x;
+        if get_bit(spins, u) != get_bit(spins, x) {
+            cut += if get_bit(j_v, u) { 1 } else { -1 };
+        }
+    }
+
+    cut
+}
+
+#[inline]
+fn for_each_face_parity_word<FH, FV, F>(
+    w: usize,
+    h: usize,
+    mut ch_word: FH,
+    mut cv_word: FV,
+    mut visit: F,
+) -> bool
+where
+    FH: FnMut(usize) -> u64,
+    FV: FnMut(usize) -> u64,
+    F: FnMut(usize, u64) -> bool,
+{
+    let n = w.checked_mul(h).expect("torus dimensions overflow usize");
+    if n == 0 {
+        return true;
+    }
+    let n_words = n.div_ceil(64);
+    let last_mask = last_word_mask(n);
+    let n_inner = n - w;
+    let full_words = n_inner >> 6;
+    let word_shift = w >> 6;
+    let bit_shift = w & 63;
+    let inv_shift = 64 - bit_shift;
+
+    let mut next_wrap = w - 1;
+
+    for k in 0..n_words {
+        let is_last = k + 1 == n_words;
+        let word_start = k << 6;
+        let word_end = if is_last { n } else { word_start + 64 };
+
+        let mut ch_k = ch_word(k);
+        let mut cv_k = cv_word(k);
+        let cv_shr1_k = if is_last {
+            ch_k &= last_mask;
+            cv_k &= last_mask;
+            cv_k >> 1
+        } else {
+            let cv_next = cv_word(k + 1);
+            (cv_k >> 1) | (cv_next << 63)
+        };
+
+        let ch_down_k = if k < full_words {
+            if bit_shift == 0 {
+                ch_word(k + word_shift)
+            } else {
+                let base = k + word_shift;
+                (ch_word(base) >> bit_shift) | (ch_word(base + 1) << inv_shift)
+            }
+        } else {
+            let mut down_word = 0u64;
+            for u in word_start..word_end {
+                let d = if u < n_inner { u + w } else { u - n_inner };
+                let bit = (ch_word(d >> 6) >> (d & 63)) & 1;
+                down_word |= bit << (u - word_start);
+            }
+            down_word
+        };
+
+        let mut odd_k = ch_k ^ ch_down_k ^ cv_k ^ cv_shr1_k;
+        if is_last {
+            odd_k &= last_mask;
+        }
+
+        while next_wrap < word_end {
+            let row_start = next_wrap + 1 - w;
+            let wrong_cv = if next_wrap + 1 < n {
+                ((cv_word((next_wrap + 1) >> 6) >> ((next_wrap + 1) & 63)) & 1) != 0
+            } else {
+                false
+            };
+            let true_cv = ((cv_word(row_start >> 6) >> (row_start & 63)) & 1) != 0;
+            if wrong_cv != true_cv {
+                odd_k ^= 1u64 << (next_wrap - word_start);
+            }
+            next_wrap += w;
+        }
+
+        if !visit(k, odd_k) {
+            return false;
+        }
+    }
+    true
+}
+
+pub(crate) fn odd_face_defects_packed(
+    w: usize,
+    h: usize,
+    j_h: &[u64],
+    j_v: &[u64],
+) -> Vec<NodeId> {
+    let mut count = 0usize;
+    for_each_face_parity_word(
+        w,
+        h,
+        |k| j_h[k],
+        |k| j_v[k],
+        |_k, odd_k| {
+            count += odd_k.count_ones() as usize;
+            true
+        },
+    );
+    let mut defects = Vec::with_capacity(count);
+    for_each_face_parity_word(
+        w,
+        h,
+        |k| j_h[k],
+        |k| j_v[k],
+        |k, mut rem| {
+            let base = k << 6;
+            while rem != 0 {
+                let tz = rem.trailing_zeros() as usize;
+                defects.push(NodeId((base + tz) as u32));
+                rem &= rem - 1;
+            }
+            true
+        },
+    );
+    debug_assert_eq!(defects.len(), count);
+    defects
+}
+
+pub(crate) fn check_zero_face_parity_xor(
+    w: usize,
+    h: usize,
+    j_h: &[u64],
+    rep_h: &[u64],
+    j_v: &[u64],
+    rep_v: &[u64],
+) -> bool {
+    for_each_face_parity_word(
+        w,
+        h,
+        |k| j_h[k] ^ rep_h[k],
+        |k| j_v[k] ^ rep_v[k],
+        |_k, odd_k| odd_k == 0,
+    )
+}
+
+pub(crate) fn verify_spins_match_cut_xor(
+    w: usize,
+    h: usize,
+    j_h: &[u64],
+    rep_h: &[u64],
+    j_v: &[u64],
+    rep_v: &[u64],
+    spins: &[u64],
+) -> bool {
+    let n = w.checked_mul(h).expect("torus dimensions overflow usize");
+    if n == 0 {
+        return true;
+    }
+    let n_words = n.div_ceil(64);
+    let last_mask = last_word_mask(n);
+    let mut next_wrap = w - 1;
+
+    for k in 0..n_words {
+        let is_last = k + 1 == n_words;
+        let word_start = k << 6;
+        let word_end = if is_last { n } else { word_start + 64 };
+        let mask = if is_last { last_mask } else { u64::MAX };
+
+        let s_cur = spins[k] & mask;
+        let s_shr1 = if is_last {
+            s_cur >> 1
+        } else {
+            (s_cur >> 1) | (spins[k + 1] << 63)
+        };
+        let mut diff_h = s_cur ^ s_shr1;
+
+        while next_wrap < word_end {
+            let row_start = next_wrap + 1 - w;
+            let wrong_s = if next_wrap + 1 < n {
+                get_bit(spins, next_wrap + 1)
+            } else {
+                false
+            };
+            let true_s = get_bit(spins, row_start);
+            if wrong_s != true_s {
+                diff_h ^= 1u64 << (next_wrap - word_start);
+            }
+            next_wrap += w;
+        }
+
+        if diff_h != ((j_h[k] ^ rep_h[k]) & mask) {
+            return false;
+        }
+    }
+
+    let n_inner = n - w;
+    let full_words = n_inner >> 6;
+    let word_shift = w >> 6;
+    let bit_shift = w & 63;
+
+    if full_words > 0 {
+        let s_cur = &spins[..full_words];
+        let s_shift = &spins[word_shift..word_shift + full_words];
+        let jv = &j_v[..full_words];
+        let rv = &rep_v[..full_words];
+        if bit_shift == 0 {
+            for k in 0..full_words {
+                let diff_v = s_cur[k] ^ s_shift[k];
+                if diff_v != (jv[k] ^ rv[k]) {
+                    return false;
+                }
+            }
+        } else {
+            let inv_shift = 64 - bit_shift;
+            let s_shift_next = &spins[word_shift + 1..word_shift + 1 + full_words];
+            for k in 0..full_words {
+                let s_down = (s_shift[k] >> bit_shift) | (s_shift_next[k] << inv_shift);
+                let diff_v = s_cur[k] ^ s_down;
+                if diff_v != (jv[k] ^ rv[k]) {
+                    return false;
+                }
+            }
+        }
+    }
+
+    for u in (full_words << 6)..n_inner {
+        if (get_bit(spins, u) ^ get_bit(spins, u + w)) != (get_bit(j_v, u) ^ get_bit(rep_v, u)) {
+            return false;
+        }
+    }
+    for x in 0..w {
+        let u = n_inner + x;
+        if (get_bit(spins, u) ^ get_bit(spins, x)) != (get_bit(j_v, u) ^ get_bit(rep_v, u)) {
+            return false;
+        }
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn project_seam_spins_packed(
+    w: usize,
+    h: usize,
+    j_h: &[u64],
+    j_v: &[u64],
+    repaired_h: &[u64],
+    repaired_v: &[u64],
+    seam_x: usize,
+    seam_y: usize,
+    normalize_spin0: bool,
+) -> Vec<u64> {
+    let n = w.checked_mul(h).expect("torus dimensions overflow usize");
+    if n == 0 {
+        return Vec::new();
+    }
+    let n_words = n.div_ceil(64);
+    assert!(j_h.len() >= n_words);
+    assert!(j_v.len() >= n_words);
+    assert!(repaired_h.len() >= n_words);
+    assert!(repaired_v.len() >= n_words);
+
+    let mut spins = vec![0u64; n_words];
+
+    let sx = seam_x % w;
+    let sy = seam_y % h;
+    let x_start = if sx + 1 == w { 0 } else { sx + 1 };
+    let y_start = if sy + 1 == h { 0 } else { sy + 1 };
+
+    let mut cur_col = false;
+    let mut y_prev = y_start;
+    for _ in 1..h {
+        let u_prev = y_prev * w + x_start;
+        let edge_cut = get_bit(j_v, u_prev) ^ get_bit(repaired_v, u_prev);
+        cur_col ^= edge_cut;
+        let y_cur = if y_prev + 1 == h { 0 } else { y_prev + 1 };
+        set_bit(&mut spins, y_cur * w + x_start, cur_col);
+        y_prev = y_cur;
+    }
+
+    for y in 0..h {
+        let row = y * w;
+        let mut cur = get_bit(&spins, row + x_start);
+        for x_prev in x_start..(w - 1) {
+            let u_prev = row + x_prev;
+            cur ^= get_bit(j_h, u_prev) ^ get_bit(repaired_h, u_prev);
+            set_bit(&mut spins, u_prev + 1, cur);
+        }
+        if x_start > 0 {
+            let u_last = row + w - 1;
+            cur ^= get_bit(j_h, u_last) ^ get_bit(repaired_h, u_last);
+            set_bit(&mut spins, row, cur);
+            for x_prev in 0..(x_start - 1) {
+                let u_prev = row + x_prev;
+                cur ^= get_bit(j_h, u_prev) ^ get_bit(repaired_h, u_prev);
+                set_bit(&mut spins, u_prev + 1, cur);
+            }
+        }
+    }
+
+    if normalize_spin0 && (spins[0] & 1) != 0 {
+        for word in &mut spins {
+            *word = !*word;
+        }
+    }
+    if let Some(last) = spins.last_mut() {
+        *last &= last_word_mask(n);
+    }
+    spins
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_kw_window_defects_packed(
+    w: usize,
+    h: usize,
+    j_h: &[u64],
+    j_v: &[u64],
+    spins: &[u64],
+    ax: usize,
+    ay: usize,
+    prefer_cut_eff_h: &mut [u64],
+) -> Vec<NodeId> {
+    let iw = w - 2;
+    let ih = h - 2;
+    let dw = iw + 1;
+    let dh = ih + 1;
+    debug_assert_eq!(prefer_cut_eff_h.len(), (dw * ih).div_ceil(64));
+    prefer_cut_eff_h.fill(0);
+    let mut face_odd = vec![0u64; (dw * dh).div_ceil(64)];
+
+    let tx_left_start = if ax + 1 == w { 0 } else { ax + 1 };
+    let tx_int_start = {
+        let t = ax + 2;
+        if t >= w {
+            t - w
+        } else {
+            t
+        }
+    };
+    let mut ty = {
+        let t = ay + 2;
+        if t >= h {
+            t - h
+        } else {
+            t
+        }
+    };
+
+    for iy in 0..ih {
+        let row_base = ty * w;
+        let row_h = iy * dw;
+        let next_row_h = row_h + dw;
+
+        let u0 = row_base + tx_left_start;
+        if get_bit(j_h, u0) ^ get_bit(spins, u0) {
+            set_bit(prefer_cut_eff_h, row_h, true);
+            toggle_bit(&mut face_odd, row_h);
+            toggle_bit(&mut face_odd, next_row_h);
+        }
+
+        let mut tx = tx_int_start;
+        for gx in 1..iw {
+            let u_left = row_base + tx;
+            if get_bit(j_h, u_left) {
+                set_bit(prefer_cut_eff_h, row_h + gx, true);
+                toggle_bit(&mut face_odd, row_h + gx);
+                toggle_bit(&mut face_odd, next_row_h + gx);
+            }
+            tx += 1;
+            if tx == w {
+                tx = 0;
+            }
+        }
+
+        let u_last = row_base + tx;
+        if get_bit(j_h, u_last) ^ get_bit(spins, row_base + ax) {
+            set_bit(prefer_cut_eff_h, row_h + iw, true);
+            toggle_bit(&mut face_odd, row_h + iw);
+            toggle_bit(&mut face_odd, next_row_h + iw);
+        }
+
+        ty += 1;
+        if ty == h {
+            ty = 0;
+        }
+    }
+
+    let mut ty_top = if ay + 1 == h { 0 } else { ay + 1 };
+    {
+        let top_base = ty_top * w;
+        let mut tx = tx_int_start;
+        for ix in 0..iw {
+            let u_top = top_base + tx;
+            if get_bit(j_v, u_top) ^ get_bit(spins, u_top) {
+                toggle_bit(&mut face_odd, ix);
+                toggle_bit(&mut face_odd, ix + 1);
+            }
+            tx += 1;
+            if tx == w {
+                tx = 0;
+            }
+        }
+        ty_top += 1;
+        if ty_top == h {
+            ty_top = 0;
+        }
+    }
+    for gy in 1..ih {
+        let top_base = ty_top * w;
+        let face_row = gy * dw;
+        let mut tx = tx_int_start;
+        for ix in 0..iw {
+            let u_top = top_base + tx;
+            if get_bit(j_v, u_top) {
+                toggle_bit(&mut face_odd, face_row + ix);
+                toggle_bit(&mut face_odd, face_row + ix + 1);
+            }
+            tx += 1;
+            if tx == w {
+                tx = 0;
+            }
+        }
+        ty_top += 1;
+        if ty_top == h {
+            ty_top = 0;
+        }
+    }
+    {
+        let top_base = ty_top * w;
+        let bot_base = ay * w;
+        let face_row = ih * dw;
+        let mut tx = tx_int_start;
+        for ix in 0..iw {
+            let u_top = top_base + tx;
+            if get_bit(j_v, u_top) ^ get_bit(spins, bot_base + tx) {
+                toggle_bit(&mut face_odd, face_row + ix);
+                toggle_bit(&mut face_odd, face_row + ix + 1);
+            }
+            tx += 1;
+            if tx == w {
+                tx = 0;
+            }
+        }
+    }
+
+    let num_faces = dw * dh;
+    if let Some(last) = face_odd.last_mut() {
+        *last &= last_word_mask(num_faces);
+    }
+    let defect_count: usize = face_odd.iter().map(|w| w.count_ones() as usize).sum();
+    let mut defects = Vec::with_capacity(defect_count);
+    for (wi, &word) in face_odd.iter().enumerate() {
+        let mut rem = word;
+        let base = wi << 6;
+        while rem != 0 {
+            let tz = rem.trailing_zeros() as usize;
+            let f = base + tz;
+            defects.push(NodeId(f as u32));
+            rem &= rem - 1;
+        }
+    }
+    debug_assert_eq!(defects.len(), defect_count);
+    assert_eq!(defects.len() % 2, 0);
+    defects
+}
+
+pub(crate) fn write_kw_window_spins_packed(
+    w: usize,
+    h: usize,
+    ax: usize,
+    ay: usize,
+    prefer_cut_eff_h: &[u64],
+    spins: &mut [u64],
+) {
+    let iw = w - 2;
+    let ih = h - 2;
+    let dw = iw + 1;
+    let tx_start = {
+        let t = ax + 2;
+        if t >= w {
+            t - w
+        } else {
+            t
+        }
+    };
+    let mut ty = {
+        let t = ay + 2;
+        if t >= h {
+            t - h
+        } else {
+            t
+        }
+    };
+    for iy in 0..ih {
+        let row_base = ty * w;
+        let row_h = iy * dw;
+        let mut tx = tx_start;
+        let mut cur = get_bit(prefer_cut_eff_h, row_h);
+        set_bit(spins, row_base + tx, cur);
+        for ix in 1..iw {
+            tx += 1;
+            if tx == w {
+                tx = 0;
+            }
+            cur ^= get_bit(prefer_cut_eff_h, row_h + ix);
+            set_bit(spins, row_base + tx, cur);
+        }
+        ty += 1;
+        if ty == h {
+            ty = 0;
+        }
+    }
+    let n = w.checked_mul(h).expect("torus dimensions overflow usize");
+    if n > 0 {
+        let n_words = n.div_ceil(64);
+        spins[n_words - 1] &= last_word_mask(n);
+    }
 }
 
 #[inline]
@@ -283,67 +903,17 @@ impl BitPackedTorus {
     }
 
     pub fn cut_bits(&self, spins: &[u64]) -> i64 {
-        let w = self.width as usize;
-        let h = self.height as usize;
-        let n_words = self.num_words();
-        assert!(spins.len() >= n_words);
-        let mut cut = 0i64;
-        for y in 0..h {
-            let row = y * w;
-            let next_row = if y + 1 == h { 0 } else { row + w };
-            for x in 0..w {
-                let u = row + x;
-                let right = row + if x + 1 == w { 0 } else { x + 1 };
-                let down = next_row + x;
-                let su = get_bit(spins, u);
-                if su != get_bit(spins, right) {
-                    cut += if get_bit(&self.j_h, u) { 1 } else { -1 };
-                }
-                if su != get_bit(spins, down) {
-                    cut += if get_bit(&self.j_v, u) { 1 } else { -1 };
-                }
-            }
-        }
-        cut
+        cut_bits_packed(
+            self.width as usize,
+            self.height as usize,
+            &self.j_h,
+            &self.j_v,
+            spins,
+        )
     }
 
     pub fn odd_face_defects(&self) -> Vec<NodeId> {
-        let w = self.width as usize;
-        let h = self.height as usize;
-        let mut count = 0usize;
-        for y in 0..h {
-            let row = y * w;
-            let next_row = if y + 1 == h { 0 } else { row + w };
-            for x in 0..w {
-                let nx = if x + 1 == w { 0 } else { x + 1 };
-                let u = row + x;
-                let parity = get_bit(&self.j_h, u)
-                    ^ get_bit(&self.j_h, next_row + x)
-                    ^ get_bit(&self.j_v, u)
-                    ^ get_bit(&self.j_v, row + nx);
-                if parity {
-                    count += 1;
-                }
-            }
-        }
-        let mut defects = Vec::with_capacity(count);
-        for y in 0..h {
-            let row = y * w;
-            let next_row = if y + 1 == h { 0 } else { row + w };
-            for x in 0..w {
-                let nx = if x + 1 == w { 0 } else { x + 1 };
-                let u = row + x;
-                let parity = get_bit(&self.j_h, u)
-                    ^ get_bit(&self.j_h, next_row + x)
-                    ^ get_bit(&self.j_v, u)
-                    ^ get_bit(&self.j_v, row + nx);
-                if parity {
-                    defects.push(NodeId(u as u32));
-                }
-            }
-        }
-        debug_assert_eq!(defects.len(), count);
-        defects
+        odd_face_defects_packed(self.width as usize, self.height as usize, &self.j_h, &self.j_v)
     }
 
     pub fn to_graph(&self) -> Result<Graph, String> {
@@ -352,12 +922,13 @@ impl BitPackedTorus {
         let n = w * h;
         let mut edges = Vec::with_capacity(2 * n);
         for y in 0..h {
-            let ny = (y + 1) % h;
+            let row = y * w;
+            let next_row = if y + 1 == h { 0 } else { row + w };
             for x in 0..w {
-                let nx = (x + 1) % w;
-                let u = y * w + x;
-                let r = y * w + nx;
-                let d = ny * w + x;
+                let nx = if x + 1 == w { 0 } else { x + 1 };
+                let u = row + x;
+                let r = row + nx;
+                let d = next_row + x;
                 let wh = if get_bit(&self.j_h, u) { 1i32 } else { -1i32 };
                 let wv = if get_bit(&self.j_v, u) { 1i32 } else { -1i32 };
                 let (ah, bh) = if u < r {
@@ -384,43 +955,17 @@ impl BitPackedTorus {
         seam_x: usize,
         seam_y: usize,
     ) -> Vec<u64> {
-        let w = self.width as usize;
-        let h = self.height as usize;
-        let n = w * h;
-        let n_words = n.div_ceil(64);
-        let mut spins = vec![0u64; n_words];
-
-        let x_start = (seam_x + 1) % w;
-        let y_start = (seam_y + 1) % h;
-
-        let mut cur_col = false;
-        set_bit(&mut spins, y_start * w + x_start, cur_col);
-        for dy in 1..h {
-            let y_prev = (y_start + dy - 1) % h;
-            let y_cur = (y_start + dy) % h;
-            let u_prev = y_prev * w + x_start;
-            let edge_cut = get_bit(&self.j_v, u_prev) ^ get_bit(repaired_v, u_prev);
-            cur_col ^= edge_cut;
-            set_bit(&mut spins, y_cur * w + x_start, cur_col);
-        }
-
-        for y in 0..h {
-            let row = y * w;
-            let mut cur = get_bit(&spins, row + x_start);
-            for dx in 1..w {
-                let x_prev = (x_start + dx - 1) % w;
-                let x_cur = (x_start + dx) % w;
-                let u_prev = row + x_prev;
-                let edge_cut = get_bit(&self.j_h, u_prev) ^ get_bit(repaired_h, u_prev);
-                cur ^= edge_cut;
-                set_bit(&mut spins, row + x_cur, cur);
-            }
-        }
-
-        if let Some(last) = spins.last_mut() {
-            *last &= last_word_mask(n);
-        }
-        spins
+        project_seam_spins_packed(
+            self.width as usize,
+            self.height as usize,
+            &self.j_h,
+            &self.j_v,
+            repaired_h,
+            repaired_v,
+            seam_x,
+            seam_y,
+            false,
+        )
     }
 
     fn build_kw_window_defects_into(
@@ -430,80 +975,16 @@ impl BitPackedTorus {
         ay: usize,
         prefer_cut_eff_h: &mut [u64],
     ) -> Vec<NodeId> {
-        let w = self.width as usize;
-        let h = self.height as usize;
-        let iw = w - 2;
-        let ih = h - 2;
-        let dw = iw + 1;
-        let dh = ih + 1;
-        debug_assert_eq!(prefer_cut_eff_h.len(), (dw * ih).div_ceil(64));
-        prefer_cut_eff_h.fill(0);
-        let mut face_odd = vec![0u64; (dw * dh).div_ceil(64)];
-
-        for iy in 0..ih {
-            let ty = (ay + 2 + iy) % h;
-            let row_base = ty * w;
-            let row_h = iy * dw;
-            let next_row_h = (iy + 1) * dw;
-            for gx in 0..dw {
-                let tx_left = (ax + 1 + gx) % w;
-                let u_left = row_base + tx_left;
-                let mut pref = get_bit(&self.j_h, u_left);
-                if gx == 0 {
-                    pref ^= get_bit(spins, u_left);
-                } else if gx == iw {
-                    let tx_right = (ax + 2 + gx) % w;
-                    pref ^= get_bit(spins, row_base + tx_right);
-                }
-                if pref {
-                    set_bit(prefer_cut_eff_h, row_h + gx, true);
-                    toggle_bit(&mut face_odd, row_h + gx);
-                    toggle_bit(&mut face_odd, next_row_h + gx);
-                }
-            }
-        }
-
-        for gy in 0..dh {
-            let ty_top = (ay + 1 + gy) % h;
-            let top_base = ty_top * w;
-            let ty_bot = (ay + 2 + gy) % h;
-            let bot_base = ty_bot * w;
-            let face_row = gy * dw;
-            for ix in 0..iw {
-                let tx = (ax + 2 + ix) % w;
-                let u_top = top_base + tx;
-                let mut pref = get_bit(&self.j_v, u_top);
-                if gy == 0 {
-                    pref ^= get_bit(spins, u_top);
-                } else if gy == ih {
-                    pref ^= get_bit(spins, bot_base + tx);
-                }
-                if pref {
-                    toggle_bit(&mut face_odd, face_row + ix);
-                    toggle_bit(&mut face_odd, face_row + ix + 1);
-                }
-            }
-        }
-
-        let num_faces = dw * dh;
-        if let Some(last) = face_odd.last_mut() {
-            *last &= last_word_mask(num_faces);
-        }
-        let defect_count: usize = face_odd.iter().map(|w| w.count_ones() as usize).sum();
-        let mut defects = Vec::with_capacity(defect_count);
-        for (wi, &word) in face_odd.iter().enumerate() {
-            let mut rem = word;
-            let base = wi << 6;
-            while rem != 0 {
-                let tz = rem.trailing_zeros() as usize;
-                let f = base + tz;
-                defects.push(NodeId(f as u32));
-                rem &= rem - 1;
-            }
-        }
-        debug_assert_eq!(defects.len(), defect_count);
-        assert_eq!(defects.len() % 2, 0);
-        defects
+        build_kw_window_defects_packed(
+            self.width as usize,
+            self.height as usize,
+            &self.j_h,
+            &self.j_v,
+            spins,
+            ax,
+            ay,
+            prefer_cut_eff_h,
+        )
     }
 
     pub fn certify_kw(
@@ -514,10 +995,35 @@ impl BitPackedTorus {
     ) -> Result<BitTorusCertResult, String> {
         let t_total = Instant::now();
         let t_cert = Instant::now();
+        if self.width < 3 || self.height < 3 {
+            return Err(format!(
+                "torus dimensions must be >= 3x3, got {}x{}",
+                self.width, self.height
+            ));
+        }
+        let n_u64 = u64::from(self.width) * u64::from(self.height);
+        if n_u64 > (u32::MAX as u64) / 4 {
+            return Err(format!(
+                "torus vertex count {} exceeds warpblossom index limit",
+                n_u64
+            ));
+        }
         let w = self.width as usize;
         let h = self.height as usize;
-        let n = w * h;
+        let n = w
+            .checked_mul(h)
+            .ok_or_else(|| "torus vertex count overflow".to_string())?;
         let n_words = n.div_ceil(64);
+        if self.j_h.len() != n_words || self.j_v.len() != n_words {
+            return Err(format!(
+                "bond buffer lengths ({}, {}) do not match expected {} words for {}x{} torus",
+                self.j_h.len(),
+                self.j_v.len(),
+                n_words,
+                self.width,
+                self.height
+            ));
+        }
         let p = self.positive_edges_p();
         let defects = self.odd_face_defects();
         let odd_faces = defects.len();
@@ -569,36 +1075,49 @@ impl BitPackedTorus {
                 .v
                 .ok_or_else(|| "unexpected virtual matching on closed torus".to_string())?
                 .index();
-            let mut x = f1 % w;
             let mut y = f1 / w;
-            let x2 = f2 % w;
+            let mut x = f1 - y * w;
             let y2 = f2 / w;
+            let x2 = f2 - y2 * w;
 
-            let dx_fwd = (x2 + w - x) % w;
-            let dx_bwd = (x + w - x2) % w;
-            if dx_fwd <= dx_bwd {
+            let dx_fwd = if x2 >= x { x2 - x } else { x2 + w - x };
+            let row = y * w;
+            if dx_fwd <= w - dx_fwd {
                 for _ in 0..dx_fwd {
-                    x = if x + 1 == w { 0 } else { x + 1 };
-                    toggle_bit(&mut repaired_v, y * w + x);
+                    x += 1;
+                    if x == w {
+                        x = 0;
+                    }
+                    toggle_bit(&mut repaired_v, row + x);
                 }
             } else {
-                for _ in 0..dx_bwd {
-                    toggle_bit(&mut repaired_v, y * w + x);
-                    x = if x == 0 { w - 1 } else { x - 1 };
+                for _ in 0..(w - dx_fwd) {
+                    toggle_bit(&mut repaired_v, row + x);
+                    if x == 0 {
+                        x = w - 1;
+                    } else {
+                        x -= 1;
+                    }
                 }
             }
 
-            let dy_fwd = (y2 + h - y) % h;
-            let dy_bwd = (y + h - y2) % h;
-            if dy_fwd <= dy_bwd {
+            let dy_fwd = if y2 >= y { y2 - y } else { y2 + h - y };
+            if dy_fwd <= h - dy_fwd {
                 for _ in 0..dy_fwd {
-                    y = if y + 1 == h { 0 } else { y + 1 };
+                    y += 1;
+                    if y == h {
+                        y = 0;
+                    }
                     toggle_bit(&mut repaired_h, y * w + x);
                 }
             } else {
-                for _ in 0..dy_bwd {
+                for _ in 0..(h - dy_fwd) {
                     toggle_bit(&mut repaired_h, y * w + x);
-                    y = if y == 0 { h - 1 } else { y - 1 };
+                    if y == 0 {
+                        y = h - 1;
+                    } else {
+                        y -= 1;
+                    }
                 }
             }
         }
@@ -746,34 +1265,19 @@ impl BitPackedTorus {
                     .v
                     .ok_or_else(|| "unexpected virtual matching on kw window".to_string())?
                     .index();
-                let x2 = f2 % dw;
-                let mut y = f1 / dw;
+                let y1 = f1 / dw;
                 let y2 = f2 / dw;
-                while y < y2 {
-                    toggle_bit(&mut prefer_cut_eff_h, y * dw + x2);
-                    y += 1;
-                }
-                while y > y2 {
-                    y -= 1;
-                    toggle_bit(&mut prefer_cut_eff_h, y * dw + x2);
+                let x2 = f2 - y2 * dw;
+                let (y_lo, y_hi) = if y1 <= y2 { (y1, y2) } else { (y2, y1) };
+                let mut idx = y_lo * dw + x2;
+                for _ in y_lo..y_hi {
+                    toggle_bit(&mut prefer_cut_eff_h, idx);
+                    idx += dw;
                 }
             }
             drop(win_sol);
 
-            for iy in 0..ih {
-                let ty = (ay + 2 + iy) % h;
-                let row_base = ty * w;
-                let row_h = iy * dw;
-                let mut cur = get_bit(&prefer_cut_eff_h, row_h);
-                set_bit(&mut spins, row_base + (ax + 2) % w, cur);
-                for ix in 1..iw {
-                    cur ^= get_bit(&prefer_cut_eff_h, row_h + ix);
-                    set_bit(&mut spins, row_base + (ax + 2 + ix) % w, cur);
-                }
-            }
-            if let Some(last) = spins.last_mut() {
-                *last &= last_word_mask(n);
-            }
+            write_kw_window_spins_packed(w, h, ax, ay, &prefer_cut_eff_h, &mut spins);
 
             let new_cut = self.cut_bits(&spins);
             if new_cut < cur_cut {
@@ -1113,5 +1617,323 @@ mod tests {
         };
         let err_parent = encode_dual_cert_bytes(4, 4, 0, 0, &[0i32; 16], &[bad_blossom]);
         assert!(err_parent.is_err());
+
+        let small_torus = BitPackedTorus {
+            width: 2,
+            height: 4,
+            j_h: vec![0u64],
+            j_v: vec![0u64],
+        };
+        assert!(small_torus.certify_kw(0, 1, false).is_err());
+
+        let short_bonds = BitPackedTorus {
+            width: 9,
+            height: 9,
+            j_h: vec![0u64; 1],
+            j_v: vec![0u64; 2],
+        };
+        assert!(short_bonds.certify_kw(0, 1, false).is_err());
+    }
+
+    #[test]
+    fn packed_kernels_match_scalar_across_word_boundaries_and_dirty_bits() {
+        let widths = [1usize, 2, 3, 4, 17, 63, 64, 65, 128, 129];
+        let heights = [1usize, 2, 3, 4, 63, 64, 65];
+
+        for (wi, &w) in widths.iter().enumerate() {
+            for (hi, &h) in heights.iter().enumerate() {
+                let n = w * h;
+                let n_words = n.div_ceil(64);
+                let seed = ((wi as u64 + 1) << 20) ^ ((hi as u64 + 1) << 10) ^ 0x5A3C;
+                let mut rng = ChaCha8Rng::seed_from_u64(seed);
+                let mut j_h = vec![0u64; n_words];
+                let mut j_v = vec![0u64; n_words];
+                let mut spins = vec![0u64; n_words];
+                for k in 0..n_words {
+                    j_h[k] = rng.next_u64();
+                    j_v[k] = rng.next_u64();
+                    spins[k] = rng.next_u64();
+                }
+
+                let rem = n & 63;
+                let dirty_mask = if rem == 0 { 0u64 } else { !((1u64 << rem) - 1) };
+                j_h[n_words - 1] |= dirty_mask;
+                j_v[n_words - 1] |= dirty_mask;
+                spins[n_words - 1] |= dirty_mask;
+
+                let mut scalar_cut = 0i64;
+                let mut scalar_defects = Vec::new();
+                for y in 0..h {
+                    let row = y * w;
+                    let next_row = if y + 1 == h { 0 } else { row + w };
+                    for x in 0..w {
+                        let nx = if x + 1 == w { 0 } else { x + 1 };
+                        let u = row + x;
+                        let right = row + nx;
+                        let down = next_row + x;
+                        let su = get_bit(&spins, u);
+                        if su != get_bit(&spins, right) {
+                            scalar_cut += if get_bit(&j_h, u) { 1 } else { -1 };
+                        }
+                        if su != get_bit(&spins, down) {
+                            scalar_cut += if get_bit(&j_v, u) { 1 } else { -1 };
+                        }
+                        let odd = get_bit(&j_h, u)
+                            ^ get_bit(&j_h, down)
+                            ^ get_bit(&j_v, u)
+                            ^ get_bit(&j_v, right);
+                        if odd {
+                            scalar_defects.push(NodeId(u as u32));
+                        }
+                    }
+                }
+
+                assert_eq!(
+                    cut_bits_packed(w, h, &j_h, &j_v, &spins),
+                    scalar_cut,
+                    "cut_bits_packed mismatch on {}x{}",
+                    w,
+                    h
+                );
+                assert_eq!(
+                    odd_face_defects_packed(w, h, &j_h, &j_v),
+                    scalar_defects,
+                    "odd_face_defects_packed mismatch on {}x{}",
+                    w,
+                    h
+                );
+
+                let mut rep_h = vec![0u64; n_words];
+                let mut rep_v = vec![0u64; n_words];
+                for y in 0..h {
+                    let row = y * w;
+                    let next_row = if y + 1 == h { 0 } else { row + w };
+                    for x in 0..w {
+                        let nx = if x + 1 == w { 0 } else { x + 1 };
+                        let u = row + x;
+                        let ch = get_bit(&spins, u) ^ get_bit(&spins, row + nx);
+                        let cv = get_bit(&spins, u) ^ get_bit(&spins, next_row + x);
+                        set_bit(&mut rep_h, u, get_bit(&j_h, u) ^ ch);
+                        set_bit(&mut rep_v, u, get_bit(&j_v, u) ^ cv);
+                    }
+                }
+                rep_h[n_words - 1] |= dirty_mask;
+                rep_v[n_words - 1] |= dirty_mask;
+
+                assert!(
+                    check_zero_face_parity_xor(w, h, &j_h, &rep_h, &j_v, &rep_v),
+                    "check_zero_face_parity_xor failed on {}x{}",
+                    w,
+                    h
+                );
+                assert!(
+                    verify_spins_match_cut_xor(w, h, &j_h, &rep_h, &j_v, &rep_v, &spins),
+                    "verify_spins_match_cut_xor failed on {}x{}",
+                    w,
+                    h
+                );
+
+                for &flip_u in &[0usize, w - 1, n - w, n - 1] {
+                    toggle_bit(&mut rep_h, flip_u);
+                    assert!(
+                        !verify_spins_match_cut_xor(w, h, &j_h, &rep_h, &j_v, &rep_v, &spins),
+                        "missed horizontal mismatch at {} on {}x{}",
+                        flip_u,
+                        w,
+                        h
+                    );
+                    if h >= 2 {
+                        assert!(
+                            !check_zero_face_parity_xor(w, h, &j_h, &rep_h, &j_v, &rep_v),
+                            "missed horizontal face parity at {} on {}x{}",
+                            flip_u,
+                            w,
+                            h
+                        );
+                    }
+                    toggle_bit(&mut rep_h, flip_u);
+
+                    toggle_bit(&mut rep_v, flip_u);
+                    assert!(
+                        !verify_spins_match_cut_xor(w, h, &j_h, &rep_h, &j_v, &rep_v, &spins),
+                        "missed vertical mismatch at {} on {}x{}",
+                        flip_u,
+                        w,
+                        h
+                    );
+                    if w >= 2 {
+                        assert!(
+                            !check_zero_face_parity_xor(w, h, &j_h, &rep_h, &j_v, &rep_v),
+                            "missed vertical face parity at {} on {}x{}",
+                            flip_u,
+                            w,
+                            h
+                        );
+                    }
+                    toggle_bit(&mut rep_v, flip_u);
+                }
+            }
+        }
+
+        let mut oversized_spins = vec![u64::MAX; 3];
+        let eff_h = vec![0u64; 1];
+        write_kw_window_spins_packed(4, 4, 0, 0, &eff_h, &mut oversized_spins);
+        assert_eq!(oversized_spins[0] & !0xFFFFu64, 0);
+    }
+
+    #[test]
+    fn project_seam_spins_packed_matches_bfs_across_windings_and_boundary_seams() {
+        let shapes = [(4usize, 4usize), (5, 7), (17, 19), (64, 65)];
+        for &(w, h) in &shapes {
+            let n = w * h;
+            let n_words = n.div_ceil(64);
+            let mut rng = ChaCha8Rng::seed_from_u64((w as u64) * 1009 + (h as u64) * 9176);
+            let mut j_h = vec![0u64; n_words];
+            let mut j_v = vec![0u64; n_words];
+            let mut base_spins = vec![0u64; n_words];
+            for k in 0..n_words {
+                j_h[k] = rng.next_u64();
+                j_v[k] = rng.next_u64();
+                base_spins[k] = rng.next_u64();
+            }
+
+            let mut base_cut_h = vec![0u64; n_words];
+            let mut base_cut_v = vec![0u64; n_words];
+            for y in 0..h {
+                let row = y * w;
+                let next_row = if y + 1 == h { 0 } else { row + w };
+                for x in 0..w {
+                    let nx = if x + 1 == w { 0 } else { x + 1 };
+                    let u = row + x;
+                    set_bit(
+                        &mut base_cut_h,
+                        u,
+                        get_bit(&base_spins, u) ^ get_bit(&base_spins, row + nx),
+                    );
+                    set_bit(
+                        &mut base_cut_v,
+                        u,
+                        get_bit(&base_spins, u) ^ get_bit(&base_spins, next_row + x),
+                    );
+                }
+            }
+
+            for &(wx, wy) in &[
+                (false, false),
+                (true, false),
+                (false, true),
+                (true, true),
+            ] {
+                let mut cut_h = base_cut_h.clone();
+                let mut cut_v = base_cut_v.clone();
+                if wx {
+                    for y in 0..h {
+                        toggle_bit(&mut cut_h, y * w + (w - 1));
+                    }
+                }
+                if wy {
+                    for x in 0..w {
+                        toggle_bit(&mut cut_v, (h - 1) * w + x);
+                    }
+                }
+                let mut rep_h = vec![0u64; n_words];
+                let mut rep_v = vec![0u64; n_words];
+                for k in 0..n_words {
+                    rep_h[k] = j_h[k] ^ cut_h[k];
+                    rep_v[k] = j_v[k] ^ cut_v[k];
+                }
+                assert!(check_zero_face_parity_xor(w, h, &j_h, &rep_h, &j_v, &rep_v));
+
+                for &sx in &[0usize, 1, w - 2, w - 1] {
+                    for &sy in &[0usize, 1, h - 2, h - 1] {
+                        let mut visited = vec![false; n];
+                        let mut bfs_spin = vec![0u8; n];
+                        let mut queue = Vec::with_capacity(n);
+                        visited[0] = true;
+                        queue.push(0usize);
+                        let mut head = 0usize;
+                        while head < queue.len() {
+                            let u = queue[head];
+                            head += 1;
+                            let y = u / w;
+                            let x = u % w;
+                            let su = bfs_spin[u];
+                            if !(wx && x == sx) {
+                                let v = y * w + (x + 1) % w;
+                                let p = (get_bit(&j_h, u) ^ get_bit(&rep_h, u)) as u8;
+                                if !visited[v] {
+                                    visited[v] = true;
+                                    bfs_spin[v] = su ^ p;
+                                    queue.push(v);
+                                } else {
+                                    assert_eq!(bfs_spin[v], su ^ p);
+                                }
+                            }
+                            let lx = (x + w - 1) % w;
+                            if !(wx && lx == sx) {
+                                let v = y * w + lx;
+                                let p = (get_bit(&j_h, v) ^ get_bit(&rep_h, v)) as u8;
+                                if !visited[v] {
+                                    visited[v] = true;
+                                    bfs_spin[v] = su ^ p;
+                                    queue.push(v);
+                                } else {
+                                    assert_eq!(bfs_spin[v], su ^ p);
+                                }
+                            }
+                            if !(wy && y == sy) {
+                                let v = ((y + 1) % h) * w + x;
+                                let p = (get_bit(&j_v, u) ^ get_bit(&rep_v, u)) as u8;
+                                if !visited[v] {
+                                    visited[v] = true;
+                                    bfs_spin[v] = su ^ p;
+                                    queue.push(v);
+                                } else {
+                                    assert_eq!(bfs_spin[v], su ^ p);
+                                }
+                            }
+                            let uy = (y + h - 1) % h;
+                            if !(wy && uy == sy) {
+                                let v = uy * w + x;
+                                let p = (get_bit(&j_v, v) ^ get_bit(&rep_v, v)) as u8;
+                                if !visited[v] {
+                                    visited[v] = true;
+                                    bfs_spin[v] = su ^ p;
+                                    queue.push(v);
+                                } else {
+                                    assert_eq!(bfs_spin[v], su ^ p);
+                                }
+                            }
+                        }
+                        assert_eq!(queue.len(), n);
+                        let mut bfs_bits = vec![0u64; n_words];
+                        for (u, &s) in bfs_spin.iter().enumerate() {
+                            if s != 0 {
+                                bfs_bits[u >> 6] |= 1u64 << (u & 63);
+                            }
+                        }
+
+                        let norm = project_seam_spins_packed(
+                            w, h, &j_h, &j_v, &rep_h, &rep_v, sx, sy, true,
+                        );
+                        assert_eq!(norm, bfs_bits);
+
+                        let unnorm = project_seam_spins_packed(
+                            w, h, &j_h, &j_v, &rep_h, &rep_v, sx, sy, false,
+                        );
+                        let start_u = ((sy + 1) % h) * w + ((sx + 1) % w);
+                        assert!(!get_bit(&unnorm, start_u));
+                        let mut expected_unnorm = bfs_bits;
+                        if get_bit(&expected_unnorm, start_u) {
+                            for word in &mut expected_unnorm {
+                                *word = !*word;
+                            }
+                            expected_unnorm[n_words - 1] &= last_word_mask(n);
+                        }
+                        assert_eq!(unnorm, expected_unnorm);
+                    }
+                }
+            }
+        }
     }
 }

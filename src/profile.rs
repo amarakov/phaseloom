@@ -48,16 +48,20 @@ impl GraphProfile {
             0.0
         };
         let mean_abs_weight = if m > 0 {
-            let sum_abs: u128 = graph
-                .edges()
-                .iter()
-                .map(|&(_, _, w)| u128::from(w.unsigned_abs()))
-                .sum();
-            let avg = (sum_abs as f64) / (m as f64);
-            if avg > 0.0 {
-                avg
-            } else {
+            if graph.unit_weights() {
                 1.0
+            } else {
+                let sum_abs: u128 = graph
+                    .edges()
+                    .iter()
+                    .map(|&(_, _, w)| u128::from(w.unsigned_abs()))
+                    .sum();
+                let avg = (sum_abs as f64) / (m as f64);
+                if avg > 0.0 {
+                    avg
+                } else {
+                    1.0
+                }
             }
         } else if graph.nonzero_fields() > 0 {
             let sum_abs: u128 = graph

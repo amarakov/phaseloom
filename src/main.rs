@@ -74,8 +74,8 @@ struct SolveArgs {
     stop_on_target: bool,
     #[arg(long, help = "Certifier tie-break attempts on 2D signed torus")]
     certify_attempts: Option<usize>,
-    #[arg(long, default_value_t = 0, help = "Khoshbakht-Weigel (W-2)x(H-2) planar MWPM windows after torus certifier")]
-    kw_windows: usize,
+    #[arg(long, help = "Khoshbakht-Weigel (W-2)x(H-2) planar MWPM windows after torus certifier")]
+    kw_windows: Option<usize>,
     #[arg(long, default_value_t = false, help = "Include per-trial best spin vector (0/1 string of length N) in JSON output")]
     emit_spins: bool,
     #[arg(long, help = "Write full JSON solve report to PATH")]
@@ -320,6 +320,9 @@ fn run() -> Result<(), String> {
 
             let lower_kernel = kernel.to_ascii_lowercase();
             if matches!(lower_kernel.as_str(), "s3-f32" | "s3-cayley" | "s3-fast") {
+                if trials == 0 {
+                    return Err("trials must be >= 1".to_string());
+                }
                 let retraction = S3RetractionMode::parse(&s3_retraction)?;
                 let ps = PairSchedule::parse(&pair_schedule)?;
                 let n_cores = cores.unwrap_or_else(num_cpus::get).max(1);
@@ -340,8 +343,8 @@ fn run() -> Result<(), String> {
                 let mut sum_cut = 0i128;
                 let mut min_cut = i64::MAX;
                 let mut hits = 0usize;
-                let mut trial_outputs = Vec::with_capacity(trials.max(1));
-                for t in 0..trials.max(1) {
+                let mut trial_outputs = Vec::with_capacity(trials);
+                for t in 0..trials {
                     let t_seed = seed.wrapping_add((t as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
                     let fcfg = S3FastConfig {
                         replicas: r_eff,
@@ -356,12 +359,15 @@ fn run() -> Result<(), String> {
                         seed: t_seed,
                         cores: n_cores,
                     };
-                    let res = solve_s3_f32_w8(&graph, &coloring, &fcfg)?;
+                    let mut res = solve_s3_f32_w8(&graph, &coloring, &fcfg)?;
                     if res.best_cut > best_cut {
                         best_cut = res.best_cut;
                         best_ising = res.best_ising_energy;
-                        best_bits.clone_from(&res.best_bits);
+                        if emit_spins && json_out.is_some() {
+                            best_bits = std::mem::take(&mut res.best_bits);
+                        }
                     }
+                    res.best_bits = Vec::new();
                     if res.best_cut < min_cut {
                         min_cut = res.best_cut;
                     }
@@ -453,6 +459,7 @@ fn run() -> Result<(), String> {
             if no_certify {
                 cfg.certify_torus = false;
                 cfg.warm_start_mwpm = false;
+                cfg.kw_windows = 0;
             }
             if no_warm_start {
                 cfg.warm_start_mwpm = false;
@@ -497,7 +504,12 @@ fn run() -> Result<(), String> {
             if let Some(att) = certify_attempts {
                 cfg.certify_attempts = att;
             }
-            cfg.kw_windows = if profile.has_fields { 0 } else { kw_windows };
+            if let Some(kw) = kw_windows {
+                cfg.kw_windows = kw;
+            }
+            if profile.has_fields || !cfg.certify_torus {
+                cfg.kw_windows = 0;
+            }
             cfg.pair_schedule = PairSchedule::parse(&pair_schedule)?;
 
             let pmode = ParallelMode::parse(&parallel_mode)?;
@@ -682,7 +694,7 @@ fn run() -> Result<(), String> {
             let dt = t0.elapsed().as_secs_f64();
             let out = match res {
                 Some((dec, repair, torus_warm)) => {
-                    let direct = dec.first_witness.is_some();
+                    let direct = dec.has_direct_witness;
                     let u = dec.upper_bound;
                     if !direct && kw_windows > 0 && dec.width >= 4 && dec.height >= 4 {
                         let kw = solve_kw_from_repair_with_warm(

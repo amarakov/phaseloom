@@ -5,7 +5,7 @@ use crate::kw_window::solve_kw_from_repair_with_warm;
 use crate::msc::{
     FastXoshiro256Pp, GeneralMetropolisGraph, MscAcceptParams, MscBatchState, MscBipartiteGraph,
 };
-use crate::profile::{GraphProfile, KernelKind, ParallelMode, SolveConfig};
+use crate::profile::{GraphProfile, KernelKind, ParallelMode, SolveConfig, TopologyClass};
 use crate::rgcx::{
     best_cut_and_idx, PairSchedule, RgcxEngine, RgcxPassStats, RgcxReplica, S1Replica,
     S3ReplicaF64,
@@ -16,7 +16,7 @@ use crate::s3::{
     S3StateF32W8, S3StateF64, S3StateF64W4,
 };
 use crate::torus_cert::{
-    certify_torus_graph_with_options, project_mwpm_seam_spins, warm_start_seam_coords,
+    certify_torus_graph_with_dims, project_mwpm_seam_spins, warm_start_seam_coords,
     TorusMatchingRepair,
 };
 use rand::{Rng, SeedableRng};
@@ -2182,6 +2182,10 @@ pub fn run_solve_batch(
         config.warm_start_mwpm = false;
         config.kw_windows = 0;
     }
+    if !config.certify_torus {
+        config.warm_start_mwpm = false;
+        config.kw_windows = 0;
+    }
     config.validate()?;
     if opts.trials == 0 {
         return Err("trials must be >= 1".to_string());
@@ -2197,8 +2201,13 @@ pub fn run_solve_batch(
         let t_cert = Instant::now();
         let cert_threads = opts.cores.max(1);
         let want_warm = config.kw_windows > 0;
-        if let Some((dec, repair, torus_warm)) = certify_torus_graph_with_options(
+        let known_dims = match profile.topology {
+            TopologyClass::SignedTorus2D { width, height } => Some((width, height)),
+            _ => None,
+        };
+        if let Some((dec, repair, torus_warm)) = certify_torus_graph_with_dims(
             &graph,
+            known_dims,
             config.certify_attempts,
             opts.seed,
             true,
@@ -2207,7 +2216,7 @@ pub fn run_solve_batch(
         )? {
             let certify_time_s = t_cert.elapsed().as_secs_f64();
             let u = dec.upper_bound;
-            let direct = dec.first_witness.is_some();
+            let direct = dec.has_direct_witness;
             if effective_target.is_none() {
                 effective_target = Some(u);
                 effective_stop = true;
@@ -3351,7 +3360,7 @@ mod tests {
                 let (n, edges) = generate_torus_edges(TorusDim::D2, length, seed).unwrap();
                 let g = Graph::from_edges(n, edges).unwrap();
                 if let Some((dec, repair)) = certify_torus_graph(&g, 1, seed, true).unwrap() {
-                    if dec.first_witness.is_none() {
+                    if !dec.has_direct_witness {
                         let kw = solve_kw_from_repair(&g, &repair, 1).unwrap();
                         if !kw.certified_optimal {
                             return (g, seed, kw.best_cut, kw.best_bits);
