@@ -1,3 +1,7 @@
+use crate::bit_torus::{
+    build_kw_window_defects_packed, cut_bits_packed, last_word_mask, set_bit, toggle_bit,
+    write_kw_window_spins_packed,
+};
 use crate::graph::{Adjacency, Graph, INDEX_MASK_U32, SIGN_BIT_U32};
 use crate::torus_cert::{
     certify_torus_graph_with_options, detect_signed_torus_dimensions, project_mwpm_seam_spins,
@@ -6,7 +10,7 @@ use crate::torus_cert::{
 use serde::{Deserialize, Serialize};
 use std::time::Instant;
 use warpblossom::{
-    BoundaryMode, NodeId, SolverConfig, Topology, WarmState, WarpBlossomSolver, WeightMode,
+    BoundaryMode, SolverConfig, Topology, WarmState, WarpBlossomSolver, WeightMode,
     WindowPlacement,
 };
 
@@ -14,8 +18,8 @@ use warpblossom::{
 pub struct TorusWindowGrid {
     width: usize,
     height: usize,
-    horiz_prefer_cut: Vec<bool>,
-    vert_prefer_cut: Vec<bool>,
+    horiz_prefer_cut: Vec<u64>,
+    vert_prefer_cut: Vec<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,19 +59,144 @@ pub struct KwSolveResult {
     pub window_records: Vec<KwWindowRecord>,
 }
 
+#[cfg(test)]
 #[inline]
 fn get_spin_bit(spins: &[u64], u: usize) -> bool {
     ((spins[u >> 6] >> (u & 63)) & 1) != 0
 }
 
+#[cfg(test)]
 #[inline]
 fn set_spin_bit(spins: &mut [u64], u: usize, val: bool) {
-    let mask = 1u64 << (u & 63);
-    if val {
-        spins[u >> 6] |= mask;
-    } else {
-        spins[u >> 6] &= !mask;
+    set_bit(spins, u, val);
+}
+
+struct WindowSolveStep {
+    anchor: (usize, usize),
+    old_cut: i64,
+    cut: i64,
+    odd_faces: usize,
+    repair_cost: usize,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_window_packed_into(
+    w: usize,
+    h: usize,
+    horiz_prefer_cut: &[u64],
+    vert_prefer_cut: &[u64],
+    spins: &mut [u64],
+    prefer_cut_eff_h: &mut [u64],
+    x0: usize,
+    y0: usize,
+    solver: &mut WarpBlossomSolver,
+    warm_state: Option<WarmState>,
+    known_old_cut: Option<i64>,
+) -> Result<(WindowSolveStep, WarmState), String> {
+    let ax = x0 % w;
+    let ay = y0 % h;
+    let iw = w - 2;
+    let ih = h - 2;
+    let dw = iw + 1;
+    let dh = ih + 1;
+    let num_faces = dw * dh;
+    if num_faces > (u32::MAX as usize) / 4 {
+        return Err(format!(
+            "dual face count {} exceeds warpblossom index limit",
+            num_faces
+        ));
     }
+
+    let old_cut = known_old_cut
+        .unwrap_or_else(|| cut_bits_packed(w, h, horiz_prefer_cut, vert_prefer_cut, spins));
+    debug_assert_eq!(
+        old_cut,
+        cut_bits_packed(w, h, horiz_prefer_cut, vert_prefer_cut, spins)
+    );
+
+    let defects = build_kw_window_defects_packed(
+        w,
+        h,
+        horiz_prefer_cut,
+        vert_prefer_cut,
+        spins,
+        ax,
+        ay,
+        prefer_cut_eff_h,
+    );
+    let odd_faces = defects.len();
+
+    let placement = WindowPlacement::from_kw_anchor(w as u32, h as u32, ax as u32, ay as u32);
+    let (sol, next_warm) = if let Some(ws) = warm_state {
+        let out = solver
+            .re_solve_window(&ws, placement, &defects, None)
+            .map_err(|e| format!("warpblossom window warm solve failed: {}", e))?;
+        drop(ws);
+        out
+    } else {
+        let (sol, ws) = solver
+            .solve_with_warm_state(&defects, None)
+            .map_err(|e| format!("warpblossom window solve failed: {}", e))?;
+        (sol, ws.with_placement(placement))
+    };
+    drop(defects);
+
+    let mut path_len = 0u64;
+    for pair in &sol.pairs {
+        let f1 = pair.u.index();
+        let f2 = pair
+            .v
+            .ok_or_else(|| "unexpected virtual matching on open planar window".to_string())?
+            .index();
+        let y1 = f1 / dw;
+        let x1 = f1 - y1 * dw;
+        let y2 = f2 / dw;
+        let x2 = f2 - y2 * dw;
+        path_len += (x1.abs_diff(x2) + y1.abs_diff(y2)) as u64;
+        let (y_lo, y_hi) = if y1 <= y2 { (y1, y2) } else { (y2, y1) };
+        let mut idx = y_lo * dw + x2;
+        for _ in y_lo..y_hi {
+            toggle_bit(prefer_cut_eff_h, idx);
+            idx += dw;
+        }
+    }
+    let sol_total_weight = sol.total_weight;
+    let sol_dual_objective_2x = sol.dual_objective_2x;
+    drop(sol);
+
+    let repair_cost =
+        usize::try_from(path_len).map_err(|_| "window repair size overflow".to_string())?;
+    let expected_dual = i64::try_from(path_len)
+        .ok()
+        .and_then(|c| c.checked_mul(2))
+        .ok_or_else(|| "window repair size overflow".to_string())?;
+    if path_len != sol_total_weight || sol_dual_objective_2x != expected_dual {
+        return Err(format!(
+            "planar window matching cost ({}) differs from solver dual bound ({})",
+            expected_dual, sol_dual_objective_2x
+        ));
+    }
+
+    write_kw_window_spins_packed(w, h, ax, ay, prefer_cut_eff_h, spins);
+
+    let new_cut = cut_bits_packed(w, h, horiz_prefer_cut, vert_prefer_cut, spins);
+    if new_cut < old_cut {
+        return Err(format!(
+            "planar window decreased cut from {} to {}",
+            old_cut, new_cut
+        ));
+    }
+
+    Ok((
+        WindowSolveStep {
+            anchor: (ax, ay),
+            old_cut,
+            cut: new_cut,
+            odd_faces,
+            repair_cost,
+        },
+        next_warm,
+    ))
 }
 
 fn lookup_prefer_cut(row: &[u32; 4], target: usize) -> Option<bool> {
@@ -96,19 +225,26 @@ impl TorusWindowGrid {
         };
         let n = width * height;
         assert_eq!(adj4.len(), n);
-        let mut horiz_prefer_cut = vec![false; n];
-        let mut vert_prefer_cut = vec![false; n];
+        let n_words = n.div_ceil(64);
+        let mut horiz_prefer_cut = vec![0u64; n_words];
+        let mut vert_prefer_cut = vec![0u64; n_words];
         for y in 0..height {
-            let ny = (y + 1) % height;
+            let row = y * width;
+            let next_row = if y + 1 == height { 0 } else { row + width };
             for x in 0..width {
-                let nx = (x + 1) % width;
-                let u = y * width + x;
-                let right = y * width + nx;
-                let down = ny * width + x;
-                horiz_prefer_cut[u] = lookup_prefer_cut(&adj4[u], right)
-                    .ok_or_else(|| format!("missing horizontal edge from vertex {}", u))?;
-                vert_prefer_cut[u] = lookup_prefer_cut(&adj4[u], down)
-                    .ok_or_else(|| format!("missing vertical edge from vertex {}", u))?;
+                let u = row + x;
+                let right = row + if x + 1 == width { 0 } else { x + 1 };
+                let down = next_row + x;
+                if lookup_prefer_cut(&adj4[u], right)
+                    .ok_or_else(|| format!("missing horizontal edge from vertex {}", u))?
+                {
+                    set_bit(&mut horiz_prefer_cut, u, true);
+                }
+                if lookup_prefer_cut(&adj4[u], down)
+                    .ok_or_else(|| format!("missing vertical edge from vertex {}", u))?
+                {
+                    set_bit(&mut vert_prefer_cut, u, true);
+                }
             }
         }
         Ok(Self {
@@ -116,6 +252,28 @@ impl TorusWindowGrid {
             height,
             horiz_prefer_cut,
             vert_prefer_cut,
+        })
+    }
+
+    pub fn from_repair(repair: &TorusMatchingRepair) -> Result<Self, String> {
+        let width = repair.width;
+        let height = repair.height;
+        if width < 4 || height < 4 {
+            return Err(format!(
+                "planar (W-2)x(H-2) window requires W >= 4 and H >= 4, got {}x{}",
+                width, height
+            ));
+        }
+        let n = width * height;
+        let n_words = n.div_ceil(64);
+        if repair.prefer_cut_h.len() != n_words || repair.prefer_cut_v.len() != n_words {
+            return Err("repair prefer_cut buffer length does not match torus dimensions".into());
+        }
+        Ok(Self {
+            width,
+            height,
+            horiz_prefer_cut: repair.prefer_cut_h.clone(),
+            vert_prefer_cut: repair.prefer_cut_v.clone(),
         })
     }
 
@@ -129,6 +287,7 @@ impl TorusWindowGrid {
         self.height
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn solve_window_with_warm(
         &self,
         graph: &Graph,
@@ -137,10 +296,12 @@ impl TorusWindowGrid {
         y0: usize,
         solver: &mut WarpBlossomSolver,
         warm_state: Option<WarmState>,
+        known_old_cut: Option<i64>,
     ) -> Result<(WindowSolveResult, WarmState), String> {
         let w = self.width;
         let h = self.height;
         let n = w * h;
+        let n_words = n.div_ceil(64);
         assert_eq!(graph.num_nodes(), n);
         if spins.len() < graph.num_words() {
             return Err(format!(
@@ -149,236 +310,35 @@ impl TorusWindowGrid {
                 graph.num_words()
             ));
         }
-
-        let ax = x0 % w;
-        let ay = y0 % h;
-        let iw = w - 2;
+        let dw = w - 1;
         let ih = h - 2;
-        let dw = iw + 1;
-        let dh = ih + 1;
-        let num_faces = dw * dh;
-        if num_faces > (u32::MAX as usize) / 4 {
-            return Err(format!(
-                "dual face count {} exceeds warpblossom index limit",
-                num_faces
-            ));
+        let mut prefer_cut_eff_h = vec![0u64; (dw * ih).div_ceil(64)];
+        let mut new_spins = spins[..n_words].to_vec();
+        if let Some(last) = new_spins.last_mut() {
+            *last &= last_word_mask(n);
         }
-
-        let old_cut = graph.calculate_cut_bits(spins);
-
-        let mut prefer_cut_eff_h = vec![false; dw * ih];
-        let mut prefer_cut_eff_v = vec![false; iw * dh];
-        let mut face_odd = vec![false; num_faces];
-
-        for iy in 0..ih {
-            let ty = (ay + 2 + iy) % h;
-            let row_base = ty * w;
-            for gx in 0..dw {
-                let tx_left = (ax + 1 + gx) % w;
-                let u_left = row_base + tx_left;
-                let mut pref = self.horiz_prefer_cut[u_left];
-                if gx == 0 {
-                    pref ^= get_spin_bit(spins, u_left);
-                } else if gx == iw {
-                    let tx_right = (ax + 2 + gx) % w;
-                    let u_right = row_base + tx_right;
-                    pref ^= get_spin_bit(spins, u_right);
-                }
-                prefer_cut_eff_h[iy * dw + gx] = pref;
-                if pref {
-                    face_odd[iy * dw + gx] ^= true;
-                    face_odd[(iy + 1) * dw + gx] ^= true;
-                }
-            }
-        }
-
-        for gy in 0..dh {
-            let ty_top = (ay + 1 + gy) % h;
-            let top_base = ty_top * w;
-            let ty_bot = (ay + 2 + gy) % h;
-            let bot_base = ty_bot * w;
-            for ix in 0..iw {
-                let tx = (ax + 2 + ix) % w;
-                let u_top = top_base + tx;
-                let mut pref = self.vert_prefer_cut[u_top];
-                if gy == 0 {
-                    pref ^= get_spin_bit(spins, u_top);
-                } else if gy == ih {
-                    let u_bot = bot_base + tx;
-                    pref ^= get_spin_bit(spins, u_bot);
-                }
-                prefer_cut_eff_v[gy * iw + ix] = pref;
-                if pref {
-                    face_odd[gy * dw + ix] ^= true;
-                    face_odd[gy * dw + ix + 1] ^= true;
-                }
-            }
-        }
-
-        let defect_count = face_odd.iter().filter(|&&odd| odd).count();
-        let mut defects = Vec::with_capacity(defect_count);
-        for (f, &odd) in face_odd.iter().enumerate() {
-            if odd {
-                defects.push(NodeId(f as u32));
-            }
-        }
-        drop(face_odd);
-        assert_eq!(defects.len() % 2, 0);
-        let odd_faces = defects.len();
-
-        let placement = WindowPlacement::from_kw_anchor(w as u32, h as u32, ax as u32, ay as u32);
-        let (sol, next_warm) = if let Some(ws) = warm_state {
-            let out = solver
-                .re_solve_window(&ws, placement, &defects, None)
-                .map_err(|e| format!("warpblossom window warm solve failed: {}", e))?;
-            drop(ws);
-            out
-        } else {
-            let (sol, ws) = solver
-                .solve_with_warm_state(&defects, None)
-                .map_err(|e| format!("warpblossom window solve failed: {}", e))?;
-            (sol, ws.with_placement(placement))
-        };
-        drop(defects);
-
-        let mut repaired_h = vec![false; dw * ih];
-        let mut repaired_v = vec![false; iw * dh];
-
-        for pair in &sol.pairs {
-            let f1 = pair.u.index();
-            let f2 = pair
-                .v
-                .ok_or_else(|| "unexpected virtual matching on open planar window".to_string())?
-                .index();
-            let mut x = f1 % dw;
-            let mut y = f1 / dw;
-            let x2 = f2 % dw;
-            let y2 = f2 / dw;
-
-            while x < x2 {
-                repaired_v[y * iw + x] ^= true;
-                x += 1;
-            }
-            while x > x2 {
-                x -= 1;
-                repaired_v[y * iw + x] ^= true;
-            }
-            while y < y2 {
-                repaired_h[y * dw + x] ^= true;
-                y += 1;
-            }
-            while y > y2 {
-                y -= 1;
-                repaired_h[y * dw + x] ^= true;
-            }
-        }
-        let sol_total_weight = sol.total_weight;
-        let sol_dual_objective_2x = sol.dual_objective_2x;
-        drop(sol);
-
-        let repair_cost = repaired_h.iter().filter(|&&b| b).count()
-            + repaired_v.iter().filter(|&&b| b).count();
-        let expected_dual = i64::try_from(repair_cost)
-            .ok()
-            .and_then(|c| c.checked_mul(2))
-            .ok_or_else(|| "window repair size overflow".to_string())?;
-        if repair_cost as u64 != sol_total_weight || sol_dual_objective_2x != expected_dual {
-            return Err(format!(
-                "planar window matching cost ({}) differs from solver dual bound ({})",
-                expected_dual, sol_dual_objective_2x
-            ));
-        }
-
-        for (dst, &r) in prefer_cut_eff_h.iter_mut().zip(&repaired_h) {
-            *dst ^= r;
-        }
-        drop(repaired_h);
-        for (dst, &r) in prefer_cut_eff_v.iter_mut().zip(&repaired_v) {
-            *dst ^= r;
-        }
-        drop(repaired_v);
-        let cut_eff_h = prefer_cut_eff_h;
-        let cut_eff_v = prefer_cut_eff_v;
-
-        let mut interior_spin = vec![0u8; iw * ih];
-        for iy in 0..ih {
-            let row_spin = iy * iw;
-            let row_h = iy * dw;
-            interior_spin[row_spin] = cut_eff_h[row_h] as u8;
-            for ix in 1..iw {
-                interior_spin[row_spin + ix] =
-                    interior_spin[row_spin + ix - 1] ^ (cut_eff_h[row_h + ix] as u8);
-            }
-        }
-
-        for iy in 0..ih {
-            for gx in 0..dw {
-                let left = if gx == 0 {
-                    0u8
-                } else {
-                    interior_spin[iy * iw + gx - 1]
-                };
-                let right = if gx == iw {
-                    0u8
-                } else {
-                    interior_spin[iy * iw + gx]
-                };
-                if ((left ^ right) != 0) != cut_eff_h[iy * dw + gx] {
-                    return Err("reconstructed interior spins failed horizontal edge check".into());
-                }
-            }
-        }
-        drop(cut_eff_h);
-        for gy in 0..dh {
-            for ix in 0..iw {
-                let top = if gy == 0 {
-                    0u8
-                } else {
-                    interior_spin[(gy - 1) * iw + ix]
-                };
-                let bot = if gy == ih {
-                    0u8
-                } else {
-                    interior_spin[gy * iw + ix]
-                };
-                if ((top ^ bot) != 0) != cut_eff_v[gy * iw + ix] {
-                    return Err("reconstructed interior spins failed vertical edge check".into());
-                }
-            }
-        }
-        drop(cut_eff_v);
-
-        let mut new_spins = spins[..graph.num_words()].to_vec();
-        for iy in 0..ih {
-            let ty = (ay + 2 + iy) % h;
-            let row_base = ty * w;
-            let spin_row = iy * iw;
-            for ix in 0..iw {
-                let tx = (ax + 2 + ix) % w;
-                set_spin_bit(
-                    &mut new_spins,
-                    row_base + tx,
-                    interior_spin[spin_row + ix] != 0,
-                );
-            }
-        }
-        drop(interior_spin);
-
-        let new_cut = graph.calculate_cut_bits(&new_spins);
-        if new_cut < old_cut {
-            return Err(format!(
-                "planar window decreased cut from {} to {}",
-                old_cut, new_cut
-            ));
-        }
-
+        let (step, next_warm) = solve_window_packed_into(
+            w,
+            h,
+            &self.horiz_prefer_cut,
+            &self.vert_prefer_cut,
+            &mut new_spins,
+            &mut prefer_cut_eff_h,
+            x0,
+            y0,
+            solver,
+            warm_state,
+            known_old_cut,
+        )?;
+        drop(prefer_cut_eff_h);
+        debug_assert_eq!(step.cut, graph.calculate_cut_bits(&new_spins));
         Ok((
             WindowSolveResult {
-                anchor: (ax, ay),
-                old_cut,
-                cut: new_cut,
-                odd_faces,
-                repair_cost,
+                anchor: step.anchor,
+                old_cut: step.old_cut,
+                cut: step.cut,
+                odd_faces: step.odd_faces,
+                repair_cost: step.repair_cost,
                 spins: new_spins,
             },
             next_warm,
@@ -405,7 +365,8 @@ impl TorusWindowGrid {
         };
         let mut solver = WarpBlossomSolver::new(topo, WeightMode::UnitWeight, cfg)
             .map_err(|e| format!("warpblossom window init failed: {}", e))?;
-        let (res, _warm) = self.solve_window_with_warm(graph, spins, x0, y0, &mut solver, None)?;
+        let (res, _warm) =
+            self.solve_window_with_warm(graph, spins, x0, y0, &mut solver, None, None)?;
         Ok(res)
     }
 }
@@ -460,6 +421,12 @@ pub fn solve_kw_from_repair_with_warm(
     let t0 = Instant::now();
     let w = repair.width;
     let h = repair.height;
+    let n = w * h;
+    let n_words = n.div_ceil(64);
+    assert_eq!(graph.num_nodes(), n);
+    if repair.prefer_cut_h.len() != n_words || repair.prefer_cut_v.len() != n_words {
+        return Err("repair prefer_cut buffer length does not match torus dimensions".into());
+    }
     let u = repair.upper_bound;
     let direct = !repair.winding[0] && !repair.winding[1];
     let seam_x = w / 2;
@@ -470,7 +437,14 @@ pub fn solve_kw_from_repair_with_warm(
     }
 
     let mut cur_spins = project_mwpm_seam_spins(repair, seam_x, seam_y);
-    let init_cut = graph.calculate_cut_bits(&cur_spins);
+    let init_cut = cut_bits_packed(
+        w,
+        h,
+        &repair.prefer_cut_h,
+        &repair.prefer_cut_v,
+        &cur_spins,
+    );
+    debug_assert_eq!(init_cut, graph.calculate_cut_bits(&cur_spins));
     assert!(init_cut <= u);
 
     if direct || init_cut == u || kw_windows == 0 {
@@ -491,7 +465,13 @@ pub fn solve_kw_from_repair_with_warm(
         });
     }
 
-    let grid = TorusWindowGrid::from_graph(graph)?;
+    if w < 4 || h < 4 {
+        return Err(format!(
+            "planar (W-2)x(H-2) window requires W >= 4 and H >= 4, got {}x{}",
+            w, h
+        ));
+    }
+
     let topo = Topology::PlanarGrid2D {
         width: (w - 1) as u32,
         height: (h - 1) as u32,
@@ -506,6 +486,9 @@ pub fn solve_kw_from_repair_with_warm(
     let mut solver = WarpBlossomSolver::new(topo, WeightMode::UnitWeight, cfg)
         .map_err(|e| format!("warpblossom kw solver init failed: {}", e))?;
 
+    let dw = w - 1;
+    let ih = h - 2;
+    let mut prefer_cut_eff_h = vec![0u64; (dw * ih).div_ceil(64)];
     let mut cur_cut = init_cut;
     let mut records = Vec::with_capacity(kw_windows);
 
@@ -513,29 +496,33 @@ pub fn solve_kw_from_repair_with_warm(
         let (ax, ay) = kw_window_anchor(w, h, win_idx);
         let tw = Instant::now();
         let cold_serial_win0 = win_idx == 0 && cur_warm.is_none() && threads <= 1;
-        let (res, next_warm) = grid.solve_window_with_warm(
-            graph,
-            &cur_spins,
+        let (step, next_warm) = solve_window_packed_into(
+            w,
+            h,
+            &repair.prefer_cut_h,
+            &repair.prefer_cut_v,
+            &mut cur_spins,
+            &mut prefer_cut_eff_h,
             ax,
             ay,
             &mut solver,
             cur_warm.take(),
+            Some(cur_cut),
         )?;
         let win_s = tw.elapsed().as_secs_f64();
         cur_warm = Some(next_warm);
-        assert!(res.cut >= cur_cut);
-        assert!(res.cut <= u);
+        assert!(step.cut >= cur_cut);
+        assert!(step.cut <= u);
         records.push(KwWindowRecord {
             window_idx: win_idx,
-            anchor: res.anchor,
+            anchor: step.anchor,
             cut_before: cur_cut,
-            cut_after: res.cut,
-            odd_faces: res.odd_faces,
-            repair_cost: res.repair_cost,
+            cut_after: step.cut,
+            odd_faces: step.odd_faces,
+            repair_cost: step.repair_cost,
             elapsed_s: win_s,
         });
-        cur_cut = res.cut;
-        cur_spins = res.spins;
+        cur_cut = step.cut;
         if cur_cut == u {
             break;
         }
@@ -545,6 +532,7 @@ pub fn solve_kw_from_repair_with_warm(
                 .map_err(|e| format!("warpblossom kw solver reinit failed: {}", e))?;
         }
     }
+    drop(prefer_cut_eff_h);
     drop(cur_warm);
     drop(solver);
 
@@ -756,7 +744,7 @@ mod tests {
                     certify_torus_graph_with_options(&g, 1, seed, true, 1, true)
                         .unwrap()
                         .unwrap();
-                if dec.first_witness.is_some() {
+                if dec.has_direct_witness {
                     let kw0 =
                         solve_kw_from_repair_with_warm(&g, &repair, torus_warm, 4, 1).unwrap();
                     assert!(kw0.certified_direct);
@@ -831,7 +819,7 @@ mod tests {
                         .unwrap()
                         .unwrap();
                 assert_eq!(dec_mt.upper_bound, dec.upper_bound);
-                if dec_mt.first_witness.is_none() {
+                if !dec_mt.has_direct_witness {
                     assert!(torus_warm_mt.is_some());
                     let mt_warm_res =
                         solve_kw_from_repair_with_warm(&g, &repair_mt, torus_warm_mt, 6, 2)
@@ -883,7 +871,15 @@ mod tests {
                     for win_idx in 0..3 {
                         let (ax, ay) = kw_window_anchor(side, side, win_idx);
                         let (wres, next_warm) = grid
-                            .solve_window_with_warm(&g, &spins, ax, ay, &mut solver, cur_warm.take())
+                            .solve_window_with_warm(
+                                &g,
+                                &spins,
+                                ax,
+                                ay,
+                                &mut solver,
+                                cur_warm.take(),
+                                Some(prev_cut),
+                            )
                             .unwrap();
                         cur_warm = Some(next_warm);
                         assert!(wres.cut >= prev_cut);
