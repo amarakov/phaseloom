@@ -5,6 +5,9 @@ use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_GRAPH_ID: AtomicU64 = AtomicU64::new(1);
 
 pub const SIGN_BIT_U32: u32 = 1u32 << 31;
 pub const INDEX_MASK_U32: u32 = 0x7FFF_FFFF;
@@ -23,6 +26,7 @@ pub enum Adjacency {
 
 #[derive(Debug, Clone)]
 pub struct Graph {
+    graph_id: u64,
     num_nodes: usize,
     num_words: usize,
     last_word_mask: u64,
@@ -271,6 +275,7 @@ impl Graph {
         };
 
         Ok(Self {
+            graph_id: NEXT_GRAPH_ID.fetch_add(1, Ordering::Relaxed),
             num_nodes,
             num_words,
             last_word_mask,
@@ -288,6 +293,11 @@ impl Graph {
             weights_fit_i8,
             total_edge_weight,
         })
+    }
+
+    #[inline]
+    pub fn graph_id(&self) -> u64 {
+        self.graph_id
     }
 
     #[inline]
@@ -1068,30 +1078,49 @@ fn load_gset_reader_with_cap<R: BufRead>(
 
 #[derive(Debug, Clone)]
 pub struct VertexColoring {
+    graph_id: u64,
+    num_nodes: usize,
     is_bipartite: bool,
     colors: Vec<Vec<u32>>,
 }
 
 impl VertexColoring {
     pub fn compute(graph: &Graph) -> Self {
+        let graph_id = graph.graph_id();
         let n = graph.num_nodes();
         if n == 0 {
             return Self {
+                graph_id,
+                num_nodes: 0,
                 is_bipartite: true,
                 colors: Vec::new(),
             };
         }
         if let Some(two_colors) = try_bfs_two_color(graph) {
             return Self {
+                graph_id,
+                num_nodes: n,
                 is_bipartite: true,
                 colors: two_colors,
             };
         }
         let greedy_colors = greedy_vertex_color(graph);
         Self {
+            graph_id,
+            num_nodes: n,
             is_bipartite: false,
             colors: greedy_colors,
         }
+    }
+
+    #[inline]
+    pub fn graph_id(&self) -> u64 {
+        self.graph_id
+    }
+
+    #[inline]
+    pub fn num_nodes(&self) -> usize {
+        self.num_nodes
     }
 
     #[inline]

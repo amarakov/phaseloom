@@ -201,6 +201,13 @@ impl PreparedSolver {
         torus_repair: Option<TorusMatchingRepair>,
         enable_rcm_reorder: bool,
     ) -> Result<Self, String> {
+        if coloring.graph_id() != graph.graph_id() {
+            return Err(format!(
+                "coloring graph_id {} does not match graph graph_id {}",
+                coloring.graph_id(),
+                graph.graph_id()
+            ));
+        }
         let (graph, coloring, new_to_old) = if enable_rcm_reorder {
             let (maybe_reordered, map) =
                 graph.into_reordered_color_contiguous_rcm_guarded(&coloring);
@@ -267,7 +274,24 @@ impl PreparedSolver {
     pub fn max_inside_parallelism(&self, cfg: &SolveConfig) -> usize {
         let r = cfg.replicas.max(1);
         match cfg.kernel {
-            KernelKind::S1 => r,
+            KernelKind::S1 => {
+                let nb = if r % 16 == 0 {
+                    r / 16
+                } else {
+                    r.div_ceil(8)
+                };
+                if cfg.no_rgcx || r < 2 {
+                    if cfg.warm_start_mwpm && self.torus_repair.is_some() {
+                        let rand_frac = cfg.warm_start_random_frac.clamp(0.0, 1.0);
+                        let n_warm = (((1.0 - rand_frac) * (r as f64)).round() as usize).min(r);
+                        nb.max(n_warm).max(1)
+                    } else {
+                        nb.max(1)
+                    }
+                } else {
+                    r
+                }
+            }
             KernelKind::S3 => {
                 if r % 8 == 0 && (cfg.no_rgcx || r < 2) {
                     r.max(self.graph.num_nodes().div_ceil(4096)).max(1)
@@ -293,6 +317,16 @@ impl PreparedSolver {
     ) -> usize {
         let num_nodes = self.graph.num_nodes();
         let replicas = cfg.replicas;
+        if cfg.kernel == KernelKind::S3 && replicas > 0 && replicas % 8 == 0 {
+            return estimate_s3_f32_working_set_bytes(
+                num_nodes,
+                self.graph.has_fields(),
+                replicas,
+                cfg.no_rgcx,
+                cfg.s3_random_cuts,
+                workers_per_trial,
+            );
+        }
         let words = num_nodes.div_ceil(64);
         let workers = workers_per_trial.max(1);
         let bits_bytes = replicas
@@ -301,36 +335,16 @@ impl PreparedSolver {
         let dyn_bytes = match cfg.kernel {
             KernelKind::S1 => replicas.saturating_mul(num_nodes.saturating_mul(4)),
             KernelKind::S3 => {
-                if replicas > 0 && replicas % 8 == 0 {
-                    let batch_bytes = replicas.saturating_mul(num_nodes.saturating_mul(16));
-                    let rep_cont_bytes = if cfg.no_rgcx || replicas < 2 {
-                        0
-                    } else {
-                        replicas.saturating_mul(num_nodes.saturating_mul(16))
-                    };
-                    let align_workers = if cfg.no_rgcx || replicas < 2 {
-                        replicas.min(8)
-                    } else {
-                        workers.min(replicas).max(1)
-                    };
-                    let scratch_per_worker = num_nodes
-                        .saturating_mul(2)
-                        .saturating_add(words.saturating_mul(8));
-                    let align_bytes = align_workers.saturating_mul(scratch_per_worker);
-                    batch_bytes
-                        .saturating_add(rep_cont_bytes)
-                        .saturating_add(align_bytes)
-                } else {
-                    let batch_and_cont = replicas.saturating_mul(num_nodes.saturating_mul(64));
-                    let scratch_per_worker = num_nodes
-                        .saturating_mul(2)
-                        .saturating_add(words.saturating_mul(8));
-                    let align_bytes = workers
-                        .min(replicas)
-                        .max(1)
-                        .saturating_mul(scratch_per_worker);
-                    batch_and_cont.saturating_add(align_bytes)
-                }
+                let batch_and_cont = replicas.saturating_mul(num_nodes.saturating_mul(64));
+                let scratch_node_bytes = if cfg.s3_random_cuts <= 7 { 2 } else { 9 };
+                let scratch_per_worker = num_nodes
+                    .saturating_mul(scratch_node_bytes)
+                    .saturating_add(words.saturating_mul(8));
+                let align_bytes = workers
+                    .min(replicas)
+                    .max(1)
+                    .saturating_mul(scratch_per_worker);
+                batch_and_cont.saturating_add(align_bytes)
             }
             KernelKind::MetropolisMsc => {
                 if self.msc_graph.is_some() {
@@ -419,6 +433,59 @@ impl PreparedSolver {
             }
         }
     }
+}
+
+pub fn estimate_s3_f32_working_set_bytes(
+    num_nodes: usize,
+    has_fields: bool,
+    replicas: usize,
+    no_rgcx: bool,
+    s3_random_cuts: usize,
+    workers_per_trial: usize,
+) -> usize {
+    let words = num_nodes.div_ceil(64);
+    let workers = workers_per_trial.max(1);
+    let bits_bytes = replicas
+        .saturating_add(1)
+        .saturating_mul(words.saturating_mul(8));
+    let padded_lanes = replicas.div_ceil(8).saturating_mul(8);
+    let batch_bytes = padded_lanes.saturating_mul(num_nodes.saturating_mul(16));
+    let rep_cont_bytes = if no_rgcx || replicas < 2 {
+        0
+    } else {
+        replicas.saturating_mul(num_nodes.saturating_mul(16))
+    };
+    let scratch_node_bytes = if s3_random_cuts <= 7 { 2 } else { 9 };
+    let align_workers = if no_rgcx || replicas < 2 {
+        replicas.min(8)
+    } else {
+        workers.min(replicas).max(1)
+    };
+    let scratch_per_worker = num_nodes
+        .saturating_mul(scratch_node_bytes)
+        .saturating_add(words.saturating_mul(8));
+    let align_bytes = align_workers.saturating_mul(scratch_per_worker);
+    let rgcx_ws_bytes = if no_rgcx || replicas < 2 {
+        0
+    } else {
+        let cluster_cap = if has_fields { num_nodes } else { num_nodes / 2 };
+        let one_ws = words
+            .saturating_mul(8)
+            .saturating_add(num_nodes.saturating_mul(2))
+            .saturating_add(cluster_cap.saturating_mul(4));
+        let num_ws = if workers > 1 {
+            workers.min((replicas / 2).max(1)).max(1)
+        } else {
+            1
+        };
+        num_ws.saturating_mul(one_ws)
+    };
+    bits_bytes
+        .saturating_add(batch_bytes)
+        .saturating_add(rep_cont_bytes)
+        .saturating_add(align_bytes)
+        .saturating_add(rgcx_ws_bytes)
+        .max(1)
 }
 
 pub fn estimate_trial_working_set_bytes(
@@ -2120,7 +2187,9 @@ fn run_msc_trial(
     let last_mask = graph.last_word_mask();
     let num_batches = r.div_ceil(64);
     let params = MscAcceptParams::new(cfg.temperature);
-    let par_sub = parallel && num_batches < rayon::current_num_threads();
+    let par_sub = parallel
+        && num_batches < rayon::current_num_threads()
+        && (num_batches == 1 || graph.num_nodes() >= 8192);
 
     let make_replica = |idx: usize| {
         let mut rng = FastXoshiro256Pp::seed_from_u64(seed.wrapping_add(idx as u64));
@@ -2553,7 +2622,11 @@ fn run_general_metropolis_trial(
         let t0 = Instant::now();
         if keep_per_replica {
             if persistent_h_effs.is_empty() {
-                persistent_h_effs = (0..r).map(|_| vec![0i64; n]).collect();
+                persistent_h_effs = if parallel && r > 1 {
+                    (0..r).into_par_iter().map(|_| vec![0i64; n]).collect()
+                } else {
+                    (0..r).map(|_| vec![0i64; n]).collect()
+                };
             }
             let step_one = |rep: &mut RgcxReplica<()>,
                             rng: &mut FastXoshiro256Pp,
@@ -3062,22 +3135,40 @@ pub fn run_solve_batch(
         ParallelMode::Trials => {
             let per_trial = prepared.estimate_trial_working_set_bytes(&config, 1);
             let max_concurrent = (TRIAL_RAM_BUDGET_BYTES / per_trial).max(1);
-            let ram_capped = if requested_cores > max_concurrent {
+            let wanted = requested_cores.min(opts.trials).max(1);
+            if wanted > max_concurrent {
                 eprintln!(
                     "Note: capping --parallel-mode trials concurrency from {} to {} workers (~{:.1} MiB/trial, 4.0 GiB RAM guard).",
-                    requested_cores,
+                    wanted,
                     max_concurrent,
                     (per_trial as f64) / (1024.0 * 1024.0)
                 );
                 max_concurrent
             } else {
-                requested_cores
-            };
-            ram_capped.min(opts.trials).max(1)
+                wanted
+            }
         }
         ParallelMode::Inside => {
             let max_inside = prepared.max_inside_parallelism(&config);
-            requested_cores.min(max_inside).max(1)
+            let wanted = requested_cores.min(max_inside).max(1);
+            let mut capped = wanted;
+            while capped > 1
+                && prepared.estimate_trial_working_set_bytes(&config, capped)
+                    > TRIAL_RAM_BUDGET_BYTES
+            {
+                capped -= 1;
+            }
+            if capped < wanted {
+                let per_trial = prepared.estimate_trial_working_set_bytes(&config, wanted);
+                eprintln!(
+                    "Note: capping --parallel-mode inside concurrency from {} to {} workers (~{:.1} MiB at {} workers, 4.0 GiB RAM guard).",
+                    wanted,
+                    capped,
+                    (per_trial as f64) / (1024.0 * 1024.0),
+                    wanted
+                );
+            }
+            capped
         }
     };
 

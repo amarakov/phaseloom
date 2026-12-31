@@ -719,6 +719,7 @@ enum S3ColorStorage {
 
 #[derive(Debug, Clone)]
 pub struct S3ColorGraph {
+    graph_id: u64,
     num_nodes: usize,
     is_bipartite: bool,
     storage: S3ColorStorage,
@@ -735,6 +736,8 @@ impl S3ColorGraph {
 
     fn from_graph_inner(graph: &Graph, coloring: &VertexColoring, borrow_csr: bool) -> Self {
         let n = graph.num_nodes();
+        assert_eq!(coloring.graph_id(), graph.graph_id());
+        assert_eq!(coloring.num_nodes(), n);
         let storage = match graph.adj() {
             Adjacency::UnitDeg4(adj4) => {
                 let mut colors = Vec::with_capacity(coloring.num_colors());
@@ -788,10 +791,16 @@ impl S3ColorGraph {
             }
         };
         Self {
+            graph_id: graph.graph_id(),
             num_nodes: n,
             is_bipartite: coloring.is_bipartite(),
             storage,
         }
+    }
+
+    #[inline]
+    pub fn graph_id(&self) -> u64 {
+        self.graph_id
     }
 
     #[inline]
@@ -1007,6 +1016,9 @@ impl<V: VecF64> S3State<V> {
         alpha_rad: f64,
     ) {
         assert_eq!(self.phases.len(), graph.num_nodes);
+        if let Some((ext_graph, _)) = ext {
+            assert_eq!(ext_graph.graph_id(), graph.graph_id);
+        }
         if num_sweeps == 0 || alpha_rad == 0.0 {
             return;
         }
@@ -1021,7 +1033,10 @@ impl<V: VecF64> S3State<V> {
             S3ColorStorage::CsrRef { num_half_edges, .. } => {
                 let (ext_graph, ext_coloring) =
                     ext.expect("borrowed S3ColorGraph requires step_sweeps_with_graph");
-                assert_eq!(ext_graph.num_nodes(), graph.num_nodes);
+                assert_eq!(ext_coloring.graph_id(), ext_graph.graph_id());
+                let n = graph.num_nodes;
+                assert_eq!(ext_graph.num_nodes(), n);
+                assert_eq!(ext_coloring.num_nodes(), n);
                 let Adjacency::Csr {
                     offsets,
                     nbr_idx,
@@ -1030,18 +1045,19 @@ impl<V: VecF64> S3State<V> {
                 else {
                     panic!("borrowed S3 CsrRef requires Adjacency::Csr");
                 };
-                let n = graph.num_nodes;
                 let fields = ext_graph.fields();
                 assert_eq!(offsets.len(), n + 1);
                 assert_eq!(nbr_idx.len(), *num_half_edges);
                 assert_eq!(nbr_idx.len(), nbr_w.len());
                 assert_eq!(offsets[n] as usize, nbr_idx.len());
                 assert!(fields.is_empty() || fields.len() == n);
-                assert!(ext_coloring
-                    .colors()
-                    .iter()
-                    .all(|idxs| idxs.iter().all(|&u| (u as usize) < n)));
-                Some((ext_coloring.colors(), offsets.as_slice(), nbr_idx.as_slice(), nbr_w.as_slice(), fields))
+                Some((
+                    ext_coloring.colors(),
+                    offsets.as_slice(),
+                    nbr_idx.as_slice(),
+                    nbr_w.as_slice(),
+                    fields,
+                ))
             }
             _ => None,
         };
@@ -3063,6 +3079,9 @@ impl<V: VecF32> S3StateF32<V> {
         alpha_rad: f64,
     ) {
         assert_eq!(self.phases.len(), graph.num_nodes);
+        if let Some((ext_graph, _)) = ext {
+            assert_eq!(ext_graph.graph_id(), graph.graph_id);
+        }
         if num_sweeps == 0 || alpha_rad == 0.0 {
             return;
         }
@@ -3079,7 +3098,10 @@ impl<V: VecF32> S3StateF32<V> {
             S3ColorStorage::CsrRef { num_half_edges, .. } => {
                 let (ext_graph, ext_coloring) =
                     ext.expect("borrowed S3ColorGraph requires step_sweeps_with_mode_and_graph");
-                assert_eq!(ext_graph.num_nodes(), graph.num_nodes);
+                assert_eq!(ext_coloring.graph_id(), ext_graph.graph_id());
+                let n = graph.num_nodes;
+                assert_eq!(ext_graph.num_nodes(), n);
+                assert_eq!(ext_coloring.num_nodes(), n);
                 let Adjacency::Csr {
                     offsets,
                     nbr_idx,
@@ -3088,17 +3110,12 @@ impl<V: VecF32> S3StateF32<V> {
                 else {
                     panic!("borrowed S3 CsrRef requires Adjacency::Csr");
                 };
-                let n = graph.num_nodes;
                 let fields = ext_graph.fields();
                 assert_eq!(offsets.len(), n + 1);
                 assert_eq!(nbr_idx.len(), *num_half_edges);
                 assert_eq!(nbr_idx.len(), nbr_w.len());
                 assert_eq!(offsets[n] as usize, nbr_idx.len());
                 assert!(fields.is_empty() || fields.len() == n);
-                assert!(ext_coloring
-                    .colors()
-                    .iter()
-                    .all(|idxs| idxs.iter().all(|&u| (u as usize) < n)));
                 Some((
                     ext_coloring.colors(),
                     offsets.as_slice(),
@@ -3955,6 +3972,7 @@ fn solve_s3_f32_w8_inner(
     cfg: &S3FastConfig,
     target_cut: Option<i64>,
     stop_on_target: bool,
+    use_current_pool: bool,
 ) -> Result<S3FastResult, String> {
     if cfg.replicas == 0 {
         return Err("replicas must be >= 1".to_string());
@@ -3978,25 +3996,49 @@ fn solve_s3_f32_w8_inner(
             graph.num_nodes()
         ));
     }
-    if s3_graph.is_borrowed_csr() && coloring.is_none() {
-        return Err(
-            "borrowed S3ColorGraph requires VertexColoring; use solve_s3_f32_w8 or solve_s3_f32_w8_with_ref_and_target"
-                .to_string(),
-        );
+    if s3_graph.graph_id() != graph.graph_id() {
+        return Err(format!(
+            "s3_graph graph_id {} does not match graph graph_id {}",
+            s3_graph.graph_id(),
+            graph.graph_id()
+        ));
+    }
+    if s3_graph.is_borrowed_csr() {
+        match coloring {
+            None => {
+                return Err(
+                    "borrowed S3ColorGraph requires VertexColoring; use solve_s3_f32_w8 or solve_s3_f32_w8_with_ref_and_target"
+                        .to_string(),
+                );
+            }
+            Some(vc) if vc.graph_id() != graph.graph_id() => {
+                return Err(format!(
+                    "coloring graph_id {} does not match graph graph_id {}",
+                    vc.graph_id(),
+                    graph.graph_id()
+                ));
+            }
+            Some(_) => {}
+        }
     }
     let r = cfg.replicas;
-    let effective_cores = cfg.cores.max(1).min(r.max(1));
-    let parallel = effective_cores > 1 && r > 1;
+    let max_work = if cfg.no_rgcx || r < 2 {
+        r.max(graph.num_nodes().div_ceil(4096)).max(1)
+    } else {
+        r.max(1)
+    };
+    let effective_cores = cfg.cores.max(1).min(max_work);
+    let parallel = effective_cores > 1;
 
     let t_wall = Instant::now();
-    let out = if effective_cores <= 1 {
+    let out = if effective_cores <= 1 || use_current_pool {
         run_s3_f32_w8_loop(
             graph,
             coloring,
             s3_graph,
             cfg,
             effective_cores,
-            false,
+            parallel,
             target_cut,
             stop_on_target,
         )
@@ -4044,7 +4086,7 @@ pub fn solve_s3_f32_w8_with_color_graph(
     s3_graph: &S3ColorGraph,
     cfg: &S3FastConfig,
 ) -> Result<S3FastResult, String> {
-    solve_s3_f32_w8_inner(graph, None, s3_graph, cfg, None, false)
+    solve_s3_f32_w8_inner(graph, None, s3_graph, cfg, None, false, false)
 }
 
 pub fn solve_s3_f32_w8_with_ref_and_target(
@@ -4055,7 +4097,34 @@ pub fn solve_s3_f32_w8_with_ref_and_target(
     target_cut: Option<i64>,
     stop_on_target: bool,
 ) -> Result<S3FastResult, String> {
-    solve_s3_f32_w8_inner(graph, Some(coloring), s3_graph, cfg, target_cut, stop_on_target)
+    solve_s3_f32_w8_inner(
+        graph,
+        Some(coloring),
+        s3_graph,
+        cfg,
+        target_cut,
+        stop_on_target,
+        false,
+    )
+}
+
+pub fn solve_s3_f32_w8_in_current_pool_with_ref_and_target(
+    graph: &Graph,
+    coloring: &VertexColoring,
+    s3_graph: &S3ColorGraph,
+    cfg: &S3FastConfig,
+    target_cut: Option<i64>,
+    stop_on_target: bool,
+) -> Result<S3FastResult, String> {
+    solve_s3_f32_w8_inner(
+        graph,
+        Some(coloring),
+        s3_graph,
+        cfg,
+        target_cut,
+        stop_on_target,
+        true,
+    )
 }
 
 pub fn solve_s3_f32_w8(
@@ -4078,8 +4147,15 @@ pub fn solve_s3_f32_w8(
             cfg.alpha_deg
         ));
     }
+    if coloring.graph_id() != graph.graph_id() {
+        return Err(format!(
+            "coloring graph_id {} does not match graph graph_id {}",
+            coloring.graph_id(),
+            graph.graph_id()
+        ));
+    }
     let s3_graph = S3ColorGraph::from_graph_ref(graph, coloring);
-    solve_s3_f32_w8_inner(graph, Some(coloring), &s3_graph, cfg, None, false)
+    solve_s3_f32_w8_inner(graph, Some(coloring), &s3_graph, cfg, None, false, false)
 }
 
 #[cfg(test)]

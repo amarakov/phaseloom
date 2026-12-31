@@ -11,19 +11,23 @@ use phaseloom::profile::{GraphProfile, KernelKind, ParallelMode, SolveConfig};
 use phaseloom::rgcx::{PairSchedule, RgcxReplica};
 use phaseloom::s1::{S1ColorGraph, S1StateW16, S1StateW8};
 use phaseloom::s3::{
-    solve_s3_f32_w8, solve_s3_f32_w8_with_color_graph, solve_s3_f32_w8_with_ref_and_target,
-    S3ColorGraph, S3FastConfig, S3RetractionMode, S3StateF32W8, S3StateF64, S3StateF64W4,
+    solve_s3_f32_w8, solve_s3_f32_w8_in_current_pool_with_ref_and_target,
+    solve_s3_f32_w8_with_color_graph, solve_s3_f32_w8_with_ref_and_target, S3ColorGraph,
+    S3FastConfig, S3RetractionMode, S3StateF32W8, S3StateF64, S3StateF64W4,
 };
 use phaseloom::solver::{
-    estimate_trial_working_set_bytes, run_single_trial, run_solve_batch, BatchRunOptions,
-    PreparedSolver,
+    estimate_s3_f32_working_set_bytes, estimate_trial_working_set_bytes, run_single_trial,
+    run_solve_batch, BatchRunOptions, PreparedSolver, TRIAL_RAM_BUDGET_BYTES,
 };
-use phaseloom::torus_cert::certify_torus_graph;
+use phaseloom::torus_cert::{
+    certify_torus_graph, project_mwpm_seam_spins, warm_start_seam_coords,
+};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::fs;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -1227,5 +1231,759 @@ fn issue18_cli_validation_and_s3_f32_stop_on_target_and_trials_mode() {
     );
     assert_eq!(v_stop["trial_results"][0]["rgcx_calls"].as_u64(), Some(0));
 
+    let out_k0 = Command::new(bin)
+        .args([
+            "solve",
+            gset_path.to_str().unwrap(),
+            "--kernel",
+            "s3-f32",
+            "--trials",
+            "1",
+            "--replicas",
+            "8",
+            "--sweeps",
+            "128",
+            "--interval",
+            "0",
+            "--cores",
+            "1",
+        ])
+        .output()
+        .expect("execute s3-f32 interval=0");
+    assert!(
+        out_k0.status.success(),
+        "s3-f32 interval=0 failed: {}",
+        String::from_utf8_lossy(&out_k0.stderr)
+    );
+    let stdout_k0 = String::from_utf8_lossy(&out_k0.stdout);
+    assert!(
+        stdout_k0.contains("k=64") && stdout_k0.contains("sched=none"),
+        "expected k=64 and sched=none on s3-f32 --interval 0, got: {}",
+        stdout_k0
+    );
+
+    let json_in_par = dir.join("s3_inside_par.json");
+    let out_in_par = Command::new(bin)
+        .args([
+            "solve",
+            gset_path.to_str().unwrap(),
+            "--kernel",
+            "s3-f32",
+            "--trials",
+            "3",
+            "--replicas",
+            "16",
+            "--sweeps",
+            "32",
+            "--warmup",
+            "16",
+            "--interval",
+            "16",
+            "--cores",
+            "2",
+            "--parallel-mode",
+            "inside",
+            "--emit-spins",
+            "--json-out",
+            json_in_par.to_str().unwrap(),
+        ])
+        .output()
+        .expect("execute s3-f32 inside cores=2");
+    assert!(
+        out_in_par.status.success(),
+        "s3-f32 inside cores=2 failed: {}",
+        String::from_utf8_lossy(&out_in_par.stderr)
+    );
+    let v_in_par: Value =
+        serde_json::from_str(&fs::read_to_string(&json_in_par).unwrap()).unwrap();
+    assert_eq!(v_in["best_cut"], v_in_par["best_cut"]);
+    assert_eq!(v_in["mean_cut"], v_in_par["mean_cut"]);
+    assert_eq!(v_in["best_spins"], v_in_par["best_spins"]);
+
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn review_item6_general_metropolis_zero_field_global_flip_and_odd_tori_parity() {
+    let (n5, e5) = generate_torus_edges(TorusDim::D2, 5, 19).unwrap();
+    let g5 = Graph::from_edges(n5, e5).unwrap();
+    let (n7, e7) = generate_torus_edges(TorusDim::D2, 7, 23).unwrap();
+    let g7 = Graph::from_edges(n7, e7).unwrap();
+    let ferro_edges: Vec<(u32, u32, i32)> = (0..16u32).map(|i| (i, (i + 1) % 16, -2)).collect();
+    let g_ferro = Graph::from_edges_csr(16, ferro_edges).unwrap();
+
+    for (g, temp) in [(&g5, 0.8_f64), (&g7, 0.9_f64), (&g_ferro, 0.05_f64)] {
+        let vc = VertexColoring::compute(g);
+        let prof = GraphProfile::analyze(g, &vc);
+        let prep = PreparedSolver::build_with_rcm(
+            g.clone(),
+            vc,
+            prof,
+            KernelKind::MetropolisMsc,
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(prep.general_metro_graph.is_some());
+
+        for schedule in [PairSchedule::Butterfly2, PairSchedule::All] {
+            for &quench in &[false, true] {
+                let cfg = SolveConfig {
+                    kernel: KernelKind::MetropolisMsc,
+                    replicas: 4,
+                    sweeps: 64,
+                    warmup_sweeps: 16,
+                    interval: 16,
+                    alpha_deg: 1.5,
+                    temperature: temp,
+                    temp_final: None,
+                    quench,
+                    no_rgcx: false,
+                    s3_random_cuts: 4,
+                    pair_schedule: schedule,
+                    certify_torus: false,
+                    certify_attempts: 1,
+                    warm_start_mwpm: false,
+                    warm_start_jitter_deg: 5.0,
+                    warm_start_random_frac: 0.5,
+                    kw_windows: 0,
+                    enable_rcm_reorder: false,
+                };
+                let r_seq = run_single_trial(&prep, &cfg, 0, 313, None, false, false);
+                let pool2 = rayon::ThreadPoolBuilder::new()
+                    .num_threads(2)
+                    .build()
+                    .unwrap();
+                let r_pool2 =
+                    pool2.install(|| run_single_trial(&prep, &cfg, 0, 313, None, false, true));
+                let pool4 = rayon::ThreadPoolBuilder::new()
+                    .num_threads(4)
+                    .build()
+                    .unwrap();
+                let r_pers4 =
+                    pool4.install(|| run_single_trial(&prep, &cfg, 0, 313, None, false, true));
+
+                assert_eq!(r_seq.best_cut, r_pool2.best_cut);
+                assert_eq!(r_seq.best_bits, r_pool2.best_bits);
+                assert_eq!(r_seq.state_fingerprint, r_pool2.state_fingerprint);
+                assert_eq!(r_seq.pass_stats, r_pool2.pass_stats);
+
+                assert_eq!(r_seq.best_cut, r_pers4.best_cut);
+                assert_eq!(r_seq.best_bits, r_pers4.best_bits);
+                assert_eq!(r_seq.state_fingerprint, r_pers4.state_fingerprint);
+                assert_eq!(r_seq.pass_stats, r_pers4.pass_stats);
+                assert_eq!(r_seq.checkpoints.len(), r_pers4.checkpoints.len());
+                for (ca, cb) in r_seq.checkpoints.iter().zip(r_pers4.checkpoints.iter()) {
+                    assert_eq!(ca.sweep, cb.sweep);
+                    assert_eq!(ca.best_cut_post_dynamics, cb.best_cut_post_dynamics);
+                    assert_eq!(ca.best_cut_post_rgcx, cb.best_cut_post_rgcx);
+                }
+                assert_eq!(r_seq.best_cut, g.calculate_cut_bits(&r_seq.best_bits));
+                if quench {
+                    assert_local_min(g, &r_seq.best_bits);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn review_item1_and_6_graph_id_validation_and_s1_csri8_pm2_parity() {
+    let n = 64usize;
+    let mut edges_pm2 = Vec::new();
+    for i in 0..n as u32 {
+        edges_pm2.push((i, (i + 1) % (n as u32), if i % 2 == 0 { 2 } else { -2 }));
+        edges_pm2.push((i, (i + 7) % (n as u32), if i % 3 == 0 { -2 } else { 2 }));
+    }
+    let g_pm2 = Graph::from_edges_csr(n, edges_pm2).unwrap();
+    let vc_pm2 = VertexColoring::compute(&g_pm2);
+    assert_eq!(vc_pm2.graph_id(), g_pm2.graph_id());
+    assert_eq!(vc_pm2.num_nodes(), n);
+
+    let s1_pm2_owned = S1ColorGraph::from_graph(&g_pm2, &vc_pm2);
+    let s1_pm2_ref = S1ColorGraph::from_graph_ref(&g_pm2, &vc_pm2);
+    assert!(s1_pm2_ref.is_borrowed_csr());
+    assert_eq!(s1_pm2_ref.heap_bytes(), g_pm2.num_edges() * 2);
+    assert_eq!(s1_pm2_ref.graph_id(), g_pm2.graph_id());
+    assert_eq!(s1_pm2_owned.graph_id(), g_pm2.graph_id());
+
+    let seeds8: [u64; 8] = std::array::from_fn(|k| 100 + k as u64);
+    let seeds16: [u64; 16] = std::array::from_fn(|k| 100 + k as u64);
+    let alpha = 1.75_f64.to_radians();
+
+    let mut w8_o = S1StateW8::new(n, &seeds8);
+    let mut w8_r = S1StateW8::new(n, &seeds8);
+    w8_o.step_sweeps(&s1_pm2_owned, 24, alpha);
+    w8_r.step_sweeps_with_graph(&s1_pm2_ref, &g_pm2, &vc_pm2, 24, alpha);
+    let mut p8_o = vec![vec![0u16; n]; 8];
+    let mut p8_r = vec![vec![0u16; n]; 8];
+    {
+        let mut so: Vec<&mut [u16]> = p8_o.iter_mut().map(|v| v.as_mut_slice()).collect();
+        let mut sr: Vec<&mut [u16]> = p8_r.iter_mut().map(|v| v.as_mut_slice()).collect();
+        w8_o.unpack_into(&mut so);
+        w8_r.unpack_into(&mut sr);
+    }
+    assert_eq!(p8_o, p8_r);
+
+    let mut w16_o = S1StateW16::new(n, &seeds16);
+    let mut w16_r = S1StateW16::new(n, &seeds16);
+    w16_o.step_sweeps(&s1_pm2_owned, 24, alpha);
+    w16_r.step_sweeps_with_graph(&s1_pm2_ref, &g_pm2, &vc_pm2, 24, alpha);
+    let mut p16_o = vec![vec![0u16; n]; 16];
+    let mut p16_r = vec![vec![0u16; n]; 16];
+    {
+        let mut so: Vec<&mut [u16]> = p16_o.iter_mut().map(|v| v.as_mut_slice()).collect();
+        let mut sr: Vec<&mut [u16]> = p16_r.iter_mut().map(|v| v.as_mut_slice()).collect();
+        w16_o.unpack_into(&mut so);
+        w16_r.unpack_into(&mut sr);
+    }
+    assert_eq!(p16_o, p16_r);
+
+    let g1 = build_sparse_csr_graph(48, 140, 200, 150, 1001);
+    let g2 = build_sparse_csr_graph(48, 140, 200, 150, 1002);
+    assert_ne!(g1.graph_id(), g2.graph_id());
+    assert_eq!(g1.num_nodes(), g2.num_nodes());
+    assert_eq!(g1.num_edges(), g2.num_edges());
+    let vc1 = VertexColoring::compute(&g1);
+    let vc2 = VertexColoring::compute(&g2);
+    let prof1 = GraphProfile::analyze(&g1, &vc1);
+
+    assert!(PreparedSolver::build_with_rcm(
+        g1.clone(),
+        vc2.clone(),
+        prof1,
+        KernelKind::S1,
+        None,
+        false
+    )
+    .is_err());
+
+    let s1_1_owned = S1ColorGraph::from_graph(&g1, &vc1);
+    let s1_1_ref = S1ColorGraph::from_graph_ref(&g1, &vc1);
+    let s3_1_owned = S3ColorGraph::from_graph(&g1, &vc1);
+    let s3_1_ref = S3ColorGraph::from_graph_ref(&g1, &vc1);
+    let s3_2_owned = S3ColorGraph::from_graph(&g2, &vc2);
+    let s3_2_ref = S3ColorGraph::from_graph_ref(&g2, &vc2);
+    let mg_1_owned = GeneralMetropolisGraph::from_graph(&g1, &vc1);
+    let mg_1_ref = GeneralMetropolisGraph::from_graph_ref(&g1, &vc1);
+
+    let fcfg = S3FastConfig {
+        replicas: 8,
+        sweeps: 16,
+        warmup_sweeps: 8,
+        interval: 8,
+        alpha_deg: 0.01,
+        retraction: S3RetractionMode::Projective,
+        no_rgcx: false,
+        pair_schedule: PairSchedule::Butterfly2,
+        s3_random_cuts: 4,
+        seed: 7,
+        cores: 1,
+    };
+    assert!(solve_s3_f32_w8(&g1, &vc2, &fcfg).is_err());
+    assert!(solve_s3_f32_w8_with_color_graph(&g1, &s3_2_owned, &fcfg).is_err());
+    assert!(solve_s3_f32_w8_with_ref_and_target(&g1, &vc1, &s3_2_ref, &fcfg, None, false).is_err());
+    assert!(solve_s3_f32_w8_with_ref_and_target(&g1, &vc2, &s3_1_ref, &fcfg, None, false).is_err());
+    assert!(
+        solve_s3_f32_w8_in_current_pool_with_ref_and_target(&g1, &vc2, &s3_1_ref, &fcfg, None, false)
+            .is_err()
+    );
+
+    assert!(catch_unwind(AssertUnwindSafe(|| {
+        let mut st = S1StateW8::new(48, &seeds8);
+        st.step_sweeps_with_graph(&s1_1_owned, &g2, &vc2, 1, 0.01);
+    }))
+    .is_err());
+    assert!(catch_unwind(AssertUnwindSafe(|| {
+        let mut st = S1StateW8::new(48, &seeds8);
+        st.step_sweeps_with_graph(&s1_1_ref, &g1, &vc2, 1, 0.01);
+    }))
+    .is_err());
+    assert!(catch_unwind(AssertUnwindSafe(|| {
+        let mut st = S1StateW16::new(48, &seeds16);
+        st.step_sweeps_with_graph(&s1_1_ref, &g2, &vc1, 1, 0.01);
+    }))
+    .is_err());
+    assert!(catch_unwind(AssertUnwindSafe(|| {
+        let mut st = S3StateF32W8::new(48, &seeds8);
+        st.step_sweeps_with_mode_and_graph(
+            &s3_1_owned,
+            &g2,
+            &vc2,
+            1,
+            0.01,
+            S3RetractionMode::Projective,
+        );
+    }))
+    .is_err());
+    assert!(catch_unwind(AssertUnwindSafe(|| {
+        let mut st = S3StateF32W8::new(48, &seeds8);
+        st.step_sweeps_with_mode_and_graph(
+            &s3_1_ref,
+            &g1,
+            &vc2,
+            1,
+            0.01,
+            S3RetractionMode::Projective,
+        );
+    }))
+    .is_err());
+    assert!(catch_unwind(AssertUnwindSafe(|| {
+        let mut st = S3StateF64W4::new(48, &[1, 2, 3, 4]);
+        st.step_sweeps_with_graph(&s3_1_ref, &g2, &vc2, 1, 0.01);
+    }))
+    .is_err());
+
+    let bits = vec![0u64; g1.num_words()];
+    assert!(catch_unwind(AssertUnwindSafe(|| {
+        let mut h = Vec::new();
+        mg_1_owned.init_local_fields_with_graph(&g2, &bits, &mut h);
+    }))
+    .is_err());
+    assert!(catch_unwind(AssertUnwindSafe(|| {
+        let mut h = vec![0i64; 48];
+        let mut b = bits.clone();
+        let mut rng = FastXoshiro256Pp::seed_from_u64(1);
+        mg_1_ref.run_sweeps_with_fields_and_graph(&g1, &vc2, &mut b, &mut h, &mut rng, 1.0, 1);
+    }))
+    .is_err());
+    assert!(catch_unwind(AssertUnwindSafe(|| {
+        let mut h = vec![0i64; 48];
+        let mut b = bits.clone();
+        let mut rng = FastXoshiro256Pp::seed_from_u64(1);
+        mg_1_ref.run_sweeps_schedule_with_fields_and_graph(
+            &g2, &vc2, &mut b, &mut h, &mut rng, 2.0, 0.5, 0, 10, 1,
+        );
+    }))
+    .is_err());
+    assert!(catch_unwind(AssertUnwindSafe(|| {
+        let mut h = vec![0i64; 48];
+        let mut b = bits.clone();
+        mg_1_ref.quench_with_fields_and_graph(&g1, &vc2, &mut b, &mut h);
+    }))
+    .is_err());
+}
+
+#[test]
+fn review_item4_and_6_msc_pack_unpack_par_non_multiple_of_64_and_large_par_sub() {
+    let build_rect_bipartite_torus = |w: usize, h: usize, seed: u64| -> Graph {
+        let mut rng = ChaCha8Rng::seed_from_u64(seed);
+        let n = w * h;
+        let mut edges = Vec::with_capacity(2 * n);
+        for y in 0..h {
+            let ny = (y + 1) % h;
+            for x in 0..w {
+                let nx = (x + 1) % w;
+                let u = y * w + x;
+                let r = y * w + nx;
+                let d = ny * w + x;
+                for v in [r, d] {
+                    let wt = if rng.random_bool(0.5) { 1i32 } else { -1i32 };
+                    let (a, b) = if u < v {
+                        (u as u32, v as u32)
+                    } else {
+                        (v as u32, u as u32)
+                    };
+                    edges.push((a, b, wt));
+                }
+            }
+        }
+        Graph::from_edges(n, edges).unwrap()
+    };
+
+    let (n_sq, e_sq) = generate_torus_edges(TorusDim::D2, 92, 401).unwrap();
+    assert_eq!(n_sq, 8464);
+    let g_sq = Graph::from_edges(n_sq, e_sq).unwrap();
+    assert!(g_sq.num_words() >= 128);
+
+    let g_rect = build_rect_bipartite_torus(92, 90, 402);
+    assert_eq!(g_rect.num_nodes(), 8280);
+    assert_ne!(g_rect.num_nodes() % 64, 0);
+    assert!(g_rect.num_words() >= 128);
+
+    for g in [&g_sq, &g_rect] {
+        let msc_g = MscBipartiteGraph::try_from_graph(g).unwrap();
+        let num_words = g.num_words();
+        let last_mask = g.last_word_mask();
+        for &count in &[32usize, 64] {
+            let reps_init: Vec<RgcxReplica<()>> = (0..count)
+                .map(|idx| {
+                    let mut rng = FastXoshiro256Pp::seed_from_u64(5000 + idx as u64);
+                    let mut bits = vec![0u64; num_words];
+                    for w in &mut bits {
+                        *w = rng.next_u64();
+                    }
+                    if let Some(last) = bits.last_mut() {
+                        *last &= last_mask;
+                    }
+                    RgcxReplica::new(bits, 0, ())
+                })
+                .collect();
+
+            let mut st_seq = MscBatchState::new(&msc_g, 909);
+            let mut st_par = MscBatchState::new(&msc_g, 909);
+            st_seq.pack_from_replicas_par(&msc_g, num_words, &reps_init, false);
+            st_par.pack_from_replicas_par(&msc_g, num_words, &reps_init, true);
+            let c_seq = st_seq.evaluate_cuts(&msc_g, false);
+            let c_par = st_par.evaluate_cuts(&msc_g, true);
+            assert_eq!(c_seq, c_par);
+
+            let mut out_seq: Vec<RgcxReplica<()>> = (0..count)
+                .map(|_| RgcxReplica::new(vec![0u64; num_words], 0, ()))
+                .collect();
+            let mut out_par = out_seq.clone();
+            st_seq.unpack_to_replicas_par(&msc_g, num_words, &mut out_seq, false);
+            st_par.unpack_to_replicas_par(&msc_g, num_words, &mut out_par, true);
+            for i in 0..count {
+                assert_eq!(out_seq[i].bits, reps_init[i].bits);
+                assert_eq!(out_par[i].bits, reps_init[i].bits);
+                assert_eq!(c_seq[i], g.calculate_cut_bits(&reps_init[i].bits));
+            }
+        }
+    }
+
+    let vc_sq = VertexColoring::compute(&g_sq);
+    let prof_sq = GraphProfile::analyze(&g_sq, &vc_sq);
+    let prep_sq = PreparedSolver::build_with_rcm(
+        g_sq.clone(),
+        vc_sq,
+        prof_sq,
+        KernelKind::MetropolisMsc,
+        None,
+        false,
+    )
+    .unwrap();
+    let cfg_sq = SolveConfig {
+        kernel: KernelKind::MetropolisMsc,
+        replicas: 128,
+        sweeps: 8,
+        warmup_sweeps: 4,
+        interval: 4,
+        alpha_deg: 1.5,
+        temperature: 1.2,
+        temp_final: None,
+        quench: false,
+        no_rgcx: false,
+        s3_random_cuts: 4,
+        pair_schedule: PairSchedule::Butterfly2,
+        certify_torus: false,
+        certify_attempts: 1,
+        warm_start_mwpm: false,
+        warm_start_jitter_deg: 5.0,
+        warm_start_random_frac: 0.5,
+        kw_windows: 0,
+        enable_rcm_reorder: false,
+    };
+    let seq_sq = run_single_trial(&prep_sq, &cfg_sq, 0, 21, None, false, false);
+    let pool4 = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .unwrap();
+    let par_sq = pool4.install(|| run_single_trial(&prep_sq, &cfg_sq, 0, 21, None, false, true));
+    assert_eq!(seq_sq.best_cut, par_sq.best_cut);
+    assert_eq!(seq_sq.best_bits, par_sq.best_bits);
+    assert_eq!(seq_sq.state_fingerprint, par_sq.state_fingerprint);
+    assert_eq!(seq_sq.best_cut, g_sq.calculate_cut_bits(&seq_sq.best_bits));
+}
+
+#[test]
+fn review_item3_5_6_7_9_s3_batch_ro_over_4096_s1_partial_warm_start_and_ram_guards() {
+    let n_big = 4200usize;
+    let mut edges_big = Vec::with_capacity(n_big * 2);
+    for i in 0..n_big as u32 {
+        edges_big.push((i, (i + 1) % (n_big as u32), if i % 2 == 0 { 2 } else { -1 }));
+        edges_big.push((i, (i + 13) % (n_big as u32), if i % 3 == 0 { -2 } else { 1 }));
+    }
+    let g_zero = Graph::from_edges_csr(n_big, edges_big.clone()).unwrap();
+    let fields_big: Vec<i32> = (0..n_big).map(|i| ((i % 5) as i32) - 2).collect();
+    let g_field = Graph::from_edges_and_fields_csr(n_big, edges_big, fields_big).unwrap();
+
+    for g in [&g_zero, &g_field] {
+        let vc = VertexColoring::compute(g);
+        let prof = GraphProfile::analyze(g, &vc);
+        let prep =
+            PreparedSolver::build_with_rcm(g.clone(), vc.clone(), prof, KernelKind::S3, None, false)
+                .unwrap();
+        for &rc in &[4usize, 10] {
+            let cfg = SolveConfig {
+                kernel: KernelKind::S3,
+                replicas: 16,
+                sweeps: 8,
+                warmup_sweeps: 8,
+                interval: 8,
+                alpha_deg: 0.5,
+                temperature: 0.46,
+                temp_final: None,
+                quench: false,
+                no_rgcx: true,
+                s3_random_cuts: rc,
+                pair_schedule: PairSchedule::Butterfly2,
+                certify_torus: false,
+                certify_attempts: 1,
+                warm_start_mwpm: false,
+                warm_start_jitter_deg: 5.0,
+                warm_start_random_frac: 0.5,
+                kw_windows: 0,
+                enable_rcm_reorder: false,
+            };
+            let s1 = run_single_trial(&prep, &cfg, 0, 77, None, false, false);
+            let s4 = run_single_trial(&prep, &cfg, 0, 77, None, false, true);
+            assert_eq!(s1.best_cut, s4.best_cut);
+            assert_eq!(s1.best_bits, s4.best_bits);
+            assert_eq!(s1.state_fingerprint, s4.state_fingerprint);
+            assert_eq!(s1.best_cut, g.calculate_cut_bits(&s1.best_bits));
+
+            let fcfg_r1_c1 = S3FastConfig {
+                replicas: 1,
+                sweeps: 4,
+                warmup_sweeps: 4,
+                interval: 4,
+                alpha_deg: 0.5,
+                retraction: S3RetractionMode::Projective,
+                no_rgcx: true,
+                pair_schedule: PairSchedule::Butterfly2,
+                s3_random_cuts: rc,
+                seed: 77,
+                cores: 1,
+            };
+            let mut fcfg_r1_c4 = fcfg_r1_c1.clone();
+            fcfg_r1_c4.cores = 4;
+            let r1_c1 = solve_s3_f32_w8(g, &vc, &fcfg_r1_c1).unwrap();
+            let r1_c4 = solve_s3_f32_w8(g, &vc, &fcfg_r1_c4).unwrap();
+            assert_eq!(r1_c1.cores, 1);
+            assert_eq!(r1_c4.cores, 2);
+            assert_eq!(r1_c1.best_cut, r1_c4.best_cut);
+            assert_eq!(r1_c1.best_bits, r1_c4.best_bits);
+        }
+    }
+
+    let ws_rc4 = estimate_s3_f32_working_set_bytes(100_000, false, 16, false, 4, 4);
+    let ws_rc10 = estimate_s3_f32_working_set_bytes(100_000, false, 16, false, 10, 4);
+    assert_eq!(ws_rc10 - ws_rc4, 4 * 100_000 * (9 - 2));
+
+    let ws_huge_w1 = estimate_s3_f32_working_set_bytes(20_000_000, true, 16, false, 10, 1);
+    let ws_huge_w8 = estimate_s3_f32_working_set_bytes(20_000_000, true, 16, false, 10, 8);
+    assert!(ws_huge_w8 > TRIAL_RAM_BUDGET_BYTES);
+    assert!(ws_huge_w8 > ws_huge_w1);
+
+    let (n_s1, e_s1) = generate_torus_edges(TorusDim::D2, 8, 5).unwrap();
+    let g_s1 = Graph::from_edges(n_s1, e_s1).unwrap();
+    let vc_s1 = VertexColoring::compute(&g_s1);
+    let prof_s1 = GraphProfile::analyze(&g_s1, &vc_s1);
+    let prep_s1 = PreparedSolver::build_with_rcm(
+        g_s1.clone(),
+        vc_s1.clone(),
+        prof_s1.clone(),
+        KernelKind::S1,
+        None,
+        false,
+    )
+    .unwrap();
+    let mut cfg_s1_norgcx = SolveConfig {
+        kernel: KernelKind::S1,
+        replicas: 16,
+        sweeps: 16,
+        warmup_sweeps: 16,
+        interval: 16,
+        alpha_deg: 2.0,
+        temperature: 0.46,
+        temp_final: None,
+        quench: false,
+        no_rgcx: true,
+        s3_random_cuts: 4,
+        pair_schedule: PairSchedule::Butterfly2,
+        certify_torus: false,
+        certify_attempts: 1,
+        warm_start_mwpm: false,
+        warm_start_jitter_deg: 5.0,
+        warm_start_random_frac: 0.5,
+        kw_windows: 0,
+        enable_rcm_reorder: false,
+    };
+    assert_eq!(prep_s1.max_inside_parallelism(&cfg_s1_norgcx), 1);
+    let rep_s1_cap = run_solve_batch(
+        g_s1.clone(),
+        vc_s1.clone(),
+        prof_s1.clone(),
+        cfg_s1_norgcx.clone(),
+        BatchRunOptions {
+            trials: 1,
+            seed: 1,
+            cores: 8,
+            parallel_mode: ParallelMode::Inside,
+            target_cut: None,
+            stop_on_target: false,
+            emit_spins: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(rep_s1_cap.cores_effective, 1);
+
+    cfg_s1_norgcx.replicas = 32;
+    assert_eq!(prep_s1.max_inside_parallelism(&cfg_s1_norgcx), 2);
+
+    let mut found = None;
+    for seed in 1u64..=32 {
+        let (n, edges) = generate_torus_edges(TorusDim::D2, 8, seed).unwrap();
+        let g = Graph::from_edges(n, edges).unwrap();
+        if let Some((dec, repair)) = certify_torus_graph(&g, 1, seed, true).unwrap() {
+            if !dec.has_direct_witness {
+                found = Some((g, repair));
+                break;
+            }
+        }
+    }
+    let (g_ws, repair) = found.expect("non-direct 8x8 torus");
+    let vc_ws = VertexColoring::compute(&g_ws);
+    let prof_ws = GraphProfile::analyze(&g_ws, &vc_ws);
+    let prep_ws = PreparedSolver::build_with_rcm(
+        g_ws.clone(),
+        vc_ws.clone(),
+        prof_ws,
+        KernelKind::S1,
+        Some(repair.clone()),
+        false,
+    )
+    .unwrap();
+    let s1_ws_graph = S1ColorGraph::from_graph(&g_ws, &vc_ws);
+    let n_ws = g_ws.num_nodes();
+
+    for &(replicas, rand_frac, width) in &[(32usize, 0.7_f64, 16usize), (24usize, 0.55_f64, 8usize)] {
+        let n_warm = (((1.0 - rand_frac) * (replicas as f64)).round() as usize).min(replicas);
+        assert_ne!(n_warm % width, 0);
+        let cfg_ws = SolveConfig {
+            kernel: KernelKind::S1,
+            replicas,
+            sweeps: 4,
+            warmup_sweeps: 4,
+            interval: 4,
+            alpha_deg: 2.0,
+            temperature: 0.46,
+            temp_final: None,
+            quench: false,
+            no_rgcx: true,
+            s3_random_cuts: 4,
+            pair_schedule: PairSchedule::Butterfly2,
+            certify_torus: false,
+            certify_attempts: 1,
+            warm_start_mwpm: true,
+            warm_start_jitter_deg: 0.0,
+            warm_start_random_frac: rand_frac,
+            kw_windows: 0,
+            enable_rcm_reorder: false,
+        };
+        let trial_seed = 4242u64;
+        let res_actual = run_single_trial(&prep_ws, &cfg_ws, 0, trial_seed, None, false, false);
+
+        let mut all_phases: Vec<Vec<u16>> = Vec::with_capacity(replicas);
+        if width == 16 {
+            for b in 0..(replicas / 16) {
+                let seeds: [u64; 16] =
+                    std::array::from_fn(|l| trial_seed.wrapping_add((b * 16 + l) as u64));
+                let st = S1StateW16::new(n_ws, &seeds);
+                let mut bufs = vec![vec![0u16; n_ws]; 16];
+                {
+                    let mut sl: Vec<&mut [u16]> =
+                        bufs.iter_mut().map(|v| v.as_mut_slice()).collect();
+                    st.unpack_into(&mut sl);
+                }
+                all_phases.extend(bufs);
+            }
+        } else {
+            for b in 0..(replicas / 8) {
+                let seeds: [u64; 8] =
+                    std::array::from_fn(|l| trial_seed.wrapping_add((b * 8 + l) as u64));
+                let st = S1StateW8::new(n_ws, &seeds);
+                let mut bufs = vec![vec![0u16; n_ws]; 8];
+                {
+                    let mut sl: Vec<&mut [u16]> =
+                        bufs.iter_mut().map(|v| v.as_mut_slice()).collect();
+                    st.unpack_into(&mut sl);
+                }
+                all_phases.extend(bufs);
+            }
+        }
+        for (idx, phase_vec) in all_phases.iter_mut().take(n_warm).enumerate() {
+            let (sx, sy) = warm_start_seam_coords(
+                repair.width,
+                repair.height,
+                repair.winding,
+                idx,
+                n_warm,
+            );
+            let bits = project_mwpm_seam_spins(&repair, sx, sy);
+            for (u, slot) in phase_vec.iter_mut().enumerate() {
+                let bit = (bits[u >> 6] >> (u & 63)) & 1;
+                *slot = if bit != 0 { 0x4000 } else { 0xC000 };
+            }
+        }
+        let mut best_ref_cut = i64::MIN;
+        let mut best_ref_bits = vec![0u64; g_ws.num_words()];
+        let alpha_rad = cfg_ws.alpha_deg.to_radians();
+        if width == 16 {
+            for b in 0..(replicas / 16) {
+                let seeds: [u64; 16] = [0u64; 16];
+                let mut st = S1StateW16::new(n_ws, &seeds);
+                let src: [&[u16]; 16] = std::array::from_fn(|l| all_phases[b * 16 + l].as_slice());
+                st.pack_from(&src);
+                st.step_sweeps(&s1_ws_graph, 4, alpha_rad);
+                let mut p_out = vec![vec![0u16; n_ws]; 16];
+                let mut b_out = vec![vec![0u64; g_ws.num_words()]; 16];
+                let cuts = {
+                    let mut p_sl: [&mut [u16]; 16] = p_out
+                        .iter_mut()
+                        .map(|v| v.as_mut_slice())
+                        .collect::<Vec<_>>()
+                        .try_into()
+                        .unwrap();
+                    let mut b_sl: [&mut [u64]; 16] = b_out
+                        .iter_mut()
+                        .map(|v| v.as_mut_slice())
+                        .collect::<Vec<_>>()
+                        .try_into()
+                        .unwrap();
+                    st.align_and_binarize_bisector64(&g_ws, &mut p_sl, &mut b_sl)
+                };
+                for (l, &c) in cuts.iter().enumerate() {
+                    if c > best_ref_cut {
+                        best_ref_cut = c;
+                        best_ref_bits.clone_from(&b_out[l]);
+                    }
+                }
+            }
+        } else {
+            for b in 0..(replicas / 8) {
+                let seeds: [u64; 8] = [0u64; 8];
+                let mut st = S1StateW8::new(n_ws, &seeds);
+                let src: [&[u16]; 8] = std::array::from_fn(|l| all_phases[b * 8 + l].as_slice());
+                st.pack_from(&src);
+                st.step_sweeps(&s1_ws_graph, 4, alpha_rad);
+                let mut p_out = vec![vec![0u16; n_ws]; 8];
+                let mut b_out = vec![vec![0u64; g_ws.num_words()]; 8];
+                let cuts = {
+                    let mut p_sl: [&mut [u16]; 8] = p_out
+                        .iter_mut()
+                        .map(|v| v.as_mut_slice())
+                        .collect::<Vec<_>>()
+                        .try_into()
+                        .unwrap();
+                    let mut b_sl: [&mut [u64]; 8] = b_out
+                        .iter_mut()
+                        .map(|v| v.as_mut_slice())
+                        .collect::<Vec<_>>()
+                        .try_into()
+                        .unwrap();
+                    st.align_and_binarize_bisector64(&g_ws, &mut p_sl, &mut b_sl)
+                };
+                for (l, &c) in cuts.iter().enumerate() {
+                    if c > best_ref_cut {
+                        best_ref_cut = c;
+                        best_ref_bits.clone_from(&b_out[l]);
+                    }
+                }
+            }
+        }
+        assert_eq!(res_actual.best_cut, best_ref_cut);
+        assert_eq!(res_actual.best_bits, best_ref_bits);
+    }
 }

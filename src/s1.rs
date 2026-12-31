@@ -108,6 +108,7 @@ enum S1ColorStorage {
 
 #[derive(Debug, Clone)]
 pub struct S1ColorGraph {
+    graph_id: u64,
     num_nodes: usize,
     is_bipartite: bool,
     storage: S1ColorStorage,
@@ -143,6 +144,8 @@ impl S1ColorGraph {
         borrow_csr: bool,
     ) -> Self {
         let n = graph.num_nodes();
+        assert_eq!(coloring.graph_id(), graph.graph_id());
+        assert_eq!(coloring.num_nodes(), n);
         let storage = match graph.adj() {
             Adjacency::UnitDeg4(adj4) if !force_csr => {
                 if !force_u32 && n <= (u16::MAX as usize) + 1 {
@@ -398,10 +401,16 @@ impl S1ColorGraph {
         };
 
         Self {
+            graph_id: graph.graph_id(),
             num_nodes: n,
             is_bipartite: coloring.is_bipartite(),
             storage,
         }
+    }
+
+    #[inline]
+    pub fn graph_id(&self) -> u64 {
+        self.graph_id
     }
 
     #[inline]
@@ -2376,6 +2385,9 @@ impl S1StateW8 {
         alpha_rad: f64,
     ) {
         assert_eq!(self.phases.len(), graph.num_nodes);
+        if let Some((ext_graph, _)) = ext {
+            assert_eq!(ext_graph.graph_id(), graph.graph_id);
+        }
         if num_sweeps == 0 || alpha_rad == 0.0 {
             return;
         }
@@ -2463,26 +2475,24 @@ impl S1StateW8 {
                 }
             }
             S1ColorStorage::CsrI8Ref { nbr_w, .. } => {
+                let (ext_graph, ext_coloring) =
+                    ext.expect("borrowed S1ColorGraph requires step_sweeps_with_graph");
+                assert_eq!(ext_coloring.graph_id(), ext_graph.graph_id());
+                let n = graph.num_nodes;
+                assert_eq!(ext_graph.num_nodes(), n);
+                assert_eq!(ext_coloring.num_nodes(), n);
                 if step_u16 == 0 {
                     return;
                 }
-                let (ext_graph, ext_coloring) =
-                    ext.expect("borrowed S1ColorGraph requires step_sweeps_with_graph");
-                assert_eq!(ext_graph.num_nodes(), graph.num_nodes);
                 let Adjacency::Csr {
                     offsets, nbr_idx, ..
                 } = ext_graph.adj()
                 else {
                     panic!("borrowed S1 CsrI8Ref requires Adjacency::Csr");
                 };
-                let n = graph.num_nodes;
                 assert_eq!(offsets.len(), n + 1);
                 assert_eq!(nbr_idx.len(), nbr_w.len());
                 assert_eq!(offsets[n] as usize, nbr_idx.len());
-                assert!(ext_coloring
-                    .colors()
-                    .iter()
-                    .all(|idxs| idxs.iter().all(|&u| (u as usize) < n)));
                 for _ in 0..num_sweeps {
                     for idxs in ext_coloring.colors() {
                         color_step_csr_w8(
@@ -2538,7 +2548,10 @@ impl S1StateW8 {
             } => {
                 let (ext_graph, ext_coloring) =
                     ext.expect("borrowed S1ColorGraph requires step_sweeps_with_graph");
-                assert_eq!(ext_graph.num_nodes(), graph.num_nodes);
+                assert_eq!(ext_coloring.graph_id(), ext_graph.graph_id());
+                let n = graph.num_nodes;
+                assert_eq!(ext_graph.num_nodes(), n);
+                assert_eq!(ext_coloring.num_nodes(), n);
                 let Adjacency::Csr {
                     offsets,
                     nbr_idx,
@@ -2547,7 +2560,6 @@ impl S1StateW8 {
                 else {
                     panic!("borrowed S1 CsrFieldI32Ref requires Adjacency::Csr");
                 };
-                let n = graph.num_nodes;
                 let fields = ext_graph.fields();
                 assert_eq!(offsets.len(), n + 1);
                 assert_eq!(nbr_idx.len(), *num_half_edges);
@@ -2555,10 +2567,6 @@ impl S1StateW8 {
                 assert_eq!(offsets[n] as usize, nbr_idx.len());
                 assert_eq!(!fields.is_empty(), *has_fields);
                 assert!(fields.is_empty() || fields.len() == n);
-                assert!(ext_coloring
-                    .colors()
-                    .iter()
-                    .all(|idxs| idxs.iter().all(|&u| (u as usize) < n)));
                 let use_exact_u16 = *small_coeffs && step_u16 > 0;
                 for _ in 0..num_sweeps {
                     for idxs in ext_coloring.colors() {
@@ -2788,6 +2796,9 @@ impl S1StateW16 {
         alpha_rad: f64,
     ) {
         assert_eq!(self.phases.len(), graph.num_nodes);
+        if let Some((ext_graph, _)) = ext {
+            assert_eq!(ext_graph.graph_id(), graph.graph_id);
+        }
         if num_sweeps == 0 || alpha_rad == 0.0 {
             return;
         }
@@ -2875,26 +2886,24 @@ impl S1StateW16 {
                 }
             }
             S1ColorStorage::CsrI8Ref { nbr_w, .. } => {
+                let (ext_graph, ext_coloring) =
+                    ext.expect("borrowed S1ColorGraph requires step_sweeps_with_graph");
+                assert_eq!(ext_coloring.graph_id(), ext_graph.graph_id());
+                let n = graph.num_nodes;
+                assert_eq!(ext_graph.num_nodes(), n);
+                assert_eq!(ext_coloring.num_nodes(), n);
                 if step_u16 == 0 {
                     return;
                 }
-                let (ext_graph, ext_coloring) =
-                    ext.expect("borrowed S1ColorGraph requires step_sweeps_with_graph");
-                assert_eq!(ext_graph.num_nodes(), graph.num_nodes);
                 let Adjacency::Csr {
                     offsets, nbr_idx, ..
                 } = ext_graph.adj()
                 else {
                     panic!("borrowed S1 CsrI8Ref requires Adjacency::Csr");
                 };
-                let n = graph.num_nodes;
                 assert_eq!(offsets.len(), n + 1);
                 assert_eq!(nbr_idx.len(), nbr_w.len());
                 assert_eq!(offsets[n] as usize, nbr_idx.len());
-                assert!(ext_coloring
-                    .colors()
-                    .iter()
-                    .all(|idxs| idxs.iter().all(|&u| (u as usize) < n)));
                 for _ in 0..num_sweeps {
                     for idxs in ext_coloring.colors() {
                         color_step_csr_w16(
@@ -2950,7 +2959,10 @@ impl S1StateW16 {
             } => {
                 let (ext_graph, ext_coloring) =
                     ext.expect("borrowed S1ColorGraph requires step_sweeps_with_graph");
-                assert_eq!(ext_graph.num_nodes(), graph.num_nodes);
+                assert_eq!(ext_coloring.graph_id(), ext_graph.graph_id());
+                let n = graph.num_nodes;
+                assert_eq!(ext_graph.num_nodes(), n);
+                assert_eq!(ext_coloring.num_nodes(), n);
                 let Adjacency::Csr {
                     offsets,
                     nbr_idx,
@@ -2959,7 +2971,6 @@ impl S1StateW16 {
                 else {
                     panic!("borrowed S1 CsrFieldI32Ref requires Adjacency::Csr");
                 };
-                let n = graph.num_nodes;
                 let fields = ext_graph.fields();
                 assert_eq!(offsets.len(), n + 1);
                 assert_eq!(nbr_idx.len(), *num_half_edges);
@@ -2967,10 +2978,6 @@ impl S1StateW16 {
                 assert_eq!(offsets[n] as usize, nbr_idx.len());
                 assert_eq!(!fields.is_empty(), *has_fields);
                 assert!(fields.is_empty() || fields.len() == n);
-                assert!(ext_coloring
-                    .colors()
-                    .iter()
-                    .all(|idxs| idxs.iter().all(|&u| (u as usize) < n)));
                 let use_exact_u16 = *small_coeffs && step_u16 > 0;
                 for _ in 0..num_sweeps {
                     for idxs in ext_coloring.colors() {

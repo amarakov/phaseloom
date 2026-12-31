@@ -748,8 +748,10 @@ impl MscBatchState {
             return;
         }
         const WORD_CHUNK: usize = 64;
-        if !parallel || num_words < WORD_CHUNK * 2 {
-            for w in 0..num_words {
+        let effective_words = n.div_ceil(64);
+        assert!(num_words >= effective_words);
+        if !parallel || effective_words < WORD_CHUNK * 2 {
+            for w in 0..effective_words {
                 let mut buf = [0u64; 64];
                 for (b, rep) in replicas.iter().take(active).enumerate() {
                     buf[b] = rep.bits[w];
@@ -779,24 +781,26 @@ impl MscBatchState {
             odd_slice: &'a mut [u64],
         }
 
-        let num_tasks = num_words.div_ceil(WORD_CHUNK);
+        let word_chunk = effective_words.div_ceil(MSC_PAR_CHUNKS).max(WORD_CHUNK);
+        let node_chunk = word_chunk << 6;
+        let e_counts: Vec<usize> = graph
+            .orig_to_sub
+            .par_chunks(node_chunk)
+            .map(|chunk| chunk.iter().filter(|&&e| (e & SIGN_BIT_U32) == 0).count())
+            .collect();
+        let num_tasks = effective_words.div_ceil(word_chunk);
+        assert_eq!(e_counts.len(), num_tasks);
         let mut tasks: Vec<PackTask<'_>> = Vec::with_capacity(num_tasks);
         let mut even_rem = self.even_spins.as_mut_slice();
         let mut odd_rem = self.odd_spins.as_mut_slice();
         let mut e_base = 0usize;
         let mut o_base = 0usize;
 
-        for t in 0..num_tasks {
-            let w_lo = t * WORD_CHUNK;
-            let w_hi = (w_lo + WORD_CHUNK).min(num_words);
+        for (t, &e_count) in e_counts.iter().enumerate() {
+            let w_lo = t * word_chunk;
+            let w_hi = (w_lo + word_chunk).min(effective_words);
             let u_lo = w_lo << 6;
             let u_hi = (w_hi << 6).min(n);
-            let mut e_count = 0usize;
-            for &entry in &graph.orig_to_sub[u_lo..u_hi] {
-                if (entry & SIGN_BIT_U32) == 0 {
-                    e_count += 1;
-                }
-            }
             let o_count = (u_hi - u_lo) - e_count;
             let (even_slice, next_even) = even_rem.split_at_mut(e_count);
             let (odd_slice, next_odd) = odd_rem.split_at_mut(o_count);
@@ -860,8 +864,10 @@ impl MscBatchState {
             return;
         }
         const WORD_CHUNK: usize = 64;
-        if !parallel || num_words < WORD_CHUNK * 2 {
-            for w in 0..num_words {
+        let effective_words = n.div_ceil(64);
+        assert!(num_words >= effective_words);
+        if !parallel || effective_words < WORD_CHUNK * 2 {
+            for w in 0..effective_words {
                 let mut buf = [0u64; 64];
                 let base = w << 6;
                 let count = (n - base).min(64);
@@ -888,16 +894,17 @@ impl MscBatchState {
             rep_chunks: [&'a mut [u64]; 64],
         }
 
-        let num_tasks = num_words.div_ceil(WORD_CHUNK);
+        let word_chunk = effective_words.div_ceil(MSC_PAR_CHUNKS).max(WORD_CHUNK);
+        let num_tasks = effective_words.div_ceil(word_chunk);
         let mut iters: Vec<std::slice::ChunksMut<'_, u64>> = replicas
             .iter_mut()
             .take(active)
-            .map(|rep| rep.bits[..num_words].chunks_mut(WORD_CHUNK))
+            .map(|rep| rep.bits[..effective_words].chunks_mut(word_chunk))
             .collect();
         let mut tasks: Vec<UnpackTask<'_>> = Vec::with_capacity(num_tasks);
         for t in 0..num_tasks {
-            let w_lo = t * WORD_CHUNK;
-            let w_hi = (w_lo + WORD_CHUNK).min(num_words);
+            let w_lo = t * word_chunk;
+            let w_hi = (w_lo + word_chunk).min(effective_words);
             let mut rep_chunks: [&mut [u64]; 64] = std::array::from_fn(|_| &mut [][..]);
             for (b, iter) in iters.iter_mut().enumerate() {
                 rep_chunks[b] = iter.next().expect("replica bits chunk");
@@ -1283,6 +1290,7 @@ enum GeneralMetropolisStorage {
 
 #[derive(Debug, Clone)]
 pub struct GeneralMetropolisGraph {
+    graph_id: u64,
     num_nodes: usize,
     storage: GeneralMetropolisStorage,
 }
@@ -1290,6 +1298,8 @@ pub struct GeneralMetropolisGraph {
 impl GeneralMetropolisGraph {
     pub fn from_graph(graph: &Graph, coloring: &VertexColoring) -> Self {
         let n = graph.num_nodes();
+        assert_eq!(coloring.graph_id(), graph.graph_id());
+        assert_eq!(coloring.num_nodes(), n);
         let (offsets, nbr_idx, nbr_w) = match graph.adj() {
             Adjacency::UnitDeg4(adj4) => {
                 let mut offsets = Vec::with_capacity(n + 1);
@@ -1317,12 +1327,9 @@ impl GeneralMetropolisGraph {
         assert_eq!(offsets[n] as usize, nbr_idx.len());
         assert!(offsets.windows(2).all(|w| w[0] <= w[1]));
         assert!(nbr_idx.iter().all(|&v| (v as usize) < n));
-        assert!(coloring
-            .colors()
-            .iter()
-            .all(|verts| verts.iter().all(|&u| (u as usize) < n)));
         assert!(fields.is_empty() || fields.len() == n);
         Self {
+            graph_id: graph.graph_id(),
             num_nodes: n,
             storage: GeneralMetropolisStorage::Owned {
                 colors: coloring.colors().to_vec(),
@@ -1336,6 +1343,8 @@ impl GeneralMetropolisGraph {
 
     pub fn from_graph_ref(graph: &Graph, coloring: &VertexColoring) -> Self {
         let n = graph.num_nodes();
+        assert_eq!(coloring.graph_id(), graph.graph_id());
+        assert_eq!(coloring.num_nodes(), n);
         match graph.adj() {
             Adjacency::UnitDeg4(adj4) => {
                 assert_eq!(adj4.len(), n);
@@ -1357,15 +1366,17 @@ impl GeneralMetropolisGraph {
                 assert!(nbr_idx.iter().all(|&v| (v as usize) < n));
             }
         }
-        assert!(coloring
-            .colors()
-            .iter()
-            .all(|verts| verts.iter().all(|&u| (u as usize) < n)));
         assert!(graph.fields().is_empty() || graph.fields().len() == n);
         Self {
+            graph_id: graph.graph_id(),
             num_nodes: n,
             storage: GeneralMetropolisStorage::Borrowed,
         }
+    }
+
+    #[inline]
+    pub fn graph_id(&self) -> u64 {
+        self.graph_id
     }
 
     #[inline]
@@ -1767,6 +1778,7 @@ impl GeneralMetropolisGraph {
         bits: &[u64],
         h_eff: &mut Vec<i64>,
     ) {
+        assert_eq!(graph.graph_id(), self.graph_id);
         match &self.storage {
             GeneralMetropolisStorage::Owned {
                 offsets,
@@ -1854,6 +1866,11 @@ impl GeneralMetropolisGraph {
         temp: f64,
         num_sweeps: usize,
     ) -> i64 {
+        assert_eq!(graph.graph_id(), self.graph_id);
+        if matches!(self.storage, GeneralMetropolisStorage::Borrowed) {
+            assert_eq!(coloring.graph_id(), graph.graph_id());
+            assert_eq!(coloring.num_nodes(), self.num_nodes);
+        }
         if num_sweeps == 0 || self.num_nodes == 0 {
             return 0;
         }
@@ -1879,10 +1896,6 @@ impl GeneralMetropolisGraph {
             ),
             GeneralMetropolisStorage::Borrowed => {
                 assert_eq!(graph.num_nodes(), self.num_nodes);
-                assert!(coloring
-                    .colors()
-                    .iter()
-                    .all(|verts| verts.iter().all(|&u| (u as usize) < self.num_nodes)));
                 match graph.adj() {
                     Adjacency::UnitDeg4(adj4) => Self::run_sweeps_deg4(
                         self.num_nodes,
@@ -1953,6 +1966,11 @@ impl GeneralMetropolisGraph {
         total_sweeps: usize,
         num_sweeps: usize,
     ) -> i64 {
+        assert_eq!(graph.graph_id(), self.graph_id);
+        if matches!(self.storage, GeneralMetropolisStorage::Borrowed) {
+            assert_eq!(coloring.graph_id(), graph.graph_id());
+            assert_eq!(coloring.num_nodes(), self.num_nodes);
+        }
         if num_sweeps == 0 || self.num_nodes == 0 {
             return 0;
         }
@@ -1986,10 +2004,6 @@ impl GeneralMetropolisGraph {
             }
             GeneralMetropolisStorage::Borrowed => {
                 assert_eq!(graph.num_nodes(), self.num_nodes);
-                assert!(coloring
-                    .colors()
-                    .iter()
-                    .all(|verts| verts.iter().all(|&u| (u as usize) < self.num_nodes)));
                 let mut delta_cut = 0i64;
                 match graph.adj() {
                     Adjacency::UnitDeg4(adj4) => {
@@ -2077,6 +2091,11 @@ impl GeneralMetropolisGraph {
         bits: &mut [u64],
         h_eff: &mut [i64],
     ) -> i64 {
+        assert_eq!(graph.graph_id(), self.graph_id);
+        if matches!(self.storage, GeneralMetropolisStorage::Borrowed) {
+            assert_eq!(coloring.graph_id(), graph.graph_id());
+            assert_eq!(coloring.num_nodes(), self.num_nodes);
+        }
         if self.num_nodes == 0 {
             return 0;
         }
@@ -2099,10 +2118,6 @@ impl GeneralMetropolisGraph {
             ),
             GeneralMetropolisStorage::Borrowed => {
                 assert_eq!(graph.num_nodes(), self.num_nodes);
-                assert!(coloring
-                    .colors()
-                    .iter()
-                    .all(|verts| verts.iter().all(|&u| (u as usize) < self.num_nodes)));
                 match graph.adj() {
                     Adjacency::UnitDeg4(adj4) => {
                         Self::quench_deg4(self.num_nodes, coloring.colors(), adj4, bits, h_eff)
