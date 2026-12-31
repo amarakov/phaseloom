@@ -711,6 +711,10 @@ enum S3ColorStorage {
         nbr_w: Vec<i32>,
         fields: Vec<i32>,
     },
+    CsrRef {
+        num_colors: usize,
+        num_half_edges: usize,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -722,6 +726,14 @@ pub struct S3ColorGraph {
 
 impl S3ColorGraph {
     pub fn from_graph(graph: &Graph, coloring: &VertexColoring) -> Self {
+        Self::from_graph_inner(graph, coloring, false)
+    }
+
+    pub fn from_graph_ref(graph: &Graph, coloring: &VertexColoring) -> Self {
+        Self::from_graph_inner(graph, coloring, true)
+    }
+
+    fn from_graph_inner(graph: &Graph, coloring: &VertexColoring, borrow_csr: bool) -> Self {
         let n = graph.num_nodes();
         let storage = match graph.adj() {
             Adjacency::UnitDeg4(adj4) => {
@@ -750,15 +762,28 @@ impl S3ColorGraph {
             } => {
                 assert_eq!(offsets.len(), n + 1);
                 assert_eq!(nbr_idx.len(), nbr_w.len());
+                assert_eq!(offsets[n] as usize, nbr_idx.len());
                 for &v in nbr_idx {
                     assert!((v as usize) < n);
                 }
-                S3ColorStorage::Csr {
-                    colors: coloring.colors().to_vec(),
-                    offsets: offsets.clone(),
-                    nbr_idx: nbr_idx.clone(),
-                    nbr_w: nbr_w.clone(),
-                    fields: graph.fields().to_vec(),
+                for verts in coloring.colors() {
+                    for &u in verts {
+                        assert!((u as usize) < n);
+                    }
+                }
+                if borrow_csr {
+                    S3ColorStorage::CsrRef {
+                        num_colors: coloring.num_colors(),
+                        num_half_edges: nbr_idx.len(),
+                    }
+                } else {
+                    S3ColorStorage::Csr {
+                        colors: coloring.colors().to_vec(),
+                        offsets: offsets.clone(),
+                        nbr_idx: nbr_idx.clone(),
+                        nbr_w: nbr_w.clone(),
+                        fields: graph.fields().to_vec(),
+                    }
                 }
             }
         };
@@ -780,10 +805,42 @@ impl S3ColorGraph {
     }
 
     #[inline]
+    pub fn is_borrowed_csr(&self) -> bool {
+        matches!(self.storage, S3ColorStorage::CsrRef { .. })
+    }
+
+    pub fn heap_bytes(&self) -> usize {
+        match &self.storage {
+            S3ColorStorage::UnitDeg4 { colors } => colors
+                .iter()
+                .map(|(i, n)| {
+                    i.len() * std::mem::size_of::<u32>()
+                        + n.len() * std::mem::size_of::<[u32; 4]>()
+                })
+                .sum(),
+            S3ColorStorage::Csr {
+                colors,
+                offsets,
+                nbr_idx,
+                nbr_w,
+                fields,
+            } => {
+                colors.iter().map(|v| v.len() * 4).sum::<usize>()
+                    + offsets.len() * 4
+                    + nbr_idx.len() * 4
+                    + nbr_w.len() * 4
+                    + fields.len() * 4
+            }
+            S3ColorStorage::CsrRef { .. } => 0,
+        }
+    }
+
+    #[inline]
     pub fn num_colors(&self) -> usize {
         match &self.storage {
             S3ColorStorage::UnitDeg4 { colors } => colors.len(),
             S3ColorStorage::Csr { colors, .. } => colors.len(),
+            S3ColorStorage::CsrRef { num_colors, .. } => *num_colors,
         }
     }
 }
@@ -928,6 +985,27 @@ impl<V: VecF64> S3State<V> {
     }
 
     pub fn step_sweeps(&mut self, graph: &S3ColorGraph, num_sweeps: usize, alpha_rad: f64) {
+        self.step_sweeps_inner(graph, None, num_sweeps, alpha_rad);
+    }
+
+    pub fn step_sweeps_with_graph(
+        &mut self,
+        s3_graph: &S3ColorGraph,
+        graph: &Graph,
+        coloring: &VertexColoring,
+        num_sweeps: usize,
+        alpha_rad: f64,
+    ) {
+        self.step_sweeps_inner(s3_graph, Some((graph, coloring)), num_sweeps, alpha_rad);
+    }
+
+    fn step_sweeps_inner(
+        &mut self,
+        graph: &S3ColorGraph,
+        ext: Option<(&Graph, &VertexColoring)>,
+        num_sweeps: usize,
+        alpha_rad: f64,
+    ) {
         assert_eq!(self.phases.len(), graph.num_nodes);
         if num_sweeps == 0 || alpha_rad == 0.0 {
             return;
@@ -938,6 +1016,35 @@ impl<V: VecF64> S3State<V> {
         let zero = V::splat(0.0);
         let eps_sq = V::splat(1e-24);
         let alpha_v = V::splat(alpha_rad);
+
+        let csr_ext = match &graph.storage {
+            S3ColorStorage::CsrRef { num_half_edges, .. } => {
+                let (ext_graph, ext_coloring) =
+                    ext.expect("borrowed S3ColorGraph requires step_sweeps_with_graph");
+                assert_eq!(ext_graph.num_nodes(), graph.num_nodes);
+                let Adjacency::Csr {
+                    offsets,
+                    nbr_idx,
+                    nbr_w,
+                } = ext_graph.adj()
+                else {
+                    panic!("borrowed S3 CsrRef requires Adjacency::Csr");
+                };
+                let n = graph.num_nodes;
+                let fields = ext_graph.fields();
+                assert_eq!(offsets.len(), n + 1);
+                assert_eq!(nbr_idx.len(), *num_half_edges);
+                assert_eq!(nbr_idx.len(), nbr_w.len());
+                assert_eq!(offsets[n] as usize, nbr_idx.len());
+                assert!(fields.is_empty() || fields.len() == n);
+                assert!(ext_coloring
+                    .colors()
+                    .iter()
+                    .all(|idxs| idxs.iter().all(|&u| (u as usize) < n)));
+                Some((ext_coloring.colors(), offsets.as_slice(), nbr_idx.as_slice(), nbr_w.as_slice(), fields))
+            }
+            _ => None,
+        };
 
         for step_pos in 0..num_sweeps {
             match &graph.storage {
@@ -971,42 +1078,36 @@ impl<V: VecF64> S3State<V> {
                     nbr_w,
                     fields,
                 } => {
-                    let has_fields = !fields.is_empty();
-                    let e0 = [one, zero, zero, zero];
-                    for idxs in colors {
-                        for &u in idxs {
-                            let ui = u as usize;
-                            let pi = self.phases[ui];
-                            let mut vel = [zero; 4];
-                            let lo = offsets[ui] as usize;
-                            let hi = offsets[ui + 1] as usize;
-                            for e in lo..hi {
-                                let j = nbr_idx[e] as usize;
-                                let w = nbr_w[e];
-                                let pj = self.phases[j];
-                                let coeff = if w == 1 {
-                                    neg_one
-                                } else if w == -1 {
-                                    one
-                                } else {
-                                    V::splat(-(w as f64))
-                                };
-                                accumulate_unit_tangent(
-                                    &mut vel, &pi, &pj, coeff, one, zero, eps_sq,
-                                );
-                            }
-                            if has_fields {
-                                let h = fields[ui];
-                                if h != 0 {
-                                    let f_coeff = V::splat(-(h as f64));
-                                    accumulate_unit_tangent(
-                                        &mut vel, &pi, &e0, f_coeff, one, zero, eps_sq,
-                                    );
-                                }
-                            }
-                            self.phases[ui] = exp_map_s3(pi, vel, alpha_v, one, eps_sq);
-                        }
-                    }
+                    Self::step_csr_pass(
+                        &mut self.phases,
+                        colors,
+                        offsets,
+                        nbr_idx,
+                        nbr_w,
+                        fields,
+                        alpha_v,
+                        one,
+                        neg_one,
+                        zero,
+                        eps_sq,
+                    );
+                }
+                S3ColorStorage::CsrRef { .. } => {
+                    let (colors, offsets, nbr_idx, nbr_w, fields) =
+                        csr_ext.expect("validated csr_ext");
+                    Self::step_csr_pass(
+                        &mut self.phases,
+                        colors,
+                        offsets,
+                        nbr_idx,
+                        nbr_w,
+                        fields,
+                        alpha_v,
+                        one,
+                        neg_one,
+                        zero,
+                        eps_sq,
+                    );
                 }
             }
 
@@ -1015,6 +1116,54 @@ impl<V: VecF64> S3State<V> {
                 normalize_all(&mut self.phases);
             }
             self.sweep_idx += 1;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step_csr_pass(
+        phases: &mut [[V; 4]],
+        colors: &[Vec<u32>],
+        offsets: &[u32],
+        nbr_idx: &[u32],
+        nbr_w: &[i32],
+        fields: &[i32],
+        alpha_v: V,
+        one: V,
+        neg_one: V,
+        zero: V,
+        eps_sq: V,
+    ) {
+        let has_fields = !fields.is_empty();
+        let e0 = [one, zero, zero, zero];
+        for idxs in colors {
+            for &u in idxs {
+                let ui = u as usize;
+                let pi = phases[ui];
+                let mut vel = [zero; 4];
+                let lo = offsets[ui] as usize;
+                let hi = offsets[ui + 1] as usize;
+                for e in lo..hi {
+                    let j = nbr_idx[e] as usize;
+                    let w = nbr_w[e];
+                    let pj = phases[j];
+                    let coeff = if w == 1 {
+                        neg_one
+                    } else if w == -1 {
+                        one
+                    } else {
+                        V::splat(-(w as f64))
+                    };
+                    accumulate_unit_tangent(&mut vel, &pi, &pj, coeff, one, zero, eps_sq);
+                }
+                if has_fields {
+                    let h = fields[ui];
+                    if h != 0 {
+                        let f_coeff = V::splat(-(h as f64));
+                        accumulate_unit_tangent(&mut vel, &pi, &e0, f_coeff, one, zero, eps_sq);
+                    }
+                }
+                phases[ui] = exp_map_s3(pi, vel, alpha_v, one, eps_sq);
+            }
         }
     }
 
@@ -1953,7 +2102,7 @@ struct BatchU64Task<'a> {
     out: [&'a mut [u64]; 8],
 }
 
-fn align_and_binarize_s3_f32_batch_ro(
+pub(crate) fn align_and_binarize_s3_f32_batch_ro(
     graph: &Graph,
     state: &S3StateF32W8,
     rep_chunk: &mut [RgcxReplica<()>],
@@ -2872,16 +3021,44 @@ impl<V: VecF32> S3StateF32<V> {
         mode: S3RetractionMode,
     ) {
         match mode {
-            S3RetractionMode::Cayley => self.step_sweeps_inner::<false>(graph, num_sweeps, alpha_rad),
-            S3RetractionMode::Projective => {
-                self.step_sweeps_inner::<true>(graph, num_sweeps, alpha_rad)
+            S3RetractionMode::Cayley => {
+                self.step_sweeps_inner::<false>(graph, None, num_sweeps, alpha_rad)
             }
+            S3RetractionMode::Projective => {
+                self.step_sweeps_inner::<true>(graph, None, num_sweeps, alpha_rad)
+            }
+        }
+    }
+
+    pub fn step_sweeps_with_mode_and_graph(
+        &mut self,
+        s3_graph: &S3ColorGraph,
+        graph: &Graph,
+        coloring: &VertexColoring,
+        num_sweeps: usize,
+        alpha_rad: f64,
+        mode: S3RetractionMode,
+    ) {
+        match mode {
+            S3RetractionMode::Cayley => self.step_sweeps_inner::<false>(
+                s3_graph,
+                Some((graph, coloring)),
+                num_sweeps,
+                alpha_rad,
+            ),
+            S3RetractionMode::Projective => self.step_sweeps_inner::<true>(
+                s3_graph,
+                Some((graph, coloring)),
+                num_sweeps,
+                alpha_rad,
+            ),
         }
     }
 
     fn step_sweeps_inner<const PROJECTIVE: bool>(
         &mut self,
         graph: &S3ColorGraph,
+        ext: Option<(&Graph, &VertexColoring)>,
         num_sweeps: usize,
         alpha_rad: f64,
     ) {
@@ -2897,6 +3074,41 @@ impl<V: VecF32> S3StateF32<V> {
         let alpha_f32 = alpha_rad as f32;
         let alpha_v = V::splat(alpha_f32);
         let quarter_alpha_sq = V::splat(0.25_f32 * alpha_f32 * alpha_f32);
+
+        let csr_ext = match &graph.storage {
+            S3ColorStorage::CsrRef { num_half_edges, .. } => {
+                let (ext_graph, ext_coloring) =
+                    ext.expect("borrowed S3ColorGraph requires step_sweeps_with_mode_and_graph");
+                assert_eq!(ext_graph.num_nodes(), graph.num_nodes);
+                let Adjacency::Csr {
+                    offsets,
+                    nbr_idx,
+                    nbr_w,
+                } = ext_graph.adj()
+                else {
+                    panic!("borrowed S3 CsrRef requires Adjacency::Csr");
+                };
+                let n = graph.num_nodes;
+                let fields = ext_graph.fields();
+                assert_eq!(offsets.len(), n + 1);
+                assert_eq!(nbr_idx.len(), *num_half_edges);
+                assert_eq!(nbr_idx.len(), nbr_w.len());
+                assert_eq!(offsets[n] as usize, nbr_idx.len());
+                assert!(fields.is_empty() || fields.len() == n);
+                assert!(ext_coloring
+                    .colors()
+                    .iter()
+                    .all(|idxs| idxs.iter().all(|&u| (u as usize) < n)));
+                Some((
+                    ext_coloring.colors(),
+                    offsets.as_slice(),
+                    nbr_idx.as_slice(),
+                    nbr_w.as_slice(),
+                    fields,
+                ))
+            }
+            _ => None,
+        };
 
         for step_pos in 0..num_sweeps {
             match &graph.storage {
@@ -2937,49 +3149,38 @@ impl<V: VecF32> S3StateF32<V> {
                     nbr_w,
                     fields,
                 } => {
-                    let has_fields = !fields.is_empty();
-                    let e0 = [one, zero, zero, zero];
-                    for idxs in colors {
-                        for &u in idxs {
-                            let ui = u as usize;
-                            let pi = self.phases[ui];
-                            let mut vel = [zero; 4];
-                            let lo = offsets[ui] as usize;
-                            let hi = offsets[ui + 1] as usize;
-                            for e in lo..hi {
-                                let j = nbr_idx[e] as usize;
-                                let w = nbr_w[e];
-                                let pj = self.phases[j];
-                                let coeff = if w == 1 {
-                                    neg_one
-                                } else if w == -1 {
-                                    one
-                                } else {
-                                    V::splat(-(w as f32))
-                                };
-                                accumulate_unit_tangent_f32(
-                                    &mut vel, &pi, &pj, coeff, one, zero, eps_sq,
-                                );
-                            }
-                            if has_fields {
-                                let h = fields[ui];
-                                if h != 0 {
-                                    let f_coeff = V::splat(-(h as f32));
-                                    accumulate_unit_tangent_f32(
-                                        &mut vel, &pi, &e0, f_coeff, one, zero, eps_sq,
-                                    );
-                                }
-                            }
-                            self.phases[ui] = retract_s3_f32::<V, PROJECTIVE>(
-                                pi,
-                                vel,
-                                alpha_v,
-                                quarter_alpha_sq,
-                                one,
-                                eps_sq,
-                            );
-                        }
-                    }
+                    Self::step_csr_pass::<PROJECTIVE>(
+                        &mut self.phases,
+                        colors,
+                        offsets,
+                        nbr_idx,
+                        nbr_w,
+                        fields,
+                        alpha_v,
+                        quarter_alpha_sq,
+                        one,
+                        neg_one,
+                        zero,
+                        eps_sq,
+                    );
+                }
+                S3ColorStorage::CsrRef { .. } => {
+                    let (colors, offsets, nbr_idx, nbr_w, fields) =
+                        csr_ext.expect("validated csr_ext");
+                    Self::step_csr_pass::<PROJECTIVE>(
+                        &mut self.phases,
+                        colors,
+                        offsets,
+                        nbr_idx,
+                        nbr_w,
+                        fields,
+                        alpha_v,
+                        quarter_alpha_sq,
+                        one,
+                        neg_one,
+                        zero,
+                        eps_sq,
+                    );
                 }
             }
 
@@ -2988,6 +3189,87 @@ impl<V: VecF32> S3StateF32<V> {
                 normalize_all_f32(&mut self.phases);
             }
             self.sweep_idx += 1;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step_csr_pass<const PROJECTIVE: bool>(
+        phases: &mut [[V; 4]],
+        colors: &[Vec<u32>],
+        offsets: &[u32],
+        nbr_idx: &[u32],
+        nbr_w: &[i32],
+        fields: &[i32],
+        alpha_v: V,
+        quarter_alpha_sq: V,
+        one: V,
+        neg_one: V,
+        zero: V,
+        eps_sq: V,
+    ) {
+        let has_fields = !fields.is_empty();
+        let e0 = [one, zero, zero, zero];
+        for idxs in colors {
+            for &u in idxs {
+                let ui = u as usize;
+                let pi = phases[ui];
+                let mut vel = [zero; 4];
+                let lo = offsets[ui] as usize;
+                let hi = offsets[ui + 1] as usize;
+                for e in lo..hi {
+                    let j = nbr_idx[e] as usize;
+                    let w = nbr_w[e];
+                    let pj = phases[j];
+                    let coeff = if w == 1 {
+                        neg_one
+                    } else if w == -1 {
+                        one
+                    } else {
+                        V::splat(-(w as f32))
+                    };
+                    accumulate_unit_tangent_f32(&mut vel, &pi, &pj, coeff, one, zero, eps_sq);
+                }
+                if has_fields {
+                    let h = fields[ui];
+                    if h != 0 {
+                        let f_coeff = V::splat(-(h as f32));
+                        accumulate_unit_tangent_f32(&mut vel, &pi, &e0, f_coeff, one, zero, eps_sq);
+                    }
+                }
+                phases[ui] = retract_s3_f32::<V, PROJECTIVE>(
+                    pi,
+                    vel,
+                    alpha_v,
+                    quarter_alpha_sq,
+                    one,
+                    eps_sq,
+                );
+            }
+        }
+    }
+
+    pub fn fill_lane_f32(&mut self, lane: usize, mut f: impl FnMut(usize) -> [f32; 4]) {
+        assert!(lane < V::LANES);
+        for (i, node) in self.phases.iter_mut().enumerate() {
+            let v = f(i);
+            let mut a0 = V::LaneArray::default();
+            let mut a1 = V::LaneArray::default();
+            let mut a2 = V::LaneArray::default();
+            let mut a3 = V::LaneArray::default();
+            node[0].store_array(&mut a0);
+            node[1].store_array(&mut a1);
+            node[2].store_array(&mut a2);
+            node[3].store_array(&mut a3);
+            a0.as_mut()[lane] = v[0];
+            a1.as_mut()[lane] = v[1];
+            a2.as_mut()[lane] = v[2];
+            a3.as_mut()[lane] = v[3];
+            *node = [
+                V::load_array(&a0),
+                V::load_array(&a1),
+                V::load_array(&a2),
+                V::load_array(&a3),
+            ];
         }
     }
 
@@ -3372,12 +3654,16 @@ struct S3FastLoopOutput {
     rgcx_s: f64,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_s3_f32_w8_loop(
     graph: &Graph,
+    coloring: Option<&VertexColoring>,
     s3_graph: &S3ColorGraph,
     cfg: &S3FastConfig,
     effective_cores: usize,
     parallel: bool,
+    target_cut: Option<i64>,
+    stop_on_target: bool,
 ) -> S3FastLoopOutput {
     let n = graph.num_nodes();
     let r = cfg.replicas;
@@ -3395,6 +3681,14 @@ fn run_s3_f32_w8_loop(
         (0..num_batches).into_par_iter().map(make_batch).collect()
     } else {
         (0..num_batches).map(make_batch).collect()
+    };
+
+    let step_batch = |b: &mut S3StateF32W8, step_len: usize| {
+        if let Some(vc) = coloring {
+            b.step_sweeps_with_mode_and_graph(s3_graph, graph, vc, step_len, alpha_rad, cfg.retraction);
+        } else {
+            b.step_sweeps_with_mode(s3_graph, step_len, alpha_rad, cfg.retraction);
+        }
     };
 
     let mut best_cut_overall = i64::MIN;
@@ -3429,11 +3723,11 @@ fn run_s3_f32_w8_loop(
             let t0 = Instant::now();
             if parallel && batches.len() > 1 {
                 batches.par_iter_mut().for_each(|b| {
-                    b.step_sweeps_with_mode(s3_graph, step_len, alpha_rad, cfg.retraction);
+                    step_batch(b, step_len);
                 });
             } else {
                 for b in batches.iter_mut() {
-                    b.step_sweeps_with_mode(s3_graph, step_len, alpha_rad, cfg.retraction);
+                    step_batch(b, step_len);
                 }
             }
             dynamics_s += t0.elapsed().as_secs_f64();
@@ -3464,6 +3758,9 @@ fn run_s3_f32_w8_loop(
                     best_cut_overall = rep.cut;
                     best_bits_overall.clone_from(&rep.bits);
                 }
+            }
+            if stop_on_target && target_cut.is_some_and(|t| best_cut_overall >= t) {
+                break;
             }
             pass_idx += 1;
         }
@@ -3513,7 +3810,7 @@ fn run_s3_f32_w8_loop(
             .collect()
     };
 
-    let mut engine = RgcxEngine::<S3ReplicaF32>::new(graph, r, parallel);
+    let mut engine: Option<RgcxEngine<S3ReplicaF32>> = None;
 
     while sweep < cfg.sweeps {
         let step_len = if first_chunk {
@@ -3527,11 +3824,11 @@ fn run_s3_f32_w8_loop(
         let t0 = Instant::now();
         if parallel && batches.len() > 1 {
             batches.par_iter_mut().for_each(|b| {
-                b.step_sweeps_with_mode(s3_graph, step_len, alpha_rad, cfg.retraction);
+                step_batch(b, step_len);
             });
         } else {
             for b in batches.iter_mut() {
-                b.step_sweeps_with_mode(s3_graph, step_len, alpha_rad, cfg.retraction);
+                step_batch(b, step_len);
             }
         }
         dynamics_s += t0.elapsed().as_secs_f64();
@@ -3584,10 +3881,14 @@ fn run_s3_f32_w8_loop(
                 best_bits_overall.clone_from(&rep.bits);
             }
         }
+        if stop_on_target && target_cut.is_some_and(|t| best_cut_overall >= t) {
+            break;
+        }
 
+        let eng = engine.get_or_insert_with(|| RgcxEngine::<S3ReplicaF32>::new(graph, r, parallel));
         let t2 = Instant::now();
         let (cur_pass, dirty) =
-            engine.run_pass(graph, &mut replicas, parallel, cfg.pair_schedule);
+            eng.run_pass(graph, &mut replicas, parallel, cfg.pair_schedule);
         rgcx_calls += 1;
         pass_stats.accumulate(cur_pass);
         rgcx_s += t2.elapsed().as_secs_f64();
@@ -3597,6 +3898,9 @@ fn run_s3_f32_w8_loop(
                 best_cut_overall = rep.cut;
                 best_bits_overall.clone_from(&rep.bits);
             }
+        }
+        if stop_on_target && target_cut.is_some_and(|t| best_cut_overall >= t) {
+            break;
         }
 
         if sweep < cfg.sweeps && cur_pass.exchanged_clusters > 0 {
@@ -3644,10 +3948,13 @@ fn run_s3_f32_w8_loop(
     }
 }
 
-pub fn solve_s3_f32_w8_with_color_graph(
+fn solve_s3_f32_w8_inner(
     graph: &Graph,
+    coloring: Option<&VertexColoring>,
     s3_graph: &S3ColorGraph,
     cfg: &S3FastConfig,
+    target_cut: Option<i64>,
+    stop_on_target: bool,
 ) -> Result<S3FastResult, String> {
     if cfg.replicas == 0 {
         return Err("replicas must be >= 1".to_string());
@@ -3671,19 +3978,45 @@ pub fn solve_s3_f32_w8_with_color_graph(
             graph.num_nodes()
         ));
     }
+    if s3_graph.is_borrowed_csr() && coloring.is_none() {
+        return Err(
+            "borrowed S3ColorGraph requires VertexColoring; use solve_s3_f32_w8 or solve_s3_f32_w8_with_ref_and_target"
+                .to_string(),
+        );
+    }
     let r = cfg.replicas;
     let effective_cores = cfg.cores.max(1).min(r.max(1));
     let parallel = effective_cores > 1 && r > 1;
 
     let t_wall = Instant::now();
     let out = if effective_cores <= 1 {
-        run_s3_f32_w8_loop(graph, s3_graph, cfg, effective_cores, false)
+        run_s3_f32_w8_loop(
+            graph,
+            coloring,
+            s3_graph,
+            cfg,
+            effective_cores,
+            false,
+            target_cut,
+            stop_on_target,
+        )
     } else {
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(effective_cores)
             .build()
             .map_err(|e| format!("failed to build rayon thread pool: {}", e))?;
-        pool.install(|| run_s3_f32_w8_loop(graph, s3_graph, cfg, effective_cores, parallel))
+        pool.install(|| {
+            run_s3_f32_w8_loop(
+                graph,
+                coloring,
+                s3_graph,
+                cfg,
+                effective_cores,
+                parallel,
+                target_cut,
+                stop_on_target,
+            )
+        })
     };
 
     let wall_s = t_wall.elapsed().as_secs_f64();
@@ -3706,6 +4039,25 @@ pub fn solve_s3_f32_w8_with_color_graph(
     })
 }
 
+pub fn solve_s3_f32_w8_with_color_graph(
+    graph: &Graph,
+    s3_graph: &S3ColorGraph,
+    cfg: &S3FastConfig,
+) -> Result<S3FastResult, String> {
+    solve_s3_f32_w8_inner(graph, None, s3_graph, cfg, None, false)
+}
+
+pub fn solve_s3_f32_w8_with_ref_and_target(
+    graph: &Graph,
+    coloring: &VertexColoring,
+    s3_graph: &S3ColorGraph,
+    cfg: &S3FastConfig,
+    target_cut: Option<i64>,
+    stop_on_target: bool,
+) -> Result<S3FastResult, String> {
+    solve_s3_f32_w8_inner(graph, Some(coloring), s3_graph, cfg, target_cut, stop_on_target)
+}
+
 pub fn solve_s3_f32_w8(
     graph: &Graph,
     coloring: &VertexColoring,
@@ -3726,8 +4078,8 @@ pub fn solve_s3_f32_w8(
             cfg.alpha_deg
         ));
     }
-    let s3_graph = S3ColorGraph::from_graph(graph, coloring);
-    solve_s3_f32_w8_with_color_graph(graph, &s3_graph, cfg)
+    let s3_graph = S3ColorGraph::from_graph_ref(graph, coloring);
+    solve_s3_f32_w8_inner(graph, Some(coloring), &s3_graph, cfg, None, false)
 }
 
 #[cfg(test)]

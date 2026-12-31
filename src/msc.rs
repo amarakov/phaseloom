@@ -730,28 +730,112 @@ impl MscBatchState {
         num_words: usize,
         replicas: &[RgcxReplica<()>],
     ) {
+        self.pack_from_replicas_par(graph, num_words, replicas, false);
+    }
+
+    pub fn pack_from_replicas_par(
+        &mut self,
+        graph: &MscBipartiteGraph,
+        num_words: usize,
+        replicas: &[RgcxReplica<()>],
+        parallel: bool,
+    ) {
         let active = replicas.len().min(64);
         let n = graph.num_nodes;
         assert_eq!(self.even_spins.len(), graph.even_len);
         assert_eq!(self.odd_spins.len(), graph.odd_len);
-        for w in 0..num_words {
-            let mut buf = [0u64; 64];
-            for (b, rep) in replicas.iter().take(active).enumerate() {
-                buf[b] = rep.bits[w];
-            }
-            transpose64x64(&mut buf);
-            let base = w << 6;
-            let count = (n - base).min(64);
-            for (lane, &word) in buf.iter().take(count).enumerate() {
-                let entry = graph.orig_to_sub[base + lane];
-                let local = (entry & INDEX_MASK_U32) as usize;
-                if (entry & SIGN_BIT_U32) == 0 {
-                    self.even_spins[local] = word;
-                } else {
-                    self.odd_spins[local] = word;
+        if n == 0 || num_words == 0 {
+            return;
+        }
+        const WORD_CHUNK: usize = 64;
+        if !parallel || num_words < WORD_CHUNK * 2 {
+            for w in 0..num_words {
+                let mut buf = [0u64; 64];
+                for (b, rep) in replicas.iter().take(active).enumerate() {
+                    buf[b] = rep.bits[w];
+                }
+                transpose64x64(&mut buf);
+                let base = w << 6;
+                let count = (n - base).min(64);
+                for (lane, &word) in buf.iter().take(count).enumerate() {
+                    let entry = graph.orig_to_sub[base + lane];
+                    let local = (entry & INDEX_MASK_U32) as usize;
+                    if (entry & SIGN_BIT_U32) == 0 {
+                        self.even_spins[local] = word;
+                    } else {
+                        self.odd_spins[local] = word;
+                    }
                 }
             }
+            return;
         }
+
+        struct PackTask<'a> {
+            w_lo: usize,
+            w_hi: usize,
+            e_base: usize,
+            o_base: usize,
+            even_slice: &'a mut [u64],
+            odd_slice: &'a mut [u64],
+        }
+
+        let num_tasks = num_words.div_ceil(WORD_CHUNK);
+        let mut tasks: Vec<PackTask<'_>> = Vec::with_capacity(num_tasks);
+        let mut even_rem = self.even_spins.as_mut_slice();
+        let mut odd_rem = self.odd_spins.as_mut_slice();
+        let mut e_base = 0usize;
+        let mut o_base = 0usize;
+
+        for t in 0..num_tasks {
+            let w_lo = t * WORD_CHUNK;
+            let w_hi = (w_lo + WORD_CHUNK).min(num_words);
+            let u_lo = w_lo << 6;
+            let u_hi = (w_hi << 6).min(n);
+            let mut e_count = 0usize;
+            for &entry in &graph.orig_to_sub[u_lo..u_hi] {
+                if (entry & SIGN_BIT_U32) == 0 {
+                    e_count += 1;
+                }
+            }
+            let o_count = (u_hi - u_lo) - e_count;
+            let (even_slice, next_even) = even_rem.split_at_mut(e_count);
+            let (odd_slice, next_odd) = odd_rem.split_at_mut(o_count);
+            even_rem = next_even;
+            odd_rem = next_odd;
+            tasks.push(PackTask {
+                w_lo,
+                w_hi,
+                e_base,
+                o_base,
+                even_slice,
+                odd_slice,
+            });
+            e_base += e_count;
+            o_base += o_count;
+        }
+        debug_assert!(even_rem.is_empty());
+        debug_assert!(odd_rem.is_empty());
+
+        tasks.par_iter_mut().for_each(|task| {
+            for w in task.w_lo..task.w_hi {
+                let mut buf = [0u64; 64];
+                for (b, rep) in replicas.iter().take(active).enumerate() {
+                    buf[b] = rep.bits[w];
+                }
+                transpose64x64(&mut buf);
+                let base = w << 6;
+                let count = (n - base).min(64);
+                for (lane, &word) in buf.iter().take(count).enumerate() {
+                    let entry = graph.orig_to_sub[base + lane];
+                    let local = (entry & INDEX_MASK_U32) as usize;
+                    if (entry & SIGN_BIT_U32) == 0 {
+                        task.even_slice[local - task.e_base] = word;
+                    } else {
+                        task.odd_slice[local - task.o_base] = word;
+                    }
+                }
+            }
+        });
     }
 
     pub fn unpack_to_replicas(
@@ -760,26 +844,91 @@ impl MscBatchState {
         num_words: usize,
         replicas: &mut [RgcxReplica<()>],
     ) {
+        self.unpack_to_replicas_par(graph, num_words, replicas, false);
+    }
+
+    pub fn unpack_to_replicas_par(
+        &self,
+        graph: &MscBipartiteGraph,
+        num_words: usize,
+        replicas: &mut [RgcxReplica<()>],
+        parallel: bool,
+    ) {
         let active = replicas.len().min(64);
         let n = graph.num_nodes;
-        for w in 0..num_words {
-            let mut buf = [0u64; 64];
-            let base = w << 6;
-            let count = (n - base).min(64);
-            for (lane, slot) in buf.iter_mut().take(count).enumerate() {
-                let entry = graph.orig_to_sub[base + lane];
-                let local = (entry & INDEX_MASK_U32) as usize;
-                *slot = if (entry & SIGN_BIT_U32) == 0 {
-                    self.even_spins[local]
-                } else {
-                    self.odd_spins[local]
-                };
-            }
-            transpose64x64(&mut buf);
-            for (b, rep) in replicas.iter_mut().take(active).enumerate() {
-                rep.bits[w] = buf[b];
-            }
+        if active == 0 || n == 0 || num_words == 0 {
+            return;
         }
+        const WORD_CHUNK: usize = 64;
+        if !parallel || num_words < WORD_CHUNK * 2 {
+            for w in 0..num_words {
+                let mut buf = [0u64; 64];
+                let base = w << 6;
+                let count = (n - base).min(64);
+                for (lane, slot) in buf.iter_mut().take(count).enumerate() {
+                    let entry = graph.orig_to_sub[base + lane];
+                    let local = (entry & INDEX_MASK_U32) as usize;
+                    *slot = if (entry & SIGN_BIT_U32) == 0 {
+                        self.even_spins[local]
+                    } else {
+                        self.odd_spins[local]
+                    };
+                }
+                transpose64x64(&mut buf);
+                for (b, rep) in replicas.iter_mut().take(active).enumerate() {
+                    rep.bits[w] = buf[b];
+                }
+            }
+            return;
+        }
+
+        struct UnpackTask<'a> {
+            w_lo: usize,
+            w_hi: usize,
+            rep_chunks: [&'a mut [u64]; 64],
+        }
+
+        let num_tasks = num_words.div_ceil(WORD_CHUNK);
+        let mut iters: Vec<std::slice::ChunksMut<'_, u64>> = replicas
+            .iter_mut()
+            .take(active)
+            .map(|rep| rep.bits[..num_words].chunks_mut(WORD_CHUNK))
+            .collect();
+        let mut tasks: Vec<UnpackTask<'_>> = Vec::with_capacity(num_tasks);
+        for t in 0..num_tasks {
+            let w_lo = t * WORD_CHUNK;
+            let w_hi = (w_lo + WORD_CHUNK).min(num_words);
+            let mut rep_chunks: [&mut [u64]; 64] = std::array::from_fn(|_| &mut [][..]);
+            for (b, iter) in iters.iter_mut().enumerate() {
+                rep_chunks[b] = iter.next().expect("replica bits chunk");
+            }
+            tasks.push(UnpackTask {
+                w_lo,
+                w_hi,
+                rep_chunks,
+            });
+        }
+
+        tasks.par_iter_mut().for_each(|task| {
+            for (offset, w) in (task.w_lo..task.w_hi).enumerate() {
+                let mut buf = [0u64; 64];
+                let base = w << 6;
+                let count = (n - base).min(64);
+                for (lane, slot) in buf.iter_mut().take(count).enumerate() {
+                    let entry = graph.orig_to_sub[base + lane];
+                    let local = (entry & INDEX_MASK_U32) as usize;
+                    *slot = if (entry & SIGN_BIT_U32) == 0 {
+                        self.even_spins[local]
+                    } else {
+                        self.odd_spins[local]
+                    };
+                }
+                transpose64x64(&mut buf);
+                for (chunk, &word) in task.rep_chunks.iter_mut().take(active).zip(buf.iter()) {
+                    chunk[offset] = word;
+                }
+            }
+        });
     }
 
     pub fn evaluate_cuts(&self, graph: &MscBipartiteGraph, parallel: bool) -> [i64; 64] {
@@ -1121,13 +1270,21 @@ impl MscBatchState {
 }
 
 #[derive(Debug, Clone)]
+enum GeneralMetropolisStorage {
+    Owned {
+        colors: Vec<Vec<u32>>,
+        offsets: Vec<u32>,
+        nbr_idx: Vec<u32>,
+        nbr_w: Vec<i32>,
+        fields: Vec<i32>,
+    },
+    Borrowed,
+}
+
+#[derive(Debug, Clone)]
 pub struct GeneralMetropolisGraph {
     num_nodes: usize,
-    colors: Vec<Vec<u32>>,
-    offsets: Vec<u32>,
-    nbr_idx: Vec<u32>,
-    nbr_w: Vec<i32>,
-    fields: Vec<i32>,
+    storage: GeneralMetropolisStorage,
 }
 
 impl GeneralMetropolisGraph {
@@ -1167,11 +1324,47 @@ impl GeneralMetropolisGraph {
         assert!(fields.is_empty() || fields.len() == n);
         Self {
             num_nodes: n,
-            colors: coloring.colors().to_vec(),
-            offsets,
-            nbr_idx,
-            nbr_w,
-            fields,
+            storage: GeneralMetropolisStorage::Owned {
+                colors: coloring.colors().to_vec(),
+                offsets,
+                nbr_idx,
+                nbr_w,
+                fields,
+            },
+        }
+    }
+
+    pub fn from_graph_ref(graph: &Graph, coloring: &VertexColoring) -> Self {
+        let n = graph.num_nodes();
+        match graph.adj() {
+            Adjacency::UnitDeg4(adj4) => {
+                assert_eq!(adj4.len(), n);
+                for row in adj4 {
+                    for &entry in row {
+                        assert!(((entry & INDEX_MASK_U32) as usize) < n);
+                    }
+                }
+            }
+            Adjacency::Csr {
+                offsets,
+                nbr_idx,
+                nbr_w,
+            } => {
+                assert_eq!(offsets.len(), n + 1);
+                assert_eq!(nbr_idx.len(), nbr_w.len());
+                assert_eq!(offsets[n] as usize, nbr_idx.len());
+                assert!(offsets.windows(2).all(|w| w[0] <= w[1]));
+                assert!(nbr_idx.iter().all(|&v| (v as usize) < n));
+            }
+        }
+        assert!(coloring
+            .colors()
+            .iter()
+            .all(|verts| verts.iter().all(|&u| (u as usize) < n)));
+        assert!(graph.fields().is_empty() || graph.fields().len() == n);
+        Self {
+            num_nodes: n,
+            storage: GeneralMetropolisStorage::Borrowed,
         }
     }
 
@@ -1180,27 +1373,62 @@ impl GeneralMetropolisGraph {
         self.num_nodes
     }
 
-    pub fn init_local_fields(&self, bits: &[u64], h_eff: &mut Vec<i64>) {
-        let n = self.num_nodes;
+    #[inline]
+    pub fn is_borrowed(&self) -> bool {
+        matches!(self.storage, GeneralMetropolisStorage::Borrowed)
+    }
+
+    pub fn heap_bytes(&self) -> usize {
+        match &self.storage {
+            GeneralMetropolisStorage::Owned {
+                colors,
+                offsets,
+                nbr_idx,
+                nbr_w,
+                fields,
+            } => {
+                colors.iter().map(|v| v.len() * 4).sum::<usize>()
+                    + offsets.len() * 4
+                    + nbr_idx.len() * 4
+                    + nbr_w.len() * 4
+                    + fields.len() * 4
+            }
+            GeneralMetropolisStorage::Borrowed => 0,
+        }
+    }
+
+    fn init_local_fields_csr(
+        n: usize,
+        offsets: &[u32],
+        nbr_idx: &[u32],
+        nbr_w: &[i32],
+        fields: &[i32],
+        bits: &[u64],
+        h_eff: &mut Vec<i64>,
+    ) {
         assert!(bits.len() >= n.div_ceil(64));
+        assert_eq!(offsets.len(), n + 1);
+        assert_eq!(nbr_idx.len(), nbr_w.len());
+        assert_eq!(offsets[n] as usize, nbr_idx.len());
+        assert!(fields.is_empty() || fields.len() == n);
         h_eff.resize(n, 0);
         if n == 0 {
             return;
         }
-        let has_fields = !self.fields.is_empty();
+        let has_fields = !fields.is_empty();
         unsafe {
             for i in 0..n {
                 let mut acc = if has_fields {
-                    i64::from(*self.fields.get_unchecked(i))
+                    i64::from(*fields.get_unchecked(i))
                 } else {
                     0i64
                 };
-                let lo = *self.offsets.get_unchecked(i) as usize;
-                let hi = *self.offsets.get_unchecked(i + 1) as usize;
+                let lo = *offsets.get_unchecked(i) as usize;
+                let hi = *offsets.get_unchecked(i + 1) as usize;
                 for e in lo..hi {
-                    let j = *self.nbr_idx.get_unchecked(e) as usize;
+                    let j = *nbr_idx.get_unchecked(e) as usize;
                     let sj = (*bits.get_unchecked(j >> 6) >> (j & 63)) & 1;
-                    let w = i64::from(*self.nbr_w.get_unchecked(e));
+                    let w = i64::from(*nbr_w.get_unchecked(e));
                     acc += if sj != 0 { w } else { -w };
                 }
                 *h_eff.get_unchecked_mut(i) = acc;
@@ -1208,20 +1436,55 @@ impl GeneralMetropolisGraph {
         }
     }
 
-    pub fn run_sweeps_with_fields(
-        &self,
+    fn init_local_fields_deg4(n: usize, adj4: &[[u32; 4]], bits: &[u64], h_eff: &mut Vec<i64>) {
+        assert_eq!(adj4.len(), n);
+        assert!(bits.len() >= n.div_ceil(64));
+        h_eff.resize(n, 0);
+        if n == 0 {
+            return;
+        }
+        unsafe {
+            for i in 0..n {
+                let mut acc = 0i64;
+                for &entry in adj4.get_unchecked(i) {
+                    let j = (entry & INDEX_MASK_U32) as usize;
+                    let sj = (*bits.get_unchecked(j >> 6) >> (j & 63)) & 1;
+                    let w = if (entry & SIGN_BIT_U32) != 0 {
+                        -1i64
+                    } else {
+                        1i64
+                    };
+                    acc += if sj != 0 { w } else { -w };
+                }
+                *h_eff.get_unchecked_mut(i) = acc;
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_sweeps_csr(
+        n: usize,
+        colors: &[Vec<u32>],
+        offsets: &[u32],
+        nbr_idx: &[u32],
+        nbr_w: &[i32],
+        fields: &[i32],
         bits: &mut [u64],
         h_eff: &mut [i64],
         rng: &mut FastXoshiro256Pp,
         temp: f64,
         num_sweeps: usize,
     ) -> i64 {
-        if num_sweeps == 0 || self.num_nodes == 0 {
+        if num_sweeps == 0 || n == 0 {
             return 0;
         }
-        assert_eq!(h_eff.len(), self.num_nodes);
-        assert!(bits.len() >= self.num_nodes.div_ceil(64));
-        let has_fields = !self.fields.is_empty();
+        assert_eq!(h_eff.len(), n);
+        assert!(bits.len() >= n.div_ceil(64));
+        assert_eq!(offsets.len(), n + 1);
+        assert_eq!(nbr_idx.len(), nbr_w.len());
+        assert_eq!(offsets[n] as usize, nbr_idx.len());
+        assert!(fields.is_empty() || fields.len() == n);
+        let has_fields = !fields.is_empty();
         let reject_cutoff = if temp > 0.0 { -20.0 * temp } else { 0.0 };
         let inv_temp = if temp > 0.0 { 1.0 / temp } else { 0.0 };
         const U53_SCALE: f64 = 1.0 / ((1u64 << 53) as f64);
@@ -1229,7 +1492,7 @@ impl GeneralMetropolisGraph {
 
         unsafe {
             for _ in 0..num_sweeps {
-                for color_verts in &self.colors {
+                for color_verts in colors {
                     for &u_u32 in color_verts {
                         let i = u_u32 as usize;
                         let word_idx = i >> 6;
@@ -1250,18 +1513,18 @@ impl GeneralMetropolisGraph {
                         if accept {
                             *bits.get_unchecked_mut(word_idx) ^= 1u64 << bit_shift;
                             delta_cut += if has_fields { neg_delta_e } else { signed_h };
-                            let lo = *self.offsets.get_unchecked(i) as usize;
-                            let hi = *self.offsets.get_unchecked(i + 1) as usize;
+                            let lo = *offsets.get_unchecked(i) as usize;
+                            let hi = *offsets.get_unchecked(i + 1) as usize;
                             if si != 0 {
                                 for e in lo..hi {
-                                    let j = *self.nbr_idx.get_unchecked(e) as usize;
-                                    let w2 = i64::from(*self.nbr_w.get_unchecked(e)) << 1;
+                                    let j = *nbr_idx.get_unchecked(e) as usize;
+                                    let w2 = i64::from(*nbr_w.get_unchecked(e)) << 1;
                                     *h_eff.get_unchecked_mut(j) -= w2;
                                 }
                             } else {
                                 for e in lo..hi {
-                                    let j = *self.nbr_idx.get_unchecked(e) as usize;
-                                    let w2 = i64::from(*self.nbr_w.get_unchecked(e)) << 1;
+                                    let j = *nbr_idx.get_unchecked(e) as usize;
+                                    let w2 = i64::from(*nbr_w.get_unchecked(e)) << 1;
                                     *h_eff.get_unchecked_mut(j) += w2;
                                 }
                             }
@@ -1271,6 +1534,386 @@ impl GeneralMetropolisGraph {
             }
         }
         delta_cut
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_sweeps_deg4(
+        n: usize,
+        colors: &[Vec<u32>],
+        adj4: &[[u32; 4]],
+        bits: &mut [u64],
+        h_eff: &mut [i64],
+        rng: &mut FastXoshiro256Pp,
+        temp: f64,
+        num_sweeps: usize,
+    ) -> i64 {
+        if num_sweeps == 0 || n == 0 {
+            return 0;
+        }
+        assert_eq!(adj4.len(), n);
+        assert_eq!(h_eff.len(), n);
+        assert!(bits.len() >= n.div_ceil(64));
+        let reject_cutoff = if temp > 0.0 { -20.0 * temp } else { 0.0 };
+        let inv_temp = if temp > 0.0 { 1.0 / temp } else { 0.0 };
+        const U53_SCALE: f64 = 1.0 / ((1u64 << 53) as f64);
+        let mut delta_cut = 0i64;
+
+        unsafe {
+            for _ in 0..num_sweeps {
+                for color_verts in colors {
+                    for &u_u32 in color_verts {
+                        let i = u_u32 as usize;
+                        let word_idx = i >> 6;
+                        let bit_shift = i & 63;
+                        let si = (*bits.get_unchecked(word_idx) >> bit_shift) & 1;
+                        let h_i = *h_eff.get_unchecked(i);
+                        let signed_h = if si != 0 { h_i } else { -h_i };
+                        let neg_delta_e = signed_h << 1;
+                        let accept = if neg_delta_e >= 0 {
+                            true
+                        } else if temp > 0.0 && (neg_delta_e as f64) >= reject_cutoff {
+                            let p = ((neg_delta_e as f64) * inv_temp).exp();
+                            let u_f64 = ((rng.next_u64() >> 11) as f64) * U53_SCALE;
+                            u_f64 < p
+                        } else {
+                            false
+                        };
+                        if accept {
+                            *bits.get_unchecked_mut(word_idx) ^= 1u64 << bit_shift;
+                            delta_cut += signed_h;
+                            let row = adj4.get_unchecked(i);
+                            if si != 0 {
+                                for &entry in row {
+                                    let j = (entry & INDEX_MASK_U32) as usize;
+                                    let w2 = if (entry & SIGN_BIT_U32) != 0 {
+                                        -2i64
+                                    } else {
+                                        2i64
+                                    };
+                                    *h_eff.get_unchecked_mut(j) -= w2;
+                                }
+                            } else {
+                                for &entry in row {
+                                    let j = (entry & INDEX_MASK_U32) as usize;
+                                    let w2 = if (entry & SIGN_BIT_U32) != 0 {
+                                        -2i64
+                                    } else {
+                                        2i64
+                                    };
+                                    *h_eff.get_unchecked_mut(j) += w2;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        delta_cut
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn quench_csr(
+        n: usize,
+        colors: &[Vec<u32>],
+        offsets: &[u32],
+        nbr_idx: &[u32],
+        nbr_w: &[i32],
+        fields: &[i32],
+        bits: &mut [u64],
+        h_eff: &mut [i64],
+    ) -> i64 {
+        if n == 0 {
+            return 0;
+        }
+        assert_eq!(h_eff.len(), n);
+        assert!(bits.len() >= n.div_ceil(64));
+        assert_eq!(offsets.len(), n + 1);
+        assert_eq!(nbr_idx.len(), nbr_w.len());
+        assert_eq!(offsets[n] as usize, nbr_idx.len());
+        assert!(fields.is_empty() || fields.len() == n);
+        let has_fields = !fields.is_empty();
+        let mut delta_cut = 0i64;
+        unsafe {
+            loop {
+                let mut flipped_any = false;
+                for color_verts in colors {
+                    for &u_u32 in color_verts {
+                        let i = u_u32 as usize;
+                        let word_idx = i >> 6;
+                        let bit_shift = i & 63;
+                        let si = (*bits.get_unchecked(word_idx) >> bit_shift) & 1;
+                        let h_i = *h_eff.get_unchecked(i);
+                        let signed_h = if si != 0 { h_i } else { -h_i };
+                        let neg_delta_e = signed_h << 1;
+                        if neg_delta_e > 0 {
+                            *bits.get_unchecked_mut(word_idx) ^= 1u64 << bit_shift;
+                            delta_cut += if has_fields { neg_delta_e } else { signed_h };
+                            let lo = *offsets.get_unchecked(i) as usize;
+                            let hi = *offsets.get_unchecked(i + 1) as usize;
+                            if si != 0 {
+                                for e in lo..hi {
+                                    let j = *nbr_idx.get_unchecked(e) as usize;
+                                    let w2 = i64::from(*nbr_w.get_unchecked(e)) << 1;
+                                    *h_eff.get_unchecked_mut(j) -= w2;
+                                }
+                            } else {
+                                for e in lo..hi {
+                                    let j = *nbr_idx.get_unchecked(e) as usize;
+                                    let w2 = i64::from(*nbr_w.get_unchecked(e)) << 1;
+                                    *h_eff.get_unchecked_mut(j) += w2;
+                                }
+                            }
+                            flipped_any = true;
+                        }
+                    }
+                }
+                if !flipped_any {
+                    break;
+                }
+            }
+        }
+        delta_cut
+    }
+
+    fn quench_deg4(
+        n: usize,
+        colors: &[Vec<u32>],
+        adj4: &[[u32; 4]],
+        bits: &mut [u64],
+        h_eff: &mut [i64],
+    ) -> i64 {
+        if n == 0 {
+            return 0;
+        }
+        assert_eq!(adj4.len(), n);
+        assert_eq!(h_eff.len(), n);
+        assert!(bits.len() >= n.div_ceil(64));
+        let mut delta_cut = 0i64;
+        unsafe {
+            loop {
+                let mut flipped_any = false;
+                for color_verts in colors {
+                    for &u_u32 in color_verts {
+                        let i = u_u32 as usize;
+                        let word_idx = i >> 6;
+                        let bit_shift = i & 63;
+                        let si = (*bits.get_unchecked(word_idx) >> bit_shift) & 1;
+                        let h_i = *h_eff.get_unchecked(i);
+                        let signed_h = if si != 0 { h_i } else { -h_i };
+                        let neg_delta_e = signed_h << 1;
+                        if neg_delta_e > 0 {
+                            *bits.get_unchecked_mut(word_idx) ^= 1u64 << bit_shift;
+                            delta_cut += signed_h;
+                            let row = adj4.get_unchecked(i);
+                            if si != 0 {
+                                for &entry in row {
+                                    let j = (entry & INDEX_MASK_U32) as usize;
+                                    let w2 = if (entry & SIGN_BIT_U32) != 0 {
+                                        -2i64
+                                    } else {
+                                        2i64
+                                    };
+                                    *h_eff.get_unchecked_mut(j) -= w2;
+                                }
+                            } else {
+                                for &entry in row {
+                                    let j = (entry & INDEX_MASK_U32) as usize;
+                                    let w2 = if (entry & SIGN_BIT_U32) != 0 {
+                                        -2i64
+                                    } else {
+                                        2i64
+                                    };
+                                    *h_eff.get_unchecked_mut(j) += w2;
+                                }
+                            }
+                            flipped_any = true;
+                        }
+                    }
+                }
+                if !flipped_any {
+                    break;
+                }
+            }
+        }
+        delta_cut
+    }
+
+    pub fn init_local_fields(&self, bits: &[u64], h_eff: &mut Vec<i64>) {
+        match &self.storage {
+            GeneralMetropolisStorage::Owned {
+                offsets,
+                nbr_idx,
+                nbr_w,
+                fields,
+                ..
+            } => Self::init_local_fields_csr(
+                self.num_nodes,
+                offsets,
+                nbr_idx,
+                nbr_w,
+                fields,
+                bits,
+                h_eff,
+            ),
+            GeneralMetropolisStorage::Borrowed => {
+                panic!("borrowed GeneralMetropolisGraph requires init_local_fields_with_graph")
+            }
+        }
+    }
+
+    pub fn init_local_fields_with_graph(
+        &self,
+        graph: &Graph,
+        bits: &[u64],
+        h_eff: &mut Vec<i64>,
+    ) {
+        match &self.storage {
+            GeneralMetropolisStorage::Owned {
+                offsets,
+                nbr_idx,
+                nbr_w,
+                fields,
+                ..
+            } => Self::init_local_fields_csr(
+                self.num_nodes,
+                offsets,
+                nbr_idx,
+                nbr_w,
+                fields,
+                bits,
+                h_eff,
+            ),
+            GeneralMetropolisStorage::Borrowed => {
+                assert_eq!(graph.num_nodes(), self.num_nodes);
+                match graph.adj() {
+                    Adjacency::UnitDeg4(adj4) => {
+                        Self::init_local_fields_deg4(self.num_nodes, adj4, bits, h_eff);
+                    }
+                    Adjacency::Csr {
+                        offsets,
+                        nbr_idx,
+                        nbr_w,
+                    } => {
+                        Self::init_local_fields_csr(
+                            self.num_nodes,
+                            offsets,
+                            nbr_idx,
+                            nbr_w,
+                            graph.fields(),
+                            bits,
+                            h_eff,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn run_sweeps_with_fields(
+        &self,
+        bits: &mut [u64],
+        h_eff: &mut [i64],
+        rng: &mut FastXoshiro256Pp,
+        temp: f64,
+        num_sweeps: usize,
+    ) -> i64 {
+        match &self.storage {
+            GeneralMetropolisStorage::Owned {
+                colors,
+                offsets,
+                nbr_idx,
+                nbr_w,
+                fields,
+            } => Self::run_sweeps_csr(
+                self.num_nodes,
+                colors,
+                offsets,
+                nbr_idx,
+                nbr_w,
+                fields,
+                bits,
+                h_eff,
+                rng,
+                temp,
+                num_sweeps,
+            ),
+            GeneralMetropolisStorage::Borrowed => {
+                panic!("borrowed GeneralMetropolisGraph requires run_sweeps_with_fields_and_graph")
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_sweeps_with_fields_and_graph(
+        &self,
+        graph: &Graph,
+        coloring: &VertexColoring,
+        bits: &mut [u64],
+        h_eff: &mut [i64],
+        rng: &mut FastXoshiro256Pp,
+        temp: f64,
+        num_sweeps: usize,
+    ) -> i64 {
+        if num_sweeps == 0 || self.num_nodes == 0 {
+            return 0;
+        }
+        match &self.storage {
+            GeneralMetropolisStorage::Owned {
+                colors,
+                offsets,
+                nbr_idx,
+                nbr_w,
+                fields,
+            } => Self::run_sweeps_csr(
+                self.num_nodes,
+                colors,
+                offsets,
+                nbr_idx,
+                nbr_w,
+                fields,
+                bits,
+                h_eff,
+                rng,
+                temp,
+                num_sweeps,
+            ),
+            GeneralMetropolisStorage::Borrowed => {
+                assert_eq!(graph.num_nodes(), self.num_nodes);
+                assert!(coloring
+                    .colors()
+                    .iter()
+                    .all(|verts| verts.iter().all(|&u| (u as usize) < self.num_nodes)));
+                match graph.adj() {
+                    Adjacency::UnitDeg4(adj4) => Self::run_sweeps_deg4(
+                        self.num_nodes,
+                        coloring.colors(),
+                        adj4,
+                        bits,
+                        h_eff,
+                        rng,
+                        temp,
+                        num_sweeps,
+                    ),
+                    Adjacency::Csr {
+                        offsets,
+                        nbr_idx,
+                        nbr_w,
+                    } => Self::run_sweeps_csr(
+                        self.num_nodes,
+                        coloring.colors(),
+                        offsets,
+                        nbr_idx,
+                        nbr_w,
+                        graph.fields(),
+                        bits,
+                        h_eff,
+                        rng,
+                        temp,
+                        num_sweeps,
+                    ),
+                }
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1296,54 +1939,191 @@ impl GeneralMetropolisGraph {
         delta_cut
     }
 
-    pub fn quench_with_fields(&self, bits: &mut [u64], h_eff: &mut [i64]) -> i64 {
-        if self.num_nodes == 0 {
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_sweeps_schedule_with_fields_and_graph(
+        &self,
+        graph: &Graph,
+        coloring: &VertexColoring,
+        bits: &mut [u64],
+        h_eff: &mut [i64],
+        rng: &mut FastXoshiro256Pp,
+        t_init: f64,
+        t_final: f64,
+        start_sweep: usize,
+        total_sweeps: usize,
+        num_sweeps: usize,
+    ) -> i64 {
+        if num_sweeps == 0 || self.num_nodes == 0 {
             return 0;
         }
-        assert_eq!(h_eff.len(), self.num_nodes);
-        assert!(bits.len() >= self.num_nodes.div_ceil(64));
-        let has_fields = !self.fields.is_empty();
-        let mut delta_cut = 0i64;
-        unsafe {
-            loop {
-                let mut flipped_any = false;
-                for color_verts in &self.colors {
-                    for &u_u32 in color_verts {
-                        let i = u_u32 as usize;
-                        let word_idx = i >> 6;
-                        let bit_shift = i & 63;
-                        let si = (*bits.get_unchecked(word_idx) >> bit_shift) & 1;
-                        let h_i = *h_eff.get_unchecked(i);
-                        let signed_h = if si != 0 { h_i } else { -h_i };
-                        let neg_delta_e = signed_h << 1;
-                        if neg_delta_e > 0 {
-                            *bits.get_unchecked_mut(word_idx) ^= 1u64 << bit_shift;
-                            delta_cut += if has_fields { neg_delta_e } else { signed_h };
-                            let lo = *self.offsets.get_unchecked(i) as usize;
-                            let hi = *self.offsets.get_unchecked(i + 1) as usize;
-                            if si != 0 {
-                                for e in lo..hi {
-                                    let j = *self.nbr_idx.get_unchecked(e) as usize;
-                                    let w2 = i64::from(*self.nbr_w.get_unchecked(e)) << 1;
-                                    *h_eff.get_unchecked_mut(j) -= w2;
-                                }
-                            } else {
-                                for e in lo..hi {
-                                    let j = *self.nbr_idx.get_unchecked(e) as usize;
-                                    let w2 = i64::from(*self.nbr_w.get_unchecked(e)) << 1;
-                                    *h_eff.get_unchecked_mut(j) += w2;
-                                }
-                            }
-                            flipped_any = true;
+        match &self.storage {
+            GeneralMetropolisStorage::Owned {
+                colors,
+                offsets,
+                nbr_idx,
+                nbr_w,
+                fields,
+            } => {
+                let mut delta_cut = 0i64;
+                for k in 0..num_sweeps {
+                    let temp =
+                        geometric_schedule_temp(t_init, t_final, start_sweep + k, total_sweeps);
+                    delta_cut += Self::run_sweeps_csr(
+                        self.num_nodes,
+                        colors,
+                        offsets,
+                        nbr_idx,
+                        nbr_w,
+                        fields,
+                        bits,
+                        h_eff,
+                        rng,
+                        temp,
+                        1,
+                    );
+                }
+                delta_cut
+            }
+            GeneralMetropolisStorage::Borrowed => {
+                assert_eq!(graph.num_nodes(), self.num_nodes);
+                assert!(coloring
+                    .colors()
+                    .iter()
+                    .all(|verts| verts.iter().all(|&u| (u as usize) < self.num_nodes)));
+                let mut delta_cut = 0i64;
+                match graph.adj() {
+                    Adjacency::UnitDeg4(adj4) => {
+                        for k in 0..num_sweeps {
+                            let temp = geometric_schedule_temp(
+                                t_init,
+                                t_final,
+                                start_sweep + k,
+                                total_sweeps,
+                            );
+                            delta_cut += Self::run_sweeps_deg4(
+                                self.num_nodes,
+                                coloring.colors(),
+                                adj4,
+                                bits,
+                                h_eff,
+                                rng,
+                                temp,
+                                1,
+                            );
+                        }
+                    }
+                    Adjacency::Csr {
+                        offsets,
+                        nbr_idx,
+                        nbr_w,
+                    } => {
+                        let fields = graph.fields();
+                        for k in 0..num_sweeps {
+                            let temp = geometric_schedule_temp(
+                                t_init,
+                                t_final,
+                                start_sweep + k,
+                                total_sweeps,
+                            );
+                            delta_cut += Self::run_sweeps_csr(
+                                self.num_nodes,
+                                coloring.colors(),
+                                offsets,
+                                nbr_idx,
+                                nbr_w,
+                                fields,
+                                bits,
+                                h_eff,
+                                rng,
+                                temp,
+                                1,
+                            );
                         }
                     }
                 }
-                if !flipped_any {
-                    break;
+                delta_cut
+            }
+        }
+    }
+
+    pub fn quench_with_fields(&self, bits: &mut [u64], h_eff: &mut [i64]) -> i64 {
+        match &self.storage {
+            GeneralMetropolisStorage::Owned {
+                colors,
+                offsets,
+                nbr_idx,
+                nbr_w,
+                fields,
+            } => Self::quench_csr(
+                self.num_nodes,
+                colors,
+                offsets,
+                nbr_idx,
+                nbr_w,
+                fields,
+                bits,
+                h_eff,
+            ),
+            GeneralMetropolisStorage::Borrowed => {
+                panic!("borrowed GeneralMetropolisGraph requires quench_with_fields_and_graph")
+            }
+        }
+    }
+
+    pub fn quench_with_fields_and_graph(
+        &self,
+        graph: &Graph,
+        coloring: &VertexColoring,
+        bits: &mut [u64],
+        h_eff: &mut [i64],
+    ) -> i64 {
+        if self.num_nodes == 0 {
+            return 0;
+        }
+        match &self.storage {
+            GeneralMetropolisStorage::Owned {
+                colors,
+                offsets,
+                nbr_idx,
+                nbr_w,
+                fields,
+            } => Self::quench_csr(
+                self.num_nodes,
+                colors,
+                offsets,
+                nbr_idx,
+                nbr_w,
+                fields,
+                bits,
+                h_eff,
+            ),
+            GeneralMetropolisStorage::Borrowed => {
+                assert_eq!(graph.num_nodes(), self.num_nodes);
+                assert!(coloring
+                    .colors()
+                    .iter()
+                    .all(|verts| verts.iter().all(|&u| (u as usize) < self.num_nodes)));
+                match graph.adj() {
+                    Adjacency::UnitDeg4(adj4) => {
+                        Self::quench_deg4(self.num_nodes, coloring.colors(), adj4, bits, h_eff)
+                    }
+                    Adjacency::Csr {
+                        offsets,
+                        nbr_idx,
+                        nbr_w,
+                    } => Self::quench_csr(
+                        self.num_nodes,
+                        coloring.colors(),
+                        offsets,
+                        nbr_idx,
+                        nbr_w,
+                        graph.fields(),
+                        bits,
+                        h_eff,
+                    ),
                 }
             }
         }
-        delta_cut
     }
 
     pub fn run_sweeps_single(
@@ -1398,6 +2178,20 @@ impl GeneralMetropolisGraph {
         self.quench_with_fields(bits, &mut h_eff)
     }
 
+    pub fn quench_single_with_graph(
+        &self,
+        graph: &Graph,
+        coloring: &VertexColoring,
+        bits: &mut [u64],
+    ) -> i64 {
+        if self.num_nodes == 0 {
+            return 0;
+        }
+        let mut h_eff = Vec::with_capacity(self.num_nodes);
+        self.init_local_fields_with_graph(graph, bits, &mut h_eff);
+        self.quench_with_fields_and_graph(graph, coloring, bits, &mut h_eff)
+    }
+
     pub fn run_sweeps_single_full_recompute(
         &self,
         bits: &mut [u64],
@@ -1408,28 +2202,38 @@ impl GeneralMetropolisGraph {
         if num_sweeps == 0 || self.num_nodes == 0 {
             return 0;
         }
-        let has_fields = !self.fields.is_empty();
+        let GeneralMetropolisStorage::Owned {
+            colors,
+            offsets,
+            nbr_idx,
+            nbr_w,
+            fields,
+        } = &self.storage
+        else {
+            panic!("run_sweeps_single_full_recompute requires owned GeneralMetropolisGraph");
+        };
+        let has_fields = !fields.is_empty();
         let reject_cutoff = if temp > 0.0 { -20.0 * temp } else { 0.0 };
         let inv_temp = if temp > 0.0 { 1.0 / temp } else { 0.0 };
         const U53_SCALE: f64 = 1.0 / ((1u64 << 53) as f64);
         let mut delta_cut = 0i64;
 
         for _ in 0..num_sweeps {
-            for color_verts in &self.colors {
+            for color_verts in colors {
                 for &u_u32 in color_verts {
                     let i = u_u32 as usize;
                     let si = (bits[i >> 6] >> (i & 63)) & 1;
-                    let lo = self.offsets[i] as usize;
-                    let hi = self.offsets[i + 1] as usize;
+                    let lo = offsets[i] as usize;
+                    let hi = offsets[i + 1] as usize;
                     let mut g_pair = 0i64;
                     for e in lo..hi {
-                        let j = self.nbr_idx[e] as usize;
+                        let j = nbr_idx[e] as usize;
                         let sj = (bits[j >> 6] >> (j & 63)) & 1;
-                        let w = i64::from(self.nbr_w[e]);
+                        let w = i64::from(nbr_w[e]);
                         g_pair += if si == sj { w } else { -w };
                     }
                     let (neg_delta_e, delta_obj) = if has_fields {
-                        let h = i64::from(self.fields[i]);
+                        let h = i64::from(fields[i]);
                         let g = (g_pair << 1) + if si != 0 { h << 1 } else { -(h << 1) };
                         (g, g)
                     } else {
@@ -1458,25 +2262,35 @@ impl GeneralMetropolisGraph {
         if self.num_nodes == 0 {
             return 0;
         }
-        let has_fields = !self.fields.is_empty();
+        let GeneralMetropolisStorage::Owned {
+            colors,
+            offsets,
+            nbr_idx,
+            nbr_w,
+            fields,
+        } = &self.storage
+        else {
+            panic!("quench_single_full_recompute requires owned GeneralMetropolisGraph");
+        };
+        let has_fields = !fields.is_empty();
         let mut delta_cut = 0i64;
         loop {
             let mut flipped_any = false;
-            for color_verts in &self.colors {
+            for color_verts in colors {
                 for &u_u32 in color_verts {
                     let i = u_u32 as usize;
                     let si = (bits[i >> 6] >> (i & 63)) & 1;
-                    let lo = self.offsets[i] as usize;
-                    let hi = self.offsets[i + 1] as usize;
+                    let lo = offsets[i] as usize;
+                    let hi = offsets[i + 1] as usize;
                     let mut g_pair = 0i64;
                     for e in lo..hi {
-                        let j = self.nbr_idx[e] as usize;
+                        let j = nbr_idx[e] as usize;
                         let sj = (bits[j >> 6] >> (j & 63)) & 1;
-                        let w = i64::from(self.nbr_w[e]);
+                        let w = i64::from(nbr_w[e]);
                         g_pair += if si == sj { w } else { -w };
                     }
                     let (neg_delta_e, delta_obj) = if has_fields {
-                        let h = i64::from(self.fields[i]);
+                        let h = i64::from(fields[i]);
                         let g = (g_pair << 1) + if si != 0 { h << 1 } else { -(h << 1) };
                         (g, g)
                     } else {

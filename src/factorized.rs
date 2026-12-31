@@ -5191,7 +5191,6 @@ pub fn solve_factorized(
             return Err("time_limit_s must be finite and > 0".to_string());
         }
     }
-    let effective_cores = cfg.cores.max(1).min(cfg.replicas.max(1));
     let alpha_deg = cfg.alpha_deg.unwrap_or(45.0);
     if !alpha_deg.is_finite() || alpha_deg <= 0.0 {
         return Err("alpha must be finite and > 0".to_string());
@@ -5217,9 +5216,14 @@ pub fn solve_factorized(
         && matches!(cfg.kernel, FactorizedKernel::S1 | FactorizedKernel::S3);
 
     let t_start = Instant::now();
-    let parallel = effective_cores > 1 && cfg.replicas > 1;
     let rgcx_enabled = !cfg.no_rgcx && cfg.replicas >= 2;
-    let need_pool = parallel && (rgcx_enabled || cfg.quench || !use_f32_w8 || cfg.replicas > 8);
+    let max_work_threads = if cfg.sweeps > 0 && use_f32_w8 && !rgcx_enabled && !cfg.quench {
+        cfg.replicas.div_ceil(8).max(1)
+    } else {
+        cfg.replicas.max(1)
+    };
+    let effective_cores = cfg.cores.max(1).min(max_work_threads);
+    let need_pool = effective_cores > 1 && cfg.replicas > 1;
 
     if use_f32_w8 && cfg.sweeps > 0 {
         let _ = model.f32_shadows();

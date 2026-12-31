@@ -8,9 +8,15 @@ use phaseloom::graph::{load_gset_file, write_torus_gset, TorusDim, VertexColorin
 use phaseloom::kw_window::{solve_kw_from_repair_with_warm, KwWindowRecord};
 use phaseloom::profile::{GraphProfile, KernelKind, ParallelMode, SolveConfig};
 use phaseloom::rgcx::PairSchedule;
-use phaseloom::s3::{solve_s3_f32_w8, S3FastConfig, S3RetractionMode};
-use phaseloom::solver::{bits_to_spin_string, run_solve_batch, BatchRunOptions};
+use phaseloom::s3::{
+    solve_s3_f32_w8_with_ref_and_target, S3ColorGraph, S3FastConfig, S3FastResult,
+    S3RetractionMode,
+};
+use phaseloom::solver::{
+    bits_to_spin_string, run_solve_batch, BatchRunOptions, TRIAL_RAM_BUDGET_BYTES,
+};
 use phaseloom::torus_cert::certify_torus_graph_with_options;
+use rayon::prelude::*;
 use serde::Serialize;
 use std::fs;
 use std::path::PathBuf;
@@ -68,7 +74,7 @@ struct SolveArgs {
     cores: Option<usize>,
     #[arg(long, default_value = "inside", help = "Parallel mode: inside or trials")]
     parallel_mode: String,
-    #[arg(long, help = "Known target cut for hit tracking and optional early stop")]
+    #[arg(long, allow_hyphen_values = true, help = "Known target cut for hit tracking and optional early stop")]
     target: Option<i64>,
     #[arg(long, default_value_t = false, help = "Stop a trial immediately upon reaching target")]
     stop_on_target: bool,
@@ -318,14 +324,28 @@ fn run() -> Result<(), String> {
             let profile = GraphProfile::analyze(&graph, &coloring);
             let mut cfg = SolveConfig::auto_for(&profile, !no_certify);
 
+            let retraction = S3RetractionMode::parse(&s3_retraction)?;
+            let ps = PairSchedule::parse(&pair_schedule)?;
+            let pmode = ParallelMode::parse(&parallel_mode)?;
+            let n_cores = cores.unwrap_or_else(num_cpus::get).max(1);
+
             let lower_kernel = kernel.to_ascii_lowercase();
             if matches!(lower_kernel.as_str(), "s3-f32" | "s3-cayley" | "s3-fast") {
                 if trials == 0 {
                     return Err("trials must be >= 1".to_string());
                 }
-                let retraction = S3RetractionMode::parse(&s3_retraction)?;
-                let ps = PairSchedule::parse(&pair_schedule)?;
-                let n_cores = cores.unwrap_or_else(num_cpus::get).max(1);
+                if quench {
+                    return Err(
+                        "--quench is only supported with Metropolis/SA kernels, not kernel 's3-f32'"
+                            .to_string(),
+                    );
+                }
+                if temp_final.is_some() {
+                    return Err(
+                        "--temp-final is only supported with Metropolis/SA kernels, not kernel 's3-f32'"
+                            .to_string(),
+                    );
+                }
                 let r_eff = replicas.unwrap_or(48);
                 let s_eff = sweeps.unwrap_or(cfg.sweeps);
                 let s0_eff = warmup.unwrap_or(cfg.warmup_sweeps);
@@ -336,16 +356,24 @@ fn run() -> Result<(), String> {
                 };
                 let no_rgcx_eff = no_rgcx || interval == Some(0);
                 let alpha_eff = alpha.unwrap_or(cfg.alpha_deg);
-                let t_batch = Instant::now();
-                let mut best_cut = i64::MIN;
-                let mut best_ising = i64::MAX;
-                let mut best_bits: Vec<u64> = Vec::new();
-                let mut sum_cut = 0i128;
-                let mut min_cut = i64::MAX;
-                let mut hits = 0usize;
-                let mut trial_outputs = Vec::with_capacity(trials);
-                for t in 0..trials {
-                    let t_seed = seed.wrapping_add((t as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                if r_eff == 0 {
+                    return Err("replicas must be >= 1".to_string());
+                }
+                if s_eff == 0 {
+                    return Err("sweeps must be >= 1".to_string());
+                }
+                if !alpha_eff.is_finite() || alpha_eff <= 0.0 {
+                    return Err(format!(
+                        "alpha_deg must be finite and > 0, got {}",
+                        alpha_eff
+                    ));
+                }
+
+                let s3_graph = S3ColorGraph::from_graph_ref(&graph, &coloring);
+                let trial_seeds: Vec<u64> = (0..trials)
+                    .map(|t| seed.wrapping_add((t as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)))
+                    .collect();
+                let run_one = |t_seed: u64, trial_cores: usize| -> Result<S3FastResult, String> {
                     let fcfg = S3FastConfig {
                         replicas: r_eff,
                         sweeps: s_eff,
@@ -357,9 +385,94 @@ fn run() -> Result<(), String> {
                         pair_schedule: ps,
                         s3_random_cuts: cfg.s3_random_cuts,
                         seed: t_seed,
-                        cores: n_cores,
+                        cores: trial_cores,
                     };
-                    let mut res = solve_s3_f32_w8(&graph, &coloring, &fcfg)?;
+                    solve_s3_f32_w8_with_ref_and_target(
+                        &graph,
+                        &coloring,
+                        &s3_graph,
+                        &fcfg,
+                        target,
+                        stop_on_target,
+                    )
+                };
+
+                let t_batch = Instant::now();
+                let raw_results: Vec<S3FastResult> = if pmode == ParallelMode::Trials
+                    && trials > 1
+                    && n_cores > 1
+                {
+                    let n_nodes = graph.num_nodes();
+                    let words = n_nodes.div_ceil(64);
+                    let bits_bytes = r_eff
+                        .saturating_add(1)
+                        .saturating_mul(words.saturating_mul(8));
+                    let batch_bytes = r_eff
+                        .div_ceil(8)
+                        .saturating_mul(8)
+                        .saturating_mul(n_nodes.saturating_mul(16));
+                    let rep_cont_bytes = if no_rgcx_eff || r_eff < 2 {
+                        0
+                    } else {
+                        r_eff.saturating_mul(n_nodes.saturating_mul(16))
+                    };
+                    let rgcx_ws_bytes = if no_rgcx_eff || r_eff < 2 {
+                        0
+                    } else {
+                        let cluster_cap = if graph.has_fields() {
+                            n_nodes
+                        } else {
+                            n_nodes / 2
+                        };
+                        words
+                            .saturating_mul(8)
+                            .saturating_add(n_nodes.saturating_mul(2))
+                            .saturating_add(cluster_cap.saturating_mul(4))
+                    };
+                    let per_trial = bits_bytes
+                        .saturating_add(batch_bytes)
+                        .saturating_add(rep_cont_bytes)
+                        .saturating_add(rgcx_ws_bytes)
+                        .max(1);
+                    let max_concurrent = (TRIAL_RAM_BUDGET_BYTES / per_trial).max(1);
+                    let eff_workers = n_cores.min(max_concurrent).min(trials).max(1);
+                    if eff_workers <= 1 {
+                        trial_seeds
+                            .iter()
+                            .map(|&t_seed| run_one(t_seed, 1))
+                            .collect::<Result<Vec<_>, String>>()?
+                    } else {
+                        let pool = rayon::ThreadPoolBuilder::new()
+                            .num_threads(eff_workers)
+                            .build()
+                            .map_err(|e| format!("failed to build rayon thread pool: {}", e))?;
+                        pool.install(|| {
+                            trial_seeds
+                                .par_iter()
+                                .map(|&t_seed| run_one(t_seed, 1))
+                                .collect::<Result<Vec<_>, String>>()
+                        })?
+                    }
+                } else {
+                    let per_trial_cores = if pmode == ParallelMode::Trials {
+                        1
+                    } else {
+                        n_cores
+                    };
+                    trial_seeds
+                        .iter()
+                        .map(|&t_seed| run_one(t_seed, per_trial_cores))
+                        .collect::<Result<Vec<_>, String>>()?
+                };
+
+                let mut best_cut = i64::MIN;
+                let mut best_ising = i64::MAX;
+                let mut best_bits: Vec<u64> = Vec::new();
+                let mut sum_cut = 0i128;
+                let mut min_cut = i64::MAX;
+                let mut hits = 0usize;
+                let mut trial_outputs = Vec::with_capacity(raw_results.len());
+                for mut res in raw_results {
                     if res.best_cut > best_cut {
                         best_cut = res.best_cut;
                         best_ising = res.best_ising_energy;
@@ -456,6 +569,20 @@ fn run() -> Result<(), String> {
                     }
                 }
             }
+            if cfg.kernel != KernelKind::MetropolisMsc {
+                if quench {
+                    return Err(format!(
+                        "--quench is only supported with Metropolis/SA kernels, not kernel '{}'",
+                        cfg.kernel.as_str()
+                    ));
+                }
+                if temp_final.is_some() {
+                    return Err(format!(
+                        "--temp-final is only supported with Metropolis/SA kernels, not kernel '{}'",
+                        cfg.kernel.as_str()
+                    ));
+                }
+            }
             if no_certify {
                 cfg.certify_torus = false;
                 cfg.warm_start_mwpm = false;
@@ -510,10 +637,7 @@ fn run() -> Result<(), String> {
             if profile.has_fields || !cfg.certify_torus {
                 cfg.kw_windows = 0;
             }
-            cfg.pair_schedule = PairSchedule::parse(&pair_schedule)?;
-
-            let pmode = ParallelMode::parse(&parallel_mode)?;
-            let n_cores = cores.unwrap_or_else(num_cpus::get).max(1);
+            cfg.pair_schedule = ps;
 
             let report = run_solve_batch(
                 graph,
