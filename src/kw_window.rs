@@ -18,6 +18,7 @@ use warpblossom::{
 
 #[derive(Debug, Clone)]
 pub struct TorusWindowGrid {
+    graph_id: u64,
     width: usize,
     height: usize,
     horiz_prefer_cut: Vec<u64>,
@@ -248,6 +249,7 @@ impl TorusWindowGrid {
             }
         }
         Ok(Self {
+            graph_id: graph.graph_id(),
             width,
             height,
             horiz_prefer_cut,
@@ -275,6 +277,7 @@ impl TorusWindowGrid {
             return Err("repair prefer_cut buffer length does not match torus dimensions".into());
         }
         Ok(Self {
+            graph_id: repair.graph_id(),
             width,
             height,
             horiz_prefer_cut: repair.prefer_cut_h().to_vec(),
@@ -301,6 +304,13 @@ impl TorusWindowGrid {
         solver: &mut WarpBlossomSolver,
         warm_state: Option<WarmState>,
     ) -> Result<(WindowSolveResult, WarmState), String> {
+        if graph.graph_id() != self.graph_id {
+            return Err(format!(
+                "window grid graph_id {} does not match graph graph_id {}",
+                self.graph_id,
+                graph.graph_id()
+            ));
+        }
         let w = self.width;
         let h = self.height;
         let n = w * h;

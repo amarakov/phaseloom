@@ -313,29 +313,7 @@ impl PreparedSolver {
         }
     }
 
-    pub fn check_trial_ram_budget(
-    per_trial_bytes: usize,
-    budget_bytes: usize,
-    allow_oversized: bool,
-) -> Result<usize, String> {
-    if per_trial_bytes == 0 {
-        return Err("trial working set estimate must be >= 1 byte".to_string());
-    }
-    let max_concurrent = budget_bytes / per_trial_bytes;
-    if max_concurrent == 0 {
-        if allow_oversized {
-            return Ok(1);
-        }
-        return Err(format!(
-            "single trial estimated working set ({:.1} MiB) exceeds RAM budget ({:.1} MiB); reduce problem size/replicas or pass --allow-oversized-trial to override",
-            (per_trial_bytes as f64) / (1024.0 * 1024.0),
-            (budget_bytes as f64) / (1024.0 * 1024.0),
-        ));
-    }
-    Ok(max_concurrent)
-}
-
-pub fn estimate_trial_working_set_bytes(
+    pub fn estimate_trial_working_set_bytes(
         &self,
         cfg: &SolveConfig,
         workers_per_trial: usize,

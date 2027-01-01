@@ -1521,6 +1521,16 @@ fn validate_weight_bounds(
             max_abs_obj
         ));
     }
+    let max_abs_delta = sum_abs_w
+        .checked_add(sum_abs_h)
+        .and_then(|v| v.checked_mul(2))
+        .ok_or_else(|| "objective delta bound overflow".to_string())?;
+    if max_abs_delta > i128::from(i64::MAX) {
+        return Err(format!(
+            "objective delta magnitude bound {} exceeds i64::MAX",
+            max_abs_delta
+        ));
+    }
     let min_e = total_edge_weight.checked_sub(max_abs_obj);
     let max_e = total_edge_weight.checked_add(max_abs_obj);
     match (min_e, max_e) {
@@ -2093,7 +2103,8 @@ mod tests {
         assert!(validate_weight_bounds(half, 0, 0).is_ok());
         assert!(validate_weight_bounds(half + 1, 0, 0).is_err());
         assert!(validate_weight_bounds(half, 2, 0).is_err());
-        assert!(validate_weight_bounds(half, 1, 0).is_ok());
+        assert!(validate_weight_bounds(half, 1, 0).is_err());
+        assert!(validate_weight_bounds(half - 1, 1, 0).is_ok());
         assert!(validate_weight_bounds(10, 0, i128::from(i64::MAX) - 9).is_err());
         assert!(validate_weight_bounds(10, 0, i128::from(i64::MIN) + 9).is_err());
         assert!(validate_weight_bounds(10, 0, i128::from(i64::MAX) - 20).is_ok());

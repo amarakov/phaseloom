@@ -435,10 +435,13 @@ fn parse_dual_cert_file(
 ) -> Result<ParsedDualCert, String> {
     let file = File::open(path)
         .map_err(|e| format!("failed to open '{}': {}", path.display(), e))?;
-    let file_len = file
+    let meta = file
         .metadata()
-        .map_err(|e| format!("failed to stat '{}': {}", path.display(), e))?
-        .len();
+        .map_err(|e| format!("failed to stat '{}': {}", path.display(), e))?;
+    if !meta.is_file() {
+        return Err(format!("'{}' is not a regular file", path.display()));
+    }
+    let file_len = meta.len();
     parse_dual_cert_reader(
         file,
         file_len,
