@@ -73,6 +73,7 @@ enum MscStorage {
 
 #[derive(Debug, Clone)]
 pub struct MscBipartiteGraph {
+    graph_id: u64,
     num_nodes: usize,
     even_len: usize,
     odd_len: usize,
@@ -195,12 +196,18 @@ impl MscBipartiteGraph {
         };
 
         Ok(Self {
+            graph_id: graph.graph_id(),
             num_nodes: n,
             even_len,
             odd_len,
             orig_to_sub,
             storage,
         })
+    }
+
+    #[inline]
+    pub fn graph_id(&self) -> u64 {
+        self.graph_id
     }
 
     #[inline]
@@ -219,6 +226,11 @@ impl MscBipartiteGraph {
     }
 
     pub fn quench_single_bits(&self, graph: &Graph, bits: &mut [u64]) -> i64 {
+        assert_eq!(
+            graph.graph_id(),
+            self.graph_id,
+            "MscBipartiteGraph graph_id mismatch"
+        );
         let Adjacency::UnitDeg4(adj4) = graph.adj() else {
             return 0;
         };

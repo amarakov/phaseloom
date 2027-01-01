@@ -28,14 +28,125 @@ pub struct DecodeResult {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TorusMatchingRepair {
-    pub width: usize,
-    pub height: usize,
-    pub prefer_cut_h: Vec<u64>,
-    pub prefer_cut_v: Vec<u64>,
-    pub repaired_h: Vec<u64>,
-    pub repaired_v: Vec<u64>,
-    pub winding: [bool; 2],
-    pub upper_bound: i64,
+    width: usize,
+    height: usize,
+    prefer_cut_h: Vec<u64>,
+    prefer_cut_v: Vec<u64>,
+    repaired_h: Vec<u64>,
+    repaired_v: Vec<u64>,
+    winding: [bool; 2],
+    upper_bound: i64,
+    graph_id: u64,
+    certified_provenance: bool,
+}
+
+impl TorusMatchingRepair {
+    #[inline]
+    pub fn width(&self) -> usize {
+        self.width
+    }
+
+    #[inline]
+    pub fn height(&self) -> usize {
+        self.height
+    }
+
+    #[inline]
+    pub fn prefer_cut_h(&self) -> &[u64] {
+        &self.prefer_cut_h
+    }
+
+    #[inline]
+    pub fn prefer_cut_v(&self) -> &[u64] {
+        &self.prefer_cut_v
+    }
+
+    #[inline]
+    pub fn repaired_h(&self) -> &[u64] {
+        &self.repaired_h
+    }
+
+    #[inline]
+    pub fn repaired_v(&self) -> &[u64] {
+        &self.repaired_v
+    }
+
+    #[inline]
+    pub fn winding(&self) -> [bool; 2] {
+        self.winding
+    }
+
+    #[inline]
+    pub fn upper_bound(&self) -> i64 {
+        self.upper_bound
+    }
+
+    #[inline]
+    pub fn graph_id(&self) -> u64 {
+        self.graph_id
+    }
+
+    #[inline]
+    pub fn is_certified(&self) -> bool {
+        self.certified_provenance
+    }
+
+    pub(crate) fn verify_matches_graph(&self, graph: &Graph) -> Result<(), String> {
+        if !self.certified_provenance {
+            return Err("repair lacks certified dual-bound provenance".into());
+        }
+        if self.graph_id != graph.graph_id() {
+            return Err(format!(
+                "repair graph_id {} does not match graph graph_id {}",
+                self.graph_id,
+                graph.graph_id()
+            ));
+        }
+        let n = self
+            .width
+            .checked_mul(self.height)
+            .ok_or_else(|| "torus dimensions overflow usize".to_string())?;
+        if n != graph.num_nodes() {
+            return Err(format!(
+                "repair node count {} does not match graph node count {}",
+                n,
+                graph.num_nodes()
+            ));
+        }
+        let n_words = n.div_ceil(64);
+        if self.prefer_cut_h.len() != n_words
+            || self.prefer_cut_v.len() != n_words
+            || self.repaired_h.len() != n_words
+            || self.repaired_v.len() != n_words
+        {
+            return Err("repair buffer lengths do not match torus dimensions".into());
+        }
+        let grid = Grid::from_graph_with_dims(graph, Some((self.width, self.height)))
+            .ok_or_else(|| "graph does not match repair torus topology".to_string())?;
+        if grid.prefer_cut_h != self.prefer_cut_h || grid.prefer_cut_v != self.prefer_cut_v {
+            return Err("repair bond data does not match graph bonds".into());
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_overrides(
+        mut self,
+        width: usize,
+        height: usize,
+        prefer_cut_h: Vec<u64>,
+        upper_bound: i64,
+        graph_id: u64,
+        certified_provenance: bool,
+    ) -> Self {
+        self.width = width;
+        self.height = height;
+        self.prefer_cut_h = prefer_cut_h;
+        self.upper_bound = upper_bound;
+        self.graph_id = graph_id;
+        self.certified_provenance = certified_provenance;
+        self
+    }
 }
 
 pub fn warm_start_seam_coords(
@@ -577,6 +688,8 @@ pub fn certify_torus_graph_with_dims(
         repaired_v: last_repaired_v,
         winding: last_winding,
         upper_bound: result.upper_bound,
+        graph_id: graph.graph_id(),
+        certified_provenance: true,
     };
     Ok(Some((result, repair_info, last_warm)))
 }

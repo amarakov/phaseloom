@@ -13,8 +13,8 @@ use phaseloom::s3::{
     S3ColorGraph, S3FastConfig, S3FastResult, S3RetractionMode,
 };
 use phaseloom::solver::{
-    bits_to_spin_string, estimate_s3_f32_working_set_bytes, run_solve_batch, BatchRunOptions,
-    TRIAL_RAM_BUDGET_BYTES,
+    bits_to_spin_string, check_trial_ram_budget, estimate_s3_f32_working_set_bytes,
+    run_solve_batch_with_ram_policy, BatchRunOptions, TRIAL_RAM_BUDGET_BYTES,
 };
 use phaseloom::torus_cert::certify_torus_graph_with_options;
 use rayon::prelude::*;
@@ -86,6 +86,8 @@ struct SolveArgs {
     kw_windows: Option<usize>,
     #[arg(long, default_value_t = false, help = "Include per-trial best spin vector (0/1 string of length N) in JSON output")]
     emit_spins: bool,
+    #[arg(long, default_value_t = false, help = "Allow a single trial whose estimated working set exceeds the 4.0 GiB RAM guard")]
+    allow_oversized_trial: bool,
     #[arg(long, help = "Write full JSON solve report to PATH")]
     json_out: Option<PathBuf>,
 }
@@ -319,6 +321,7 @@ fn run() -> Result<(), String> {
                 certify_attempts,
                 kw_windows,
                 emit_spins,
+                allow_oversized_trial,
                 json_out,
             } = *args;
             let graph = load_gset_file(&path)?;
@@ -436,7 +439,17 @@ fn run() -> Result<(), String> {
                         cfg.s3_random_cuts,
                         1,
                     );
-                    let max_concurrent = (TRIAL_RAM_BUDGET_BYTES / per_trial).max(1);
+                    let max_concurrent = check_trial_ram_budget(
+                        per_trial,
+                        TRIAL_RAM_BUDGET_BYTES,
+                        allow_oversized_trial,
+                    )?;
+                    if per_trial > TRIAL_RAM_BUDGET_BYTES {
+                        eprintln!(
+                            "Warning: single trial (~{:.1} MiB) exceeds 4.0 GiB RAM guard; proceeding because --allow-oversized-trial is set.",
+                            (per_trial as f64) / (1024.0 * 1024.0)
+                        );
+                    }
                     let wanted = n_cores.min(trials).max(1);
                     let eff_workers = if wanted > max_concurrent {
                         eprintln!(
@@ -488,6 +501,25 @@ fn run() -> Result<(), String> {
                     {
                         eff_inside -= 1;
                     }
+                    let min_ws = estimate_s3_f32_working_set_bytes(
+                        graph.num_nodes(),
+                        graph.has_fields(),
+                        r_eff,
+                        no_rgcx_eff,
+                        cfg.s3_random_cuts,
+                        eff_inside,
+                    );
+                    check_trial_ram_budget(
+                        min_ws,
+                        TRIAL_RAM_BUDGET_BYTES,
+                        allow_oversized_trial,
+                    )?;
+                    if min_ws > TRIAL_RAM_BUDGET_BYTES {
+                        eprintln!(
+                            "Warning: single trial (~{:.1} MiB) exceeds 4.0 GiB RAM guard; proceeding because --allow-oversized-trial is set.",
+                            (min_ws as f64) / (1024.0 * 1024.0)
+                        );
+                    }
                     if eff_inside < wanted {
                         let per_trial = estimate_s3_f32_working_set_bytes(
                             graph.num_nodes(),
@@ -530,7 +562,6 @@ fn run() -> Result<(), String> {
                 let mut best_ising = i64::MAX;
                 let mut sum_cut = 0i128;
                 let mut min_cut = i64::MAX;
-                let mut hits = 0usize;
                 for res in &trial_outputs {
                     if res.best_cut > best_cut {
                         best_cut = res.best_cut;
@@ -540,12 +571,12 @@ fn run() -> Result<(), String> {
                         min_cut = res.best_cut;
                     }
                     sum_cut += i128::from(res.best_cut);
-                    if let Some(tgt) = target {
-                        if res.best_cut >= tgt {
-                            hits += 1;
-                        }
-                    }
                 }
+                let hits = if let Some(tgt) = target {
+                    trial_outputs.iter().filter(|r| r.best_cut >= tgt).count()
+                } else {
+                    trial_outputs.iter().filter(|r| r.best_cut == best_cut).count()
+                };
                 let best_bits = best_winner
                     .into_inner()
                     .unwrap_or_else(|e| e.into_inner())
@@ -697,7 +728,7 @@ fn run() -> Result<(), String> {
             }
             cfg.pair_schedule = ps;
 
-            let report = run_solve_batch(
+            let report = run_solve_batch_with_ram_policy(
                 graph,
                 coloring,
                 profile,
@@ -711,6 +742,7 @@ fn run() -> Result<(), String> {
                     stop_on_target,
                     emit_spins,
                 },
+                allow_oversized_trial,
             )?;
 
             let dyn_param = if report.config.kernel == KernelKind::MetropolisMsc {
@@ -896,7 +928,7 @@ fn run() -> Result<(), String> {
                             attempts_run: dec.attempts.len(),
                             first_feasible_try: dec.first_feasible_try,
                             certified_direct: false,
-                            winding: Some(repair.winding),
+                            winding: Some(repair.winding()),
                             kw_windows_requested: kw_windows,
                             kw_windows_run: kw.windows_run,
                             kw_time_s: kw.elapsed_s,
@@ -917,7 +949,7 @@ fn run() -> Result<(), String> {
                             attempts_run: dec.attempts.len(),
                             first_feasible_try: dec.first_feasible_try,
                             certified_direct: direct,
-                            winding: Some(repair.winding),
+                            winding: Some(repair.winding()),
                             kw_windows_requested: kw_windows,
                             kw_windows_run: 0,
                             kw_time_s: 0.0,

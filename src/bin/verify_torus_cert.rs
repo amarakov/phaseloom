@@ -3,7 +3,7 @@ use rand_chacha::ChaCha8Rng;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::env;
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 use std::process::ExitCode;
@@ -13,6 +13,7 @@ const EXPECTED_SCHEMA: &str = "phaseloom-torus-cert-v1";
 const EXPECTED_GENERATOR: &str = "chacha8_u64_words_jh_then_jv";
 const NONE_U32: u32 = u32::MAX;
 const STREAM_BUF_CAP: usize = 64 * 1024;
+const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
 
 #[derive(Deserialize)]
 struct ManifestSha256 {
@@ -199,7 +200,7 @@ impl<R: Read> HashingBufReader<R> {
     fn read_varint_u32(&mut self) -> Result<u32, String> {
         let mut val = 0u32;
         let mut shift = 0u32;
-        for _ in 0..5 {
+        for i in 0..5 {
             let b = self
                 .read_u8()?
                 .ok_or_else(|| "unexpected EOF reading varint in dual_cert.bin".to_string())?;
@@ -209,6 +210,9 @@ impl<R: Read> HashingBufReader<R> {
             }
             val |= low << shift;
             if (b & 0x80) == 0 {
+                if i > 0 && b == 0 {
+                    return Err("noncanonical varint encoding in dual_cert.bin".to_string());
+                }
                 return Ok(val);
             }
             shift += 7;
@@ -959,11 +963,72 @@ fn verify_edmonds_dual(
     Ok(dual_sum_2x / 2)
 }
 
+fn read_bounded_exact_file(path: &Path, expected_len: u64, label: &str) -> Result<Vec<u8>, String> {
+    let file = File::open(path)
+        .map_err(|e| format!("failed to open '{}': {}", path.display(), e))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("failed to stat '{}': {}", path.display(), e))?;
+    if !meta.is_file() {
+        return Err(format!("'{}' is not a regular file", path.display()));
+    }
+    if meta.len() != expected_len {
+        return Err(format!(
+            "{} length {} != expected {}",
+            label,
+            meta.len(),
+            expected_len
+        ));
+    }
+    let mut buf = Vec::with_capacity(expected_len as usize);
+    file.take(expected_len.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("failed to read '{}': {}", path.display(), e))?;
+    if buf.len() as u64 != expected_len {
+        return Err(format!(
+            "{} length {} != expected {}",
+            label,
+            buf.len(),
+            expected_len
+        ));
+    }
+    Ok(buf)
+}
+
+fn read_bounded_max_file(path: &Path, max_len: u64, label: &str) -> Result<Vec<u8>, String> {
+    let file = File::open(path)
+        .map_err(|e| format!("failed to open '{}': {}", path.display(), e))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("failed to stat '{}': {}", path.display(), e))?;
+    if !meta.is_file() {
+        return Err(format!("'{}' is not a regular file", path.display()));
+    }
+    if meta.len() > max_len {
+        return Err(format!(
+            "{} length {} exceeds limit {} bytes",
+            label,
+            meta.len(),
+            max_len
+        ));
+    }
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    file.take(max_len.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("failed to read '{}': {}", path.display(), e))?;
+    if buf.len() as u64 > max_len {
+        return Err(format!(
+            "{} length exceeds limit {} bytes",
+            label, max_len
+        ));
+    }
+    Ok(buf)
+}
+
 fn verify_bundle(bundle_dir: &Path) -> Result<i64, String> {
     let manifest_path = bundle_dir.join("manifest.json");
-    let manifest_raw = fs::read_to_string(&manifest_path)
-        .map_err(|e| format!("failed to read '{}': {}", manifest_path.display(), e))?;
-    let manifest: Manifest = serde_json::from_str(&manifest_raw)
+    let manifest_bytes = read_bounded_max_file(&manifest_path, MAX_MANIFEST_BYTES, "manifest.json")?;
+    let manifest: Manifest = serde_json::from_slice(&manifest_bytes)
         .map_err(|e| format!("failed to parse '{}': {}", manifest_path.display(), e))?;
 
     if manifest.schema != EXPECTED_SCHEMA {
@@ -1076,16 +1141,8 @@ fn verify_bundle(bundle_dir: &Path) -> Result<i64, String> {
     }
 
     let spins_path = bundle_dir.join("spins.bin");
-    let spins_bytes = fs::read(&spins_path)
-        .map_err(|e| format!("failed to read '{}': {}", spins_path.display(), e))?;
     let expected_spin_bytes = n.div_ceil(8);
-    if spins_bytes.len() != expected_spin_bytes {
-        return Err(format!(
-            "spins.bin length {} != expected {}",
-            spins_bytes.len(),
-            expected_spin_bytes
-        ));
-    }
+    let spins_bytes = read_bounded_exact_file(&spins_path, expected_spin_bytes as u64, "spins.bin")?;
     let rem_bits = n & 7;
     if rem_bits != 0 {
         let high_mask = !((1u8 << rem_bits) - 1);
@@ -1827,5 +1884,35 @@ mod tests {
             "unexpected err: {}",
             bad_lam_err
         );
+    }
+
+    #[test]
+    fn rejects_noncanonical_varint_and_oversized_files() {
+        let mut r = HashingBufReader::new(Cursor::new(vec![0x80u8, 0x00u8]), 2);
+        let err = r.read_varint_u32().unwrap_err();
+        assert!(err.contains("noncanonical"), "unexpected err: {}", err);
+
+        let mut r0 = HashingBufReader::new(Cursor::new(vec![0x00u8]), 1);
+        assert_eq!(r0.read_varint_u32().unwrap(), 0);
+
+        let dir = std::env::temp_dir().join(format!(
+            "phaseloom_verify_bounds_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let big_manifest = dir.join("manifest.json");
+        std::fs::write(&big_manifest, vec![b' '; (MAX_MANIFEST_BYTES as usize) + 1]).unwrap();
+        let m_err = read_bounded_max_file(&big_manifest, MAX_MANIFEST_BYTES, "manifest.json")
+            .unwrap_err();
+        assert!(m_err.contains("exceeds limit"), "unexpected err: {}", m_err);
+
+        let big_spins = dir.join("spins.bin");
+        std::fs::write(&big_spins, vec![0u8; 3]).unwrap();
+        let s_err = read_bounded_exact_file(&big_spins, 2, "spins.bin").unwrap_err();
+        assert!(s_err.contains("!= expected"), "unexpected err: {}", s_err);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

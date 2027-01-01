@@ -1759,7 +1759,7 @@ fn review_item3_5_6_7_9_s3_batch_ro_over_4096_s1_partial_warm_start_and_ram_guar
 
     let ws_rc4 = estimate_s3_f32_working_set_bytes(100_000, false, 16, false, 4, 4);
     let ws_rc10 = estimate_s3_f32_working_set_bytes(100_000, false, 16, false, 10, 4);
-    assert_eq!(ws_rc10 - ws_rc4, 4 * 100_000 * (9 - 2));
+    assert_eq!(ws_rc10 - ws_rc4, 4 * 100_000 * (9 - 2) + 4 * 32 * (10 - 4));
 
     let ws_huge_w1 = estimate_s3_f32_working_set_bytes(20_000_000, true, 16, false, 10, 1);
     let ws_huge_w8 = estimate_s3_f32_working_set_bytes(20_000_000, true, 16, false, 10, 8);
@@ -1905,9 +1905,9 @@ fn review_item3_5_6_7_9_s3_batch_ro_over_4096_s1_partial_warm_start_and_ram_guar
         }
         for (idx, phase_vec) in all_phases.iter_mut().take(n_warm).enumerate() {
             let (sx, sy) = warm_start_seam_coords(
-                repair.width,
-                repair.height,
-                repair.winding,
+                repair.width(),
+                repair.height(),
+                repair.winding(),
                 idx,
                 n_warm,
             );
@@ -1986,4 +1986,138 @@ fn review_item3_5_6_7_9_s3_batch_ro_over_4096_s1_partial_warm_start_and_ram_guar
         assert_eq!(res_actual.best_cut, best_ref_cut);
         assert_eq!(res_actual.best_bits, best_ref_bits);
     }
+}
+
+#[test]
+fn soundness_guards_c1_c3_s5_s7_s12() {
+    use phaseloom::kw_window::solve_kw_from_repair_with_warm;
+    use phaseloom::solver::check_trial_ram_budget;
+
+    let (n4, e4_a) = generate_torus_edges(TorusDim::D2, 4, 11).unwrap();
+    let g4_a = Graph::from_edges(n4, e4_a).unwrap();
+    let e4_pos: Vec<(u32, u32, i32)> = generate_torus_edges(TorusDim::D2, 4, 11)
+        .unwrap()
+        .1
+        .into_iter()
+        .map(|(u, v, _)| (u, v, 1))
+        .collect();
+    let g4_pos = Graph::from_edges(n4, e4_pos).unwrap();
+    let (_, repair_a) = certify_torus_graph(&g4_a, 1, 11, true).unwrap().unwrap();
+    let (_, repair_pos) = certify_torus_graph(&g4_pos, 1, 11, true).unwrap().unwrap();
+    assert!(repair_pos.is_certified());
+    assert_eq!(repair_pos.upper_bound(), 32);
+    let ok_pos = solve_kw_from_repair_with_warm(&g4_pos, &repair_pos, None, 0, 1).unwrap();
+    assert!(ok_pos.certified_optimal);
+    assert_eq!(ok_pos.best_cut, 32);
+    assert!(solve_kw_from_repair_with_warm(&g4_pos, &repair_a, None, 0, 1).is_err());
+
+    let vc_pos = VertexColoring::compute(&g4_pos);
+    let prof_pos = GraphProfile::analyze(&g4_pos, &vc_pos);
+    assert!(PreparedSolver::build_with_rcm(
+        g4_pos.clone(),
+        vc_pos.clone(),
+        prof_pos.clone(),
+        KernelKind::S1,
+        Some(repair_a),
+        false,
+    )
+    .is_err());
+
+    let n_huge = 100_000_000usize;
+    let r_huge = 128usize;
+    let rc_huge = 16usize;
+    let ws_norgcx_a =
+        estimate_s3_f32_working_set_bytes(n_huge, false, r_huge, true, rc_huge, 1);
+    let ws_norgcx_b =
+        estimate_s3_f32_working_set_bytes(n_huge, false, r_huge, true, rc_huge + 4, 1);
+    let expected_chunks = n_huge.div_ceil(4096);
+    assert_eq!(ws_norgcx_b - ws_norgcx_a, 8 * 32 * 4);
+    assert!(ws_norgcx_a > expected_chunks * (272 + 640));
+    assert!(ws_norgcx_a > TRIAL_RAM_BUDGET_BYTES);
+    assert!(check_trial_ram_budget(ws_norgcx_a, TRIAL_RAM_BUDGET_BYTES, false).is_err());
+    assert_eq!(
+        check_trial_ram_budget(ws_norgcx_a, TRIAL_RAM_BUDGET_BYTES, true).unwrap(),
+        1
+    );
+    let mut small_ws_norgcx =
+        estimate_s3_f32_working_set_bytes(4096, false, 8, true, 4, 1);
+    let base_expected = 9 * 64 * 8 + 8 * 4096 * 16 + 8 * (4096 * 2 + 64 * 8) + 8 * 4 * 32 + (272 + 640);
+    assert_eq!(small_ws_norgcx, base_expected);
+    small_ws_norgcx = estimate_s3_f32_working_set_bytes(4097, false, 8, true, 4, 1);
+    let base_4097 = 9 * 65 * 8 + 8 * 4097 * 16 + 8 * (4097 * 2 + 65 * 8) + 8 * 4 * 32 + 2 * (272 + 640);
+    assert_eq!(small_ws_norgcx, base_4097);
+
+    let cfg_zero = SolveConfig {
+        kernel: KernelKind::S1,
+        replicas: 16,
+        sweeps: 0,
+        warmup_sweeps: 0,
+        interval: 4,
+        alpha_deg: 2.0,
+        temperature: 0.46,
+        temp_final: None,
+        quench: false,
+        no_rgcx: true,
+        s3_random_cuts: 4,
+        pair_schedule: PairSchedule::Butterfly2,
+        certify_torus: false,
+        certify_attempts: 1,
+        warm_start_mwpm: false,
+        warm_start_jitter_deg: 0.0,
+        warm_start_random_frac: 0.5,
+        kw_windows: 0,
+        enable_rcm_reorder: false,
+    };
+    assert!(cfg_zero.validate().is_err());
+    for kernel in [KernelKind::S1, KernelKind::S3, KernelKind::MetropolisMsc] {
+        let mut c = cfg_zero.clone();
+        c.kernel = kernel;
+        c.replicas = kernel.lane_width().max(16);
+        let prep = PreparedSolver::build_with_rcm(
+            g4_pos.clone(),
+            vc_pos.clone(),
+            prof_pos.clone(),
+            kernel,
+            None,
+            false,
+        )
+        .unwrap();
+        let res = run_single_trial(&prep, &c, 0, 1, None, false, false);
+        assert_ne!(res.best_cut, i64::MIN);
+        let _ = g4_pos.ising_energy_from_objective(res.best_cut);
+    }
+
+    let vc_a = VertexColoring::compute(&g4_a);
+    let mut cfg_ok = cfg_zero;
+    cfg_ok.sweeps = 4;
+    assert!(run_solve_batch(
+        g4_pos.clone(),
+        vc_a.clone(),
+        prof_pos.clone(),
+        cfg_ok,
+        BatchRunOptions {
+            trials: 1,
+            seed: 1,
+            cores: 1,
+            parallel_mode: ParallelMode::Inside,
+            target_cut: None,
+            stop_on_target: false,
+            emit_spins: false,
+        },
+    )
+    .is_err());
+
+    let g4_pos_for_prof = g4_pos.clone();
+    let vc_a_for_prof = vc_a;
+    let prof_panic = std::panic::catch_unwind(move || {
+        GraphProfile::analyze(&g4_pos_for_prof, &vc_a_for_prof);
+    });
+    assert!(prof_panic.is_err());
+
+    let msc_a = MscBipartiteGraph::try_from_graph(&g4_a).unwrap();
+    let msc_panic = std::panic::catch_unwind(move || {
+        let mut bits = vec![0u64; g4_pos.num_words()];
+        let _ = msc_a.quench_single_bits(&g4_pos, &mut bits);
+    });
+    assert!(msc_panic.is_err());
 }

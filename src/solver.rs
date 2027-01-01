@@ -208,6 +208,9 @@ impl PreparedSolver {
                 graph.graph_id()
             ));
         }
+        if let Some(ref repair) = torus_repair {
+            repair.verify_matches_graph(&graph)?;
+        }
         let (graph, coloring, new_to_old) = if enable_rcm_reorder {
             let (maybe_reordered, map) =
                 graph.into_reordered_color_contiguous_rcm_guarded(&coloring);
@@ -310,7 +313,29 @@ impl PreparedSolver {
         }
     }
 
-    pub fn estimate_trial_working_set_bytes(
+    pub fn check_trial_ram_budget(
+    per_trial_bytes: usize,
+    budget_bytes: usize,
+    allow_oversized: bool,
+) -> Result<usize, String> {
+    if per_trial_bytes == 0 {
+        return Err("trial working set estimate must be >= 1 byte".to_string());
+    }
+    let max_concurrent = budget_bytes / per_trial_bytes;
+    if max_concurrent == 0 {
+        if allow_oversized {
+            return Ok(1);
+        }
+        return Err(format!(
+            "single trial estimated working set ({:.1} MiB) exceeds RAM budget ({:.1} MiB); reduce problem size/replicas or pass --allow-oversized-trial to override",
+            (per_trial_bytes as f64) / (1024.0 * 1024.0),
+            (budget_bytes as f64) / (1024.0 * 1024.0),
+        ));
+    }
+    Ok(max_concurrent)
+}
+
+pub fn estimate_trial_working_set_bytes(
         &self,
         cfg: &SolveConfig,
         workers_per_trial: usize,
@@ -337,13 +362,12 @@ impl PreparedSolver {
             KernelKind::S3 => {
                 let batch_and_cont = replicas.saturating_mul(num_nodes.saturating_mul(64));
                 let scratch_node_bytes = if cfg.s3_random_cuts <= 7 { 2 } else { 9 };
+                let align_workers = workers.min(replicas).max(1);
                 let scratch_per_worker = num_nodes
                     .saturating_mul(scratch_node_bytes)
-                    .saturating_add(words.saturating_mul(8));
-                let align_bytes = workers
-                    .min(replicas)
-                    .max(1)
-                    .saturating_mul(scratch_per_worker);
+                    .saturating_add(words.saturating_mul(8))
+                    .saturating_add(cfg.s3_random_cuts.saturating_mul(32));
+                let align_bytes = align_workers.saturating_mul(scratch_per_worker);
                 batch_and_cont.saturating_add(align_bytes)
             }
             KernelKind::MetropolisMsc => {
@@ -464,7 +488,16 @@ pub fn estimate_s3_f32_working_set_bytes(
     let scratch_per_worker = num_nodes
         .saturating_mul(scratch_node_bytes)
         .saturating_add(words.saturating_mul(8));
-    let align_bytes = align_workers.saturating_mul(scratch_per_worker);
+    let normals_bytes = align_workers.saturating_mul(s3_random_cuts.saturating_mul(32));
+    let chunk_desc_bytes = if no_rgcx || replicas < 2 {
+        num_nodes.div_ceil(4096).saturating_mul(272 + 640)
+    } else {
+        0
+    };
+    let align_bytes = align_workers
+        .saturating_mul(scratch_per_worker)
+        .saturating_add(normals_bytes)
+        .saturating_add(chunk_desc_bytes);
     let rgcx_ws_bytes = if no_rgcx || replicas < 2 {
         0
     } else {
@@ -486,6 +519,28 @@ pub fn estimate_s3_f32_working_set_bytes(
         .saturating_add(align_bytes)
         .saturating_add(rgcx_ws_bytes)
         .max(1)
+}
+
+pub fn check_trial_ram_budget(
+    per_trial_bytes: usize,
+    budget_bytes: usize,
+    allow_oversized: bool,
+) -> Result<usize, String> {
+    if per_trial_bytes == 0 {
+        return Err("trial working set estimate must be >= 1 byte".to_string());
+    }
+    let max_concurrent = budget_bytes / per_trial_bytes;
+    if max_concurrent == 0 {
+        if allow_oversized {
+            return Ok(1);
+        }
+        return Err(format!(
+            "single trial estimated working set ({:.1} MiB) exceeds RAM budget ({:.1} MiB); reduce problem size/replicas or pass --allow-oversized-trial to override",
+            (per_trial_bytes as f64) / (1024.0 * 1024.0),
+            (budget_bytes as f64) / (1024.0 * 1024.0),
+        ));
+    }
+    Ok(max_concurrent)
 }
 
 pub fn estimate_trial_working_set_bytes(
@@ -863,9 +918,9 @@ fn run_s1_trial(
                         }
                     }
                     let (sx, sy) = warm_start_seam_coords(
-                        repair.width,
-                        repair.height,
-                        repair.winding,
+                        repair.width(),
+                        repair.height(),
+                        repair.winding(),
                         idx,
                         n_warm,
                     );
@@ -1244,6 +1299,9 @@ fn run_s1_trial(
         }
     }
 
+    if best_cut_overall == i64::MIN {
+        best_cut_overall = graph.calculate_cut_bits(&best_bits_overall);
+    }
     timing.total_s = t_run.elapsed().as_secs_f64();
     let best_bits_orig = prepared.unpermute_internal_bits_to_old(&best_bits_overall);
     let cuts: Vec<i64> = replicas.iter().map(|rep| rep.cut).collect();
@@ -1483,6 +1541,9 @@ fn run_s3_f32_w8_trial(
             pass_idx += 1;
         }
 
+        if best_cut_overall == i64::MIN {
+            best_cut_overall = graph.calculate_cut_bits(&best_bits_overall);
+        }
         timing.total_s = t_run.elapsed().as_secs_f64();
         let best_bits_orig = prepared.unpermute_internal_bits_to_old(&best_bits_overall);
         let cuts: Vec<i64> = replicas.iter().map(|rep| rep.cut).collect();
@@ -1718,6 +1779,9 @@ fn run_s3_f32_w8_trial(
         pass_idx += 1;
     }
 
+    if best_cut_overall == i64::MIN {
+        best_cut_overall = graph.calculate_cut_bits(&best_bits_overall);
+    }
     timing.total_s = t_run.elapsed().as_secs_f64();
     let best_bits_orig = prepared.unpermute_internal_bits_to_old(&best_bits_overall);
     let cuts: Vec<i64> = replicas.iter().map(|rep| rep.cut).collect();
@@ -2140,6 +2204,9 @@ fn run_s3_f64_trial(
         pass_idx += 1;
     }
 
+    if best_cut_overall == i64::MIN {
+        best_cut_overall = graph.calculate_cut_bits(&best_bits_overall);
+    }
     timing.total_s = t_run.elapsed().as_secs_f64();
     let best_bits_orig = prepared.unpermute_internal_bits_to_old(&best_bits_overall);
     let cuts: Vec<i64> = replicas.iter().map(|rep| rep.cut).collect();
@@ -2214,9 +2281,9 @@ fn run_msc_trial(
             let n_warm = (((1.0 - rand_frac) * (r as f64)).round() as usize).min(r);
             let init_warm = |(idx, rep): (usize, &mut RgcxReplica<()>)| {
                 let (sx, sy) = warm_start_seam_coords(
-                    repair.width,
-                    repair.height,
-                    repair.winding,
+                    repair.width(),
+                    repair.height(),
+                    repair.winding(),
                     idx,
                     n_warm,
                 );
@@ -2467,6 +2534,9 @@ fn run_msc_trial(
         }
     }
 
+    if best_cut_overall == i64::MIN {
+        best_cut_overall = graph.calculate_cut_bits(&best_bits_overall);
+    }
     timing.total_s = t_run.elapsed().as_secs_f64();
     let best_bits_orig = prepared.unpermute_internal_bits_to_old(&best_bits_overall);
     let cuts: Vec<i64> = replicas.iter().map(|rep| rep.cut).collect();
@@ -2533,9 +2603,9 @@ fn run_general_metropolis_trial(
             let n_warm = (((1.0 - rand_frac) * (r as f64)).round() as usize).min(r);
             let init_warm = |(idx, rep): (usize, &mut RgcxReplica<()>)| {
                 let (sx, sy) = warm_start_seam_coords(
-                    repair.width,
-                    repair.height,
-                    repair.winding,
+                    repair.width(),
+                    repair.height(),
+                    repair.winding(),
                     idx,
                     n_warm,
                 );
@@ -2888,6 +2958,9 @@ fn run_general_metropolis_trial(
         }
     }
 
+    if best_cut_overall == i64::MIN {
+        best_cut_overall = graph.calculate_cut_bits(&best_bits_overall);
+    }
     timing.total_s = t_run.elapsed().as_secs_f64();
     let best_bits_orig = prepared.unpermute_internal_bits_to_old(&best_bits_overall);
     let cuts: Vec<i64> = replicas.iter().map(|rep| rep.cut).collect();
@@ -2963,9 +3036,34 @@ pub fn run_solve_batch(
     graph: Graph,
     coloring: VertexColoring,
     profile: GraphProfile,
-    mut config: SolveConfig,
+    config: SolveConfig,
     opts: BatchRunOptions,
 ) -> Result<SolveBatchReport, String> {
+    run_solve_batch_with_ram_policy(graph, coloring, profile, config, opts, false)
+}
+
+pub fn run_solve_batch_with_ram_policy(
+    graph: Graph,
+    coloring: VertexColoring,
+    profile: GraphProfile,
+    mut config: SolveConfig,
+    opts: BatchRunOptions,
+    allow_oversized_trial: bool,
+) -> Result<SolveBatchReport, String> {
+    if coloring.graph_id() != graph.graph_id() {
+        return Err(format!(
+            "coloring graph_id {} does not match graph graph_id {}",
+            coloring.graph_id(),
+            graph.graph_id()
+        ));
+    }
+    if coloring.num_nodes() != graph.num_nodes() {
+        return Err(format!(
+            "coloring num_nodes {} does not match graph num_nodes {}",
+            coloring.num_nodes(),
+            graph.num_nodes()
+        ));
+    }
     if graph.has_fields() {
         config.certify_torus = false;
         config.warm_start_mwpm = false;
@@ -3024,7 +3122,7 @@ pub fn run_solve_batch(
                 certified_optimal: direct,
                 optimality_gap: if direct { Some(0) } else { None },
                 first_feasible_try: dec.first_feasible_try,
-                winding: Some(repair.winding),
+                winding: Some(repair.winding()),
                 warm_start_used,
                 kw_windows_requested: config.kw_windows,
                 kw_windows_run: 0,
@@ -3134,7 +3232,17 @@ pub fn run_solve_batch(
     let effective_cores = match opts.parallel_mode {
         ParallelMode::Trials => {
             let per_trial = prepared.estimate_trial_working_set_bytes(&config, 1);
-            let max_concurrent = (TRIAL_RAM_BUDGET_BYTES / per_trial).max(1);
+            let max_concurrent = check_trial_ram_budget(
+                per_trial,
+                TRIAL_RAM_BUDGET_BYTES,
+                allow_oversized_trial,
+            )?;
+            if per_trial > TRIAL_RAM_BUDGET_BYTES {
+                eprintln!(
+                    "Warning: single trial (~{:.1} MiB) exceeds 4.0 GiB RAM guard; proceeding because --allow-oversized-trial is set.",
+                    (per_trial as f64) / (1024.0 * 1024.0)
+                );
+            }
             let wanted = requested_cores.min(opts.trials).max(1);
             if wanted > max_concurrent {
                 eprintln!(
@@ -3157,6 +3265,14 @@ pub fn run_solve_batch(
                     > TRIAL_RAM_BUDGET_BYTES
             {
                 capped -= 1;
+            }
+            let min_ws = prepared.estimate_trial_working_set_bytes(&config, capped);
+            check_trial_ram_budget(min_ws, TRIAL_RAM_BUDGET_BYTES, allow_oversized_trial)?;
+            if min_ws > TRIAL_RAM_BUDGET_BYTES {
+                eprintln!(
+                    "Warning: single trial (~{:.1} MiB) exceeds 4.0 GiB RAM guard; proceeding because --allow-oversized-trial is set.",
+                    (min_ws as f64) / (1024.0 * 1024.0)
+                );
             }
             if capped < wanted {
                 let per_trial = prepared.estimate_trial_working_set_bytes(&config, wanted);

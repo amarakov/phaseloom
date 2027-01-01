@@ -70,6 +70,14 @@ impl Graph {
         Self::from_edges_inner(num_nodes, edges, fields, false)
     }
 
+    pub fn validate_weight_bounds(
+        sum_abs_w: i128,
+        sum_abs_h: i128,
+        total_edge_weight: i128,
+    ) -> Result<(), String> {
+        validate_weight_bounds(sum_abs_w, sum_abs_h, total_edge_weight)
+    }
+
     fn from_edges_inner(
         num_nodes: usize,
         edges: Vec<(u32, u32, i32)>,
@@ -93,9 +101,13 @@ impl Graph {
         let mut nonzero_fields = 0usize;
         let mut field_min = i32::MAX;
         let mut field_max = i32::MIN;
+        let mut sum_abs_h = 0i128;
         for &h in &fields_in {
             if h != 0 {
                 nonzero_fields += 1;
+                sum_abs_h = sum_abs_h
+                    .checked_add(i128::from(h.unsigned_abs()))
+                    .ok_or_else(|| "field magnitude sum overflow".to_string())?;
             }
             if h < field_min {
                 field_min = h;
@@ -119,7 +131,8 @@ impl Graph {
         let mut weights_fit_i8 = true;
         let mut weight_min = i32::MAX;
         let mut weight_max = i32::MIN;
-        let mut total_edge_weight = 0i64;
+        let mut total_edge_weight_i128 = 0i128;
+        let mut sum_abs_w = 0i128;
 
         for &(u, v, w) in &edges {
             let ui = u as usize;
@@ -151,10 +164,16 @@ impl Graph {
             if w > weight_max {
                 weight_max = w;
             }
-            total_edge_weight = total_edge_weight
-                .checked_add(i64::from(w))
-                .ok_or_else(|| "total edge weight i64 overflow".to_string())?;
+            total_edge_weight_i128 = total_edge_weight_i128
+                .checked_add(i128::from(w))
+                .ok_or_else(|| "total edge weight overflow".to_string())?;
+            sum_abs_w = sum_abs_w
+                .checked_add(i128::from(w.unsigned_abs()))
+                .ok_or_else(|| "edge weight magnitude sum overflow".to_string())?;
         }
+        validate_weight_bounds(sum_abs_w, sum_abs_h, total_edge_weight_i128)?;
+        let total_edge_weight = i64::try_from(total_edge_weight_i128)
+            .map_err(|_| "total edge weight i64 overflow".to_string())?;
 
         if edges.is_empty() {
             weight_min = 0;
@@ -1484,6 +1503,32 @@ pub fn write_torus_gset(
     Ok((n, m))
 }
 
+fn validate_weight_bounds(
+    sum_abs_w: i128,
+    sum_abs_h: i128,
+    total_edge_weight: i128,
+) -> Result<(), String> {
+    if sum_abs_w < 0 || sum_abs_h < 0 {
+        return Err("weight/field magnitude sums must be non-negative".to_string());
+    }
+    let max_abs_obj = sum_abs_w
+        .checked_mul(2)
+        .and_then(|v| v.checked_add(sum_abs_h))
+        .ok_or_else(|| "objective weight bound overflow".to_string())?;
+    if max_abs_obj > i128::from(i64::MAX) {
+        return Err(format!(
+            "weight/field magnitude bound {} exceeds i64::MAX",
+            max_abs_obj
+        ));
+    }
+    let min_e = total_edge_weight.checked_sub(max_abs_obj);
+    let max_e = total_edge_weight.checked_add(max_abs_obj);
+    match (min_e, max_e) {
+        (Some(lo), Some(hi)) if lo >= i128::from(i64::MIN) && hi <= i128::from(i64::MAX) => Ok(()),
+        _ => Err("ising energy range exceeds i64 bounds".to_string()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2040,5 +2085,27 @@ mod tests {
             }
             _ => panic!("expected UnitDeg4 and Csr"),
         }
+    }
+
+    #[test]
+    fn weight_bounds_reject_i64_objective_and_energy_overflow() {
+        let half = i128::from(i64::MAX) / 2;
+        assert!(validate_weight_bounds(half, 0, 0).is_ok());
+        assert!(validate_weight_bounds(half + 1, 0, 0).is_err());
+        assert!(validate_weight_bounds(half, 2, 0).is_err());
+        assert!(validate_weight_bounds(half, 1, 0).is_ok());
+        assert!(validate_weight_bounds(10, 0, i128::from(i64::MAX) - 9).is_err());
+        assert!(validate_weight_bounds(10, 0, i128::from(i64::MIN) + 9).is_err());
+        assert!(validate_weight_bounds(10, 0, i128::from(i64::MAX) - 20).is_ok());
+        let g = Graph::from_edges_and_fields(
+            3,
+            vec![(0, 1, i32::MAX), (1, 2, i32::MIN)],
+            vec![i32::MAX, 0, i32::MIN],
+        )
+        .unwrap();
+        let c0 = g.calculate_cut_bits(&[0]);
+        let c1 = g.calculate_cut_bits(&[1]);
+        let _ = g.ising_energy_from_objective(c0);
+        let _ = g.ising_energy_from_objective(c1);
     }
 }

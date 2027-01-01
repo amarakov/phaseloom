@@ -552,12 +552,12 @@ impl<T> ScratchPool<T> {
     }
 
     pub(crate) fn checkout(&self, fallback: impl FnOnce() -> T) -> ScratchGuard<'_, T> {
-        let item = self
+        let popped = self
             .items
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .pop()
-            .unwrap_or_else(fallback);
+            .pop();
+        let item = popped.unwrap_or_else(fallback);
         ScratchGuard {
             pool: self,
             item: Some(item),
