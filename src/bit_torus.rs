@@ -1349,6 +1349,18 @@ pub fn write_cert_bundle(
         .dual_cert_bytes
         .as_deref()
         .ok_or_else(|| "cannot write cert bundle without dual certificate bytes".to_string())?;
+    let n = torus.num_nodes();
+    let n_words = n.div_ceil(64);
+    if res.spins.len() < n_words {
+        return Err(format!(
+            "spin buffer length {} < expected {} words",
+            res.spins.len(),
+            n_words
+        ));
+    }
+    if n_words > 0 && (res.spins[n_words - 1] & !last_word_mask(n)) != 0 {
+        return Err("spins contain nonzero unused padding bits".to_string());
+    }
     fs::create_dir_all(bundle_dir).map_err(|e| {
         format!(
             "failed to create cert bundle directory '{}': {}",
@@ -1357,7 +1369,6 @@ pub fn write_cert_bundle(
         )
     })?;
 
-    let n = torus.num_nodes();
     let spin_bytes_len = n.div_ceil(8);
     let spins_path = bundle_dir.join("spins.bin");
     let spins_sha256 = {

@@ -1,5 +1,5 @@
 use crate::bit_torus::{
-    check_zero_face_parity_xor, cut_bits_packed, get_bit, odd_face_defects_packed,
+    check_zero_face_parity_xor, cut_bits_packed, get_bit, last_word_mask, odd_face_defects_packed,
     project_seam_spins_packed, toggle_bit, verify_spins_match_cut_xor,
 };
 use crate::graph::{Adjacency, Graph, INDEX_MASK_U32, SIGN_BIT_U32};
@@ -121,10 +121,46 @@ impl TorusMatchingRepair {
         {
             return Err("repair buffer lengths do not match torus dimensions".into());
         }
-        let grid = Grid::from_graph_with_dims(graph, Some((self.width, self.height)))
-            .ok_or_else(|| "graph does not match repair torus topology".to_string())?;
-        if grid.prefer_cut_h != self.prefer_cut_h || grid.prefer_cut_v != self.prefer_cut_v {
-            return Err("repair bond data does not match graph bonds".into());
+        if graph.has_fields() || !graph.unit_weights() {
+            return Err("graph does not match repair torus topology".into());
+        }
+        if self.width < 3 || self.height < 3 || n < 9 || n > u32::MAX as usize {
+            return Err("repair torus dimensions out of valid range".into());
+        }
+        if n.checked_mul(2) != Some(graph.num_edges()) {
+            return Err("graph does not match repair torus topology".into());
+        }
+        let Adjacency::UnitDeg4(adj4) = graph.adj() else {
+            return Err("graph does not match repair torus topology".into());
+        };
+        if adj4.len() != n {
+            return Err("graph does not match repair torus topology".into());
+        }
+        if n_words > 0 {
+            let unused_mask = !last_word_mask(n);
+            if (self.prefer_cut_h[n_words - 1] & unused_mask) != 0
+                || (self.prefer_cut_v[n_words - 1] & unused_mask) != 0
+                || (self.repaired_h[n_words - 1] & unused_mask) != 0
+                || (self.repaired_v[n_words - 1] & unused_mask) != 0
+            {
+                return Err("repair buffers contain nonzero unused padding bits".into());
+            }
+        }
+        let w = self.width;
+        let h = self.height;
+        for y in 0..h {
+            let row = y * w;
+            let next_row = if y + 1 == h { 0 } else { row + w };
+            for x in 0..w {
+                let u = row + x;
+                let right = row + if x + 1 == w { 0 } else { x + 1 };
+                let down = next_row + x;
+                if lookup_prefer_cut(&adj4[u], right) != Some(get_bit(&self.prefer_cut_h, u))
+                    || lookup_prefer_cut(&adj4[u], down) != Some(get_bit(&self.prefer_cut_v, u))
+                {
+                    return Err("repair bond data does not match graph bonds".into());
+                }
+            }
         }
         Ok(())
     }

@@ -336,6 +336,13 @@ fn parse_dual_cert_reader<R: Read>(
             num_blossoms, expected_num_defects
         ));
     }
+    let max_blossoms = expected_num_defects.saturating_sub(1) / 2;
+    if num_blossoms > max_blossoms {
+        return Err(format!(
+            "blossom count {} exceeds laminar bound {} for {} defects",
+            num_blossoms, max_blossoms, expected_num_defects
+        ));
+    }
     let expected_total_members = if num_blossoms == 0 {
         0usize
     } else {
