@@ -1,6 +1,6 @@
 [package]
 name = "phaseloom"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2021"
 rust-version = "1.77"
 license = "MIT OR Apache-2.0"
@@ -28,7 +28,7 @@ rayon = "1.11.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
-warpblossom = { git = "https://github.com/amarakov/warpblossom.git", rev = "79bbc794f5635d3f166214ad29fef3d3736b199a" }
+warpblossom = { git = "https://github.com/amarakov/warpblossom.git", rev = "5f40d50252df9a44f5e015b786922a06b2aae855" }
 
 [profile.release]
 lto = "thin"
