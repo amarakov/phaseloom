@@ -271,7 +271,7 @@ checksum = "a4895175b425cb1f87721b59f0f286c2092bd4af812243672510e1ac53e2e0ad"
 
 [[package]]
 name = "phaseloom"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "clap",
  "num_cpus",
@@ -480,8 +480,8 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "warpblossom"
-version = "0.3.0"
-source = "git+https://github.com/amarakov/warpblossom.git?rev=79bbc794f5635d3f166214ad29fef3d3736b199a#79bbc794f5635d3f166214ad29fef3d3736b199a"
+version = "0.4.0"
+source = "git+https://github.com/amarakov/warpblossom.git?rev=5f40d50252df9a44f5e015b786922a06b2aae855#5f40d50252df9a44f5e015b786922a06b2aae855"
 dependencies = [
  "rayon",
 ]
