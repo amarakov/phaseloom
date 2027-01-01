@@ -8,13 +8,21 @@ use phaseloom::graph::{load_gset_file, write_torus_gset, TorusDim, VertexColorin
 use phaseloom::kw_window::{solve_kw_from_repair_with_warm, KwWindowRecord};
 use phaseloom::profile::{GraphProfile, KernelKind, ParallelMode, SolveConfig};
 use phaseloom::rgcx::PairSchedule;
-use phaseloom::s3::{solve_s3_f32_w8, S3FastConfig, S3RetractionMode};
-use phaseloom::solver::{bits_to_spin_string, run_solve_batch, BatchRunOptions};
+use phaseloom::s3::{
+    solve_s3_f32_w8_in_current_pool_with_ref_and_target, solve_s3_f32_w8_with_ref_and_target,
+    S3ColorGraph, S3FastConfig, S3FastResult, S3RetractionMode,
+};
+use phaseloom::solver::{
+    bits_to_spin_string, check_trial_ram_budget, estimate_s3_f32_working_set_bytes,
+    run_solve_batch_with_ram_policy, BatchRunOptions, TRIAL_RAM_BUDGET_BYTES,
+};
 use phaseloom::torus_cert::certify_torus_graph_with_options;
+use rayon::prelude::*;
 use serde::Serialize;
 use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Mutex;
 use std::time::Instant;
 
 #[derive(Parser)]
@@ -68,7 +76,7 @@ struct SolveArgs {
     cores: Option<usize>,
     #[arg(long, default_value = "inside", help = "Parallel mode: inside or trials")]
     parallel_mode: String,
-    #[arg(long, help = "Known target cut for hit tracking and optional early stop")]
+    #[arg(long, allow_hyphen_values = true, help = "Known target cut for hit tracking and optional early stop")]
     target: Option<i64>,
     #[arg(long, default_value_t = false, help = "Stop a trial immediately upon reaching target")]
     stop_on_target: bool,
@@ -78,6 +86,8 @@ struct SolveArgs {
     kw_windows: Option<usize>,
     #[arg(long, default_value_t = false, help = "Include per-trial best spin vector (0/1 string of length N) in JSON output")]
     emit_spins: bool,
+    #[arg(long, default_value_t = false, help = "Allow a single trial whose estimated working set exceeds the 4.0 GiB RAM guard")]
+    allow_oversized_trial: bool,
     #[arg(long, help = "Write full JSON solve report to PATH")]
     json_out: Option<PathBuf>,
 }
@@ -311,6 +321,7 @@ fn run() -> Result<(), String> {
                 certify_attempts,
                 kw_windows,
                 emit_spins,
+                allow_oversized_trial,
                 json_out,
             } = *args;
             let graph = load_gset_file(&path)?;
@@ -318,34 +329,62 @@ fn run() -> Result<(), String> {
             let profile = GraphProfile::analyze(&graph, &coloring);
             let mut cfg = SolveConfig::auto_for(&profile, !no_certify);
 
+            let retraction = S3RetractionMode::parse(&s3_retraction)?;
+            let ps = PairSchedule::parse(&pair_schedule)?;
+            let pmode = ParallelMode::parse(&parallel_mode)?;
+            let n_cores = cores.unwrap_or_else(num_cpus::get).max(1);
+
             let lower_kernel = kernel.to_ascii_lowercase();
             if matches!(lower_kernel.as_str(), "s3-f32" | "s3-cayley" | "s3-fast") {
                 if trials == 0 {
                     return Err("trials must be >= 1".to_string());
                 }
-                let retraction = S3RetractionMode::parse(&s3_retraction)?;
-                let ps = PairSchedule::parse(&pair_schedule)?;
-                let n_cores = cores.unwrap_or_else(num_cpus::get).max(1);
+                if quench {
+                    return Err(
+                        "--quench is only supported with Metropolis/SA kernels, not kernel 's3-f32'"
+                            .to_string(),
+                    );
+                }
+                if temp_final.is_some() {
+                    return Err(
+                        "--temp-final is only supported with Metropolis/SA kernels, not kernel 's3-f32'"
+                            .to_string(),
+                    );
+                }
                 let r_eff = replicas.unwrap_or(48);
                 let s_eff = sweeps.unwrap_or(cfg.sweeps);
                 let s0_eff = warmup.unwrap_or(cfg.warmup_sweeps);
                 let k_eff = match interval {
-                    Some(0) => 1,
+                    Some(0) | None => cfg.interval,
                     Some(v) => v,
-                    None => cfg.interval,
                 };
                 let no_rgcx_eff = no_rgcx || interval == Some(0);
                 let alpha_eff = alpha.unwrap_or(cfg.alpha_deg);
-                let t_batch = Instant::now();
-                let mut best_cut = i64::MIN;
-                let mut best_ising = i64::MAX;
-                let mut best_bits: Vec<u64> = Vec::new();
-                let mut sum_cut = 0i128;
-                let mut min_cut = i64::MAX;
-                let mut hits = 0usize;
-                let mut trial_outputs = Vec::with_capacity(trials);
-                for t in 0..trials {
-                    let t_seed = seed.wrapping_add((t as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                if r_eff == 0 {
+                    return Err("replicas must be >= 1".to_string());
+                }
+                if s_eff == 0 {
+                    return Err("sweeps must be >= 1".to_string());
+                }
+                if !alpha_eff.is_finite() || alpha_eff <= 0.0 {
+                    return Err(format!(
+                        "alpha_deg must be finite and > 0, got {}",
+                        alpha_eff
+                    ));
+                }
+
+                let s3_graph = S3ColorGraph::from_graph_ref(&graph, &coloring);
+                let trial_seeds: Vec<u64> = (0..trials)
+                    .map(|t| seed.wrapping_add((t as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)))
+                    .collect();
+                let keep_spins = emit_spins && json_out.is_some();
+                let best_winner: Mutex<(i64, usize, Vec<u64>)> =
+                    Mutex::new((i64::MIN, usize::MAX, Vec::new()));
+                let run_one = |t_idx: usize,
+                               t_seed: u64,
+                               trial_cores: usize,
+                               use_current_pool: bool|
+                 -> Result<S3FastResult, String> {
                     let fcfg = S3FastConfig {
                         replicas: r_eff,
                         sweeps: s_eff,
@@ -357,28 +396,191 @@ fn run() -> Result<(), String> {
                         pair_schedule: ps,
                         s3_random_cuts: cfg.s3_random_cuts,
                         seed: t_seed,
-                        cores: n_cores,
+                        cores: trial_cores,
                     };
-                    let mut res = solve_s3_f32_w8(&graph, &coloring, &fcfg)?;
-                    if res.best_cut > best_cut {
-                        best_cut = res.best_cut;
-                        best_ising = res.best_ising_energy;
-                        if emit_spins && json_out.is_some() {
-                            best_bits = std::mem::take(&mut res.best_bits);
+                    let mut res = if use_current_pool {
+                        solve_s3_f32_w8_in_current_pool_with_ref_and_target(
+                            &graph,
+                            &coloring,
+                            &s3_graph,
+                            &fcfg,
+                            target,
+                            stop_on_target,
+                        )?
+                    } else {
+                        solve_s3_f32_w8_with_ref_and_target(
+                            &graph,
+                            &coloring,
+                            &s3_graph,
+                            &fcfg,
+                            target,
+                            stop_on_target,
+                        )?
+                    };
+                    if keep_spins {
+                        let mut guard = best_winner.lock().unwrap_or_else(|e| e.into_inner());
+                        if res.best_cut > guard.0 || (res.best_cut == guard.0 && t_idx < guard.1) {
+                            guard.0 = res.best_cut;
+                            guard.1 = t_idx;
+                            guard.2 = std::mem::take(&mut res.best_bits);
                         }
                     }
                     res.best_bits = Vec::new();
+                    Ok(res)
+                };
+
+                let t_batch = Instant::now();
+                let trial_outputs: Vec<S3FastResult> = if pmode == ParallelMode::Trials {
+                    let per_trial = estimate_s3_f32_working_set_bytes(
+                        graph.num_nodes(),
+                        graph.has_fields(),
+                        r_eff,
+                        no_rgcx_eff,
+                        cfg.s3_random_cuts,
+                        1,
+                    );
+                    let max_concurrent = check_trial_ram_budget(
+                        per_trial,
+                        TRIAL_RAM_BUDGET_BYTES,
+                        allow_oversized_trial,
+                    )?;
+                    if per_trial > TRIAL_RAM_BUDGET_BYTES {
+                        eprintln!(
+                            "Warning: single trial (~{:.1} MiB) exceeds 4.0 GiB RAM guard; proceeding because --allow-oversized-trial is set.",
+                            (per_trial as f64) / (1024.0 * 1024.0)
+                        );
+                    }
+                    let wanted = n_cores.min(trials).max(1);
+                    let eff_workers = if wanted > max_concurrent {
+                        eprintln!(
+                            "Note: capping --parallel-mode trials concurrency from {} to {} workers (~{:.1} MiB/trial, 4.0 GiB RAM guard).",
+                            wanted,
+                            max_concurrent,
+                            (per_trial as f64) / (1024.0 * 1024.0)
+                        );
+                        max_concurrent
+                    } else {
+                        wanted
+                    };
+                    if eff_workers <= 1 {
+                        trial_seeds
+                            .iter()
+                            .enumerate()
+                            .map(|(t_idx, &t_seed)| run_one(t_idx, t_seed, 1, false))
+                            .collect::<Result<Vec<_>, String>>()?
+                    } else {
+                        let pool = rayon::ThreadPoolBuilder::new()
+                            .num_threads(eff_workers)
+                            .build()
+                            .map_err(|e| format!("failed to build rayon thread pool: {}", e))?;
+                        pool.install(|| {
+                            trial_seeds
+                                .par_iter()
+                                .enumerate()
+                                .map(|(t_idx, &t_seed)| run_one(t_idx, t_seed, 1, false))
+                                .collect::<Result<Vec<_>, String>>()
+                        })?
+                    }
+                } else {
+                    let max_work = if no_rgcx_eff || r_eff < 2 {
+                        r_eff.max(graph.num_nodes().div_ceil(4096)).max(1)
+                    } else {
+                        r_eff.max(1)
+                    };
+                    let wanted = n_cores.min(max_work).max(1);
+                    let mut eff_inside = wanted;
+                    while eff_inside > 1
+                        && estimate_s3_f32_working_set_bytes(
+                            graph.num_nodes(),
+                            graph.has_fields(),
+                            r_eff,
+                            no_rgcx_eff,
+                            cfg.s3_random_cuts,
+                            eff_inside,
+                        ) > TRIAL_RAM_BUDGET_BYTES
+                    {
+                        eff_inside -= 1;
+                    }
+                    let min_ws = estimate_s3_f32_working_set_bytes(
+                        graph.num_nodes(),
+                        graph.has_fields(),
+                        r_eff,
+                        no_rgcx_eff,
+                        cfg.s3_random_cuts,
+                        eff_inside,
+                    );
+                    check_trial_ram_budget(
+                        min_ws,
+                        TRIAL_RAM_BUDGET_BYTES,
+                        allow_oversized_trial,
+                    )?;
+                    if min_ws > TRIAL_RAM_BUDGET_BYTES {
+                        eprintln!(
+                            "Warning: single trial (~{:.1} MiB) exceeds 4.0 GiB RAM guard; proceeding because --allow-oversized-trial is set.",
+                            (min_ws as f64) / (1024.0 * 1024.0)
+                        );
+                    }
+                    if eff_inside < wanted {
+                        let per_trial = estimate_s3_f32_working_set_bytes(
+                            graph.num_nodes(),
+                            graph.has_fields(),
+                            r_eff,
+                            no_rgcx_eff,
+                            cfg.s3_random_cuts,
+                            wanted,
+                        );
+                        eprintln!(
+                            "Note: capping --parallel-mode inside concurrency from {} to {} workers (~{:.1} MiB at {} workers, 4.0 GiB RAM guard).",
+                            wanted,
+                            eff_inside,
+                            (per_trial as f64) / (1024.0 * 1024.0),
+                            wanted
+                        );
+                    }
+                    if eff_inside <= 1 {
+                        trial_seeds
+                            .iter()
+                            .enumerate()
+                            .map(|(t_idx, &t_seed)| run_one(t_idx, t_seed, 1, false))
+                            .collect::<Result<Vec<_>, String>>()?
+                    } else {
+                        let pool = rayon::ThreadPoolBuilder::new()
+                            .num_threads(eff_inside)
+                            .build()
+                            .map_err(|e| format!("failed to build rayon thread pool: {}", e))?;
+                        pool.install(|| {
+                            trial_seeds
+                                .iter()
+                                .enumerate()
+                                .map(|(t_idx, &t_seed)| run_one(t_idx, t_seed, eff_inside, true))
+                                .collect::<Result<Vec<_>, String>>()
+                        })?
+                    }
+                };
+
+                let mut best_cut = i64::MIN;
+                let mut best_ising = i64::MAX;
+                let mut sum_cut = 0i128;
+                let mut min_cut = i64::MAX;
+                for res in &trial_outputs {
+                    if res.best_cut > best_cut {
+                        best_cut = res.best_cut;
+                        best_ising = res.best_ising_energy;
+                    }
                     if res.best_cut < min_cut {
                         min_cut = res.best_cut;
                     }
                     sum_cut += i128::from(res.best_cut);
-                    if let Some(tgt) = target {
-                        if res.best_cut >= tgt {
-                            hits += 1;
-                        }
-                    }
-                    trial_outputs.push(res);
                 }
+                let hits = if let Some(tgt) = target {
+                    trial_outputs.iter().filter(|r| r.best_cut >= tgt).count()
+                } else {
+                    trial_outputs.iter().filter(|r| r.best_cut == best_cut).count()
+                };
+                let best_bits = best_winner
+                    .into_inner()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .2;
                 let batch_s = t_batch.elapsed().as_secs_f64();
                 let mean_cut = (sum_cut as f64) / (trial_outputs.len() as f64);
                 let mean_trial_s = trial_outputs.iter().map(|r| r.wall_s).sum::<f64>()
@@ -416,7 +618,7 @@ fn run() -> Result<(), String> {
                             })?;
                         }
                     }
-                    let spins_str = if emit_spins && !best_bits.is_empty() {
+                    let spins_str = if emit_spins && !trial_outputs.is_empty() {
                         Some(bits_to_spin_string(&best_bits, graph.num_nodes()))
                     } else {
                         None
@@ -454,6 +656,20 @@ fn run() -> Result<(), String> {
                     if sweeps.is_none() {
                         cfg.sweeps = cfg.sweeps.max(8192);
                     }
+                }
+            }
+            if cfg.kernel != KernelKind::MetropolisMsc {
+                if quench {
+                    return Err(format!(
+                        "--quench is only supported with Metropolis/SA kernels, not kernel '{}'",
+                        cfg.kernel.as_str()
+                    ));
+                }
+                if temp_final.is_some() {
+                    return Err(format!(
+                        "--temp-final is only supported with Metropolis/SA kernels, not kernel '{}'",
+                        cfg.kernel.as_str()
+                    ));
                 }
             }
             if no_certify {
@@ -510,12 +726,9 @@ fn run() -> Result<(), String> {
             if profile.has_fields || !cfg.certify_torus {
                 cfg.kw_windows = 0;
             }
-            cfg.pair_schedule = PairSchedule::parse(&pair_schedule)?;
+            cfg.pair_schedule = ps;
 
-            let pmode = ParallelMode::parse(&parallel_mode)?;
-            let n_cores = cores.unwrap_or_else(num_cpus::get).max(1);
-
-            let report = run_solve_batch(
+            let report = run_solve_batch_with_ram_policy(
                 graph,
                 coloring,
                 profile,
@@ -529,6 +742,7 @@ fn run() -> Result<(), String> {
                     stop_on_target,
                     emit_spins,
                 },
+                allow_oversized_trial,
             )?;
 
             let dyn_param = if report.config.kernel == KernelKind::MetropolisMsc {
@@ -714,7 +928,7 @@ fn run() -> Result<(), String> {
                             attempts_run: dec.attempts.len(),
                             first_feasible_try: dec.first_feasible_try,
                             certified_direct: false,
-                            winding: Some(repair.winding),
+                            winding: Some(repair.winding()),
                             kw_windows_requested: kw_windows,
                             kw_windows_run: kw.windows_run,
                             kw_time_s: kw.elapsed_s,
@@ -735,7 +949,7 @@ fn run() -> Result<(), String> {
                             attempts_run: dec.attempts.len(),
                             first_feasible_try: dec.first_feasible_try,
                             certified_direct: direct,
-                            winding: Some(repair.winding),
+                            winding: Some(repair.winding()),
                             kw_windows_requested: kw_windows,
                             kw_windows_run: 0,
                             kw_time_s: 0.0,

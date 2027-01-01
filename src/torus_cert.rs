@@ -1,5 +1,5 @@
 use crate::bit_torus::{
-    check_zero_face_parity_xor, cut_bits_packed, get_bit, odd_face_defects_packed,
+    check_zero_face_parity_xor, cut_bits_packed, get_bit, last_word_mask, odd_face_defects_packed,
     project_seam_spins_packed, toggle_bit, verify_spins_match_cut_xor,
 };
 use crate::graph::{Adjacency, Graph, INDEX_MASK_U32, SIGN_BIT_U32};
@@ -28,14 +28,161 @@ pub struct DecodeResult {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TorusMatchingRepair {
-    pub width: usize,
-    pub height: usize,
-    pub prefer_cut_h: Vec<u64>,
-    pub prefer_cut_v: Vec<u64>,
-    pub repaired_h: Vec<u64>,
-    pub repaired_v: Vec<u64>,
-    pub winding: [bool; 2],
-    pub upper_bound: i64,
+    width: usize,
+    height: usize,
+    prefer_cut_h: Vec<u64>,
+    prefer_cut_v: Vec<u64>,
+    repaired_h: Vec<u64>,
+    repaired_v: Vec<u64>,
+    winding: [bool; 2],
+    upper_bound: i64,
+    graph_id: u64,
+    certified_provenance: bool,
+}
+
+impl TorusMatchingRepair {
+    #[inline]
+    pub fn width(&self) -> usize {
+        self.width
+    }
+
+    #[inline]
+    pub fn height(&self) -> usize {
+        self.height
+    }
+
+    #[inline]
+    pub fn prefer_cut_h(&self) -> &[u64] {
+        &self.prefer_cut_h
+    }
+
+    #[inline]
+    pub fn prefer_cut_v(&self) -> &[u64] {
+        &self.prefer_cut_v
+    }
+
+    #[inline]
+    pub fn repaired_h(&self) -> &[u64] {
+        &self.repaired_h
+    }
+
+    #[inline]
+    pub fn repaired_v(&self) -> &[u64] {
+        &self.repaired_v
+    }
+
+    #[inline]
+    pub fn winding(&self) -> [bool; 2] {
+        self.winding
+    }
+
+    #[inline]
+    pub fn upper_bound(&self) -> i64 {
+        self.upper_bound
+    }
+
+    #[inline]
+    pub fn graph_id(&self) -> u64 {
+        self.graph_id
+    }
+
+    #[inline]
+    pub fn is_certified(&self) -> bool {
+        self.certified_provenance
+    }
+
+    pub(crate) fn verify_matches_graph(&self, graph: &Graph) -> Result<(), String> {
+        if !self.certified_provenance {
+            return Err("repair lacks certified dual-bound provenance".into());
+        }
+        if self.graph_id != graph.graph_id() {
+            return Err(format!(
+                "repair graph_id {} does not match graph graph_id {}",
+                self.graph_id,
+                graph.graph_id()
+            ));
+        }
+        let n = self
+            .width
+            .checked_mul(self.height)
+            .ok_or_else(|| "torus dimensions overflow usize".to_string())?;
+        if n != graph.num_nodes() {
+            return Err(format!(
+                "repair node count {} does not match graph node count {}",
+                n,
+                graph.num_nodes()
+            ));
+        }
+        let n_words = n.div_ceil(64);
+        if self.prefer_cut_h.len() != n_words
+            || self.prefer_cut_v.len() != n_words
+            || self.repaired_h.len() != n_words
+            || self.repaired_v.len() != n_words
+        {
+            return Err("repair buffer lengths do not match torus dimensions".into());
+        }
+        if graph.has_fields() || !graph.unit_weights() {
+            return Err("graph does not match repair torus topology".into());
+        }
+        if self.width < 3 || self.height < 3 || n < 9 || n > u32::MAX as usize {
+            return Err("repair torus dimensions out of valid range".into());
+        }
+        if n.checked_mul(2) != Some(graph.num_edges()) {
+            return Err("graph does not match repair torus topology".into());
+        }
+        let Adjacency::UnitDeg4(adj4) = graph.adj() else {
+            return Err("graph does not match repair torus topology".into());
+        };
+        if adj4.len() != n {
+            return Err("graph does not match repair torus topology".into());
+        }
+        if n_words > 0 {
+            let unused_mask = !last_word_mask(n);
+            if (self.prefer_cut_h[n_words - 1] & unused_mask) != 0
+                || (self.prefer_cut_v[n_words - 1] & unused_mask) != 0
+                || (self.repaired_h[n_words - 1] & unused_mask) != 0
+                || (self.repaired_v[n_words - 1] & unused_mask) != 0
+            {
+                return Err("repair buffers contain nonzero unused padding bits".into());
+            }
+        }
+        let w = self.width;
+        let h = self.height;
+        for y in 0..h {
+            let row = y * w;
+            let next_row = if y + 1 == h { 0 } else { row + w };
+            for x in 0..w {
+                let u = row + x;
+                let right = row + if x + 1 == w { 0 } else { x + 1 };
+                let down = next_row + x;
+                if lookup_prefer_cut(&adj4[u], right) != Some(get_bit(&self.prefer_cut_h, u))
+                    || lookup_prefer_cut(&adj4[u], down) != Some(get_bit(&self.prefer_cut_v, u))
+                {
+                    return Err("repair bond data does not match graph bonds".into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_overrides(
+        mut self,
+        width: usize,
+        height: usize,
+        prefer_cut_h: Vec<u64>,
+        upper_bound: i64,
+        graph_id: u64,
+        certified_provenance: bool,
+    ) -> Self {
+        self.width = width;
+        self.height = height;
+        self.prefer_cut_h = prefer_cut_h;
+        self.upper_bound = upper_bound;
+        self.graph_id = graph_id;
+        self.certified_provenance = certified_provenance;
+        self
+    }
 }
 
 pub fn warm_start_seam_coords(
@@ -577,6 +724,8 @@ pub fn certify_torus_graph_with_dims(
         repaired_v: last_repaired_v,
         winding: last_winding,
         upper_bound: result.upper_bound,
+        graph_id: graph.graph_id(),
+        certified_provenance: true,
     };
     Ok(Some((result, repair_info, last_warm)))
 }

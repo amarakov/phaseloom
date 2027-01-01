@@ -4,15 +4,17 @@ use crate::graph::{
 use crate::kw_window::solve_kw_from_repair_with_warm;
 use crate::msc::{
     FastXoshiro256Pp, GeneralMetropolisGraph, MscAcceptParams, MscBatchState, MscBipartiteGraph,
+    MSC_PAR_CHUNKS,
 };
 use crate::profile::{GraphProfile, KernelKind, ParallelMode, SolveConfig, TopologyClass};
 use crate::rgcx::{
     best_cut_and_idx, PairSchedule, RgcxEngine, RgcxPassStats, RgcxReplica, S1Replica,
-    S3ReplicaF64,
+    S3ReplicaF32, S3ReplicaF64, ScratchPool,
 };
 use crate::s1::{S1ColorGraph, S1StateW16, S1StateW8};
 use crate::s3::{
-    align_and_binarize_s3_emergent_plane, S3AlignScratch, S3ColorGraph, S3RetractionMode,
+    align_and_binarize_s3_emergent_plane, align_and_binarize_s3_emergent_plane_f32,
+    align_and_binarize_s3_f32_batch_ro, S3AlignScratch, S3ColorGraph, S3RetractionMode,
     S3StateF32W8, S3StateF64, S3StateF64W4,
 };
 use crate::torus_cert::{
@@ -199,6 +201,16 @@ impl PreparedSolver {
         torus_repair: Option<TorusMatchingRepair>,
         enable_rcm_reorder: bool,
     ) -> Result<Self, String> {
+        if coloring.graph_id() != graph.graph_id() {
+            return Err(format!(
+                "coloring graph_id {} does not match graph graph_id {}",
+                coloring.graph_id(),
+                graph.graph_id()
+            ));
+        }
+        if let Some(ref repair) = torus_repair {
+            repair.verify_matches_graph(&graph)?;
+        }
         let (graph, coloring, new_to_old) = if enable_rcm_reorder {
             let (maybe_reordered, map) =
                 graph.into_reordered_color_contiguous_rcm_guarded(&coloring);
@@ -214,12 +226,12 @@ impl PreparedSolver {
         };
 
         let s1_graph = if kernel == KernelKind::S1 {
-            Some(S1ColorGraph::from_graph(&graph, &coloring))
+            Some(S1ColorGraph::from_graph_ref(&graph, &coloring))
         } else {
             None
         };
         let s3_graph = if kernel == KernelKind::S3 {
-            Some(S3ColorGraph::from_graph(&graph, &coloring))
+            Some(S3ColorGraph::from_graph_ref(&graph, &coloring))
         } else {
             None
         };
@@ -228,7 +240,7 @@ impl PreparedSolver {
                 Ok(mg) => (Some(mg), None),
                 Err(_) => (
                     None,
-                    Some(GeneralMetropolisGraph::from_graph(&graph, &coloring)),
+                    Some(GeneralMetropolisGraph::from_graph_ref(&graph, &coloring)),
                 ),
             }
         } else {
@@ -246,6 +258,130 @@ impl PreparedSolver {
             torus_repair,
             kw_seed_bits: None,
         })
+    }
+
+    pub fn borrows_graph_coloring(&self) -> bool {
+        self.s1_graph
+            .as_ref()
+            .is_some_and(S1ColorGraph::is_borrowed_csr)
+            || self
+                .s3_graph
+                .as_ref()
+                .is_some_and(S3ColorGraph::is_borrowed_csr)
+            || self
+                .general_metro_graph
+                .as_ref()
+                .is_some_and(GeneralMetropolisGraph::is_borrowed)
+    }
+
+    pub fn max_inside_parallelism(&self, cfg: &SolveConfig) -> usize {
+        let r = cfg.replicas.max(1);
+        match cfg.kernel {
+            KernelKind::S1 => {
+                let nb = if r % 16 == 0 {
+                    r / 16
+                } else {
+                    r.div_ceil(8)
+                };
+                if cfg.no_rgcx || r < 2 {
+                    if cfg.warm_start_mwpm && self.torus_repair.is_some() {
+                        let rand_frac = cfg.warm_start_random_frac.clamp(0.0, 1.0);
+                        let n_warm = (((1.0 - rand_frac) * (r as f64)).round() as usize).min(r);
+                        nb.max(n_warm).max(1)
+                    } else {
+                        nb.max(1)
+                    }
+                } else {
+                    r
+                }
+            }
+            KernelKind::S3 => {
+                if r % 8 == 0 && (cfg.no_rgcx || r < 2) {
+                    r.max(self.graph.num_nodes().div_ceil(4096)).max(1)
+                } else {
+                    r
+                }
+            }
+            KernelKind::MetropolisMsc => {
+                if self.msc_graph.is_some() {
+                    let num_batches = r.div_ceil(64).max(1);
+                    r.max(num_batches.saturating_mul(MSC_PAR_CHUNKS))
+                } else {
+                    r
+                }
+            }
+        }
+    }
+
+    pub fn estimate_trial_working_set_bytes(
+        &self,
+        cfg: &SolveConfig,
+        workers_per_trial: usize,
+    ) -> usize {
+        let num_nodes = self.graph.num_nodes();
+        let replicas = cfg.replicas;
+        if cfg.kernel == KernelKind::S3 && replicas > 0 && replicas % 8 == 0 {
+            return estimate_s3_f32_working_set_bytes(
+                num_nodes,
+                self.graph.has_fields(),
+                replicas,
+                cfg.no_rgcx,
+                cfg.s3_random_cuts,
+                workers_per_trial,
+            );
+        }
+        let words = num_nodes.div_ceil(64);
+        let workers = workers_per_trial.max(1);
+        let bits_bytes = replicas
+            .saturating_add(1)
+            .saturating_mul(words.saturating_mul(8));
+        let dyn_bytes = match cfg.kernel {
+            KernelKind::S1 => replicas.saturating_mul(num_nodes.saturating_mul(4)),
+            KernelKind::S3 => {
+                let batch_and_cont = replicas.saturating_mul(num_nodes.saturating_mul(64));
+                let scratch_node_bytes = if cfg.s3_random_cuts <= 7 { 2 } else { 9 };
+                let align_workers = workers.min(replicas).max(1);
+                let scratch_per_worker = num_nodes
+                    .saturating_mul(scratch_node_bytes)
+                    .saturating_add(words.saturating_mul(8))
+                    .saturating_add(cfg.s3_random_cuts.saturating_mul(32));
+                let align_bytes = align_workers.saturating_mul(scratch_per_worker);
+                batch_and_cont.saturating_add(align_bytes)
+            }
+            KernelKind::MetropolisMsc => {
+                if self.msc_graph.is_some() {
+                    replicas
+                        .div_ceil(64)
+                        .saturating_mul(num_nodes.saturating_mul(8))
+                } else {
+                    let h_eff_slots = workers.min(replicas).max(1);
+                    h_eff_slots.saturating_mul(num_nodes.saturating_mul(8))
+                }
+            }
+        };
+        let rgcx_ws_bytes = if cfg.no_rgcx || replicas < 2 {
+            0
+        } else {
+            let cluster_cap = if self.graph.has_fields() {
+                num_nodes
+            } else {
+                num_nodes / 2
+            };
+            let one_ws = words
+                .saturating_mul(8)
+                .saturating_add(num_nodes.saturating_mul(2))
+                .saturating_add(cluster_cap.saturating_mul(4));
+            let num_ws = if workers > 1 {
+                workers.min((replicas / 2).max(1)).max(1)
+            } else {
+                1
+            };
+            num_ws.saturating_mul(one_ws)
+        };
+        bits_bytes
+            .saturating_add(dyn_bytes)
+            .saturating_add(rgcx_ws_bytes)
+            .max(1)
     }
 
     pub fn permute_old_bits_to_internal(&self, old_bits: &[u64]) -> Vec<u64> {
@@ -301,21 +437,112 @@ impl PreparedSolver {
     }
 }
 
+pub fn estimate_s3_f32_working_set_bytes(
+    num_nodes: usize,
+    has_fields: bool,
+    replicas: usize,
+    no_rgcx: bool,
+    s3_random_cuts: usize,
+    workers_per_trial: usize,
+) -> usize {
+    let words = num_nodes.div_ceil(64);
+    let workers = workers_per_trial.max(1);
+    let bits_bytes = replicas
+        .saturating_add(1)
+        .saturating_mul(words.saturating_mul(8));
+    let padded_lanes = replicas.div_ceil(8).saturating_mul(8);
+    let batch_bytes = padded_lanes.saturating_mul(num_nodes.saturating_mul(16));
+    let rep_cont_bytes = if no_rgcx || replicas < 2 {
+        0
+    } else {
+        replicas.saturating_mul(num_nodes.saturating_mul(16))
+    };
+    let scratch_node_bytes = if s3_random_cuts <= 7 { 2 } else { 9 };
+    let align_workers = if no_rgcx || replicas < 2 {
+        replicas.min(8)
+    } else {
+        workers.min(replicas).max(1)
+    };
+    let scratch_per_worker = num_nodes
+        .saturating_mul(scratch_node_bytes)
+        .saturating_add(words.saturating_mul(8));
+    let normals_bytes = align_workers.saturating_mul(s3_random_cuts.saturating_mul(32));
+    let chunk_desc_bytes = if no_rgcx || replicas < 2 {
+        num_nodes.div_ceil(4096).saturating_mul(272 + 640)
+    } else {
+        0
+    };
+    let align_bytes = align_workers
+        .saturating_mul(scratch_per_worker)
+        .saturating_add(normals_bytes)
+        .saturating_add(chunk_desc_bytes);
+    let rgcx_ws_bytes = if no_rgcx || replicas < 2 {
+        0
+    } else {
+        let cluster_cap = if has_fields { num_nodes } else { num_nodes / 2 };
+        let one_ws = words
+            .saturating_mul(8)
+            .saturating_add(num_nodes.saturating_mul(2))
+            .saturating_add(cluster_cap.saturating_mul(4));
+        let num_ws = if workers > 1 {
+            workers.min((replicas / 2).max(1)).max(1)
+        } else {
+            1
+        };
+        num_ws.saturating_mul(one_ws)
+    };
+    bits_bytes
+        .saturating_add(batch_bytes)
+        .saturating_add(rep_cont_bytes)
+        .saturating_add(align_bytes)
+        .saturating_add(rgcx_ws_bytes)
+        .max(1)
+}
+
+pub fn check_trial_ram_budget(
+    per_trial_bytes: usize,
+    budget_bytes: usize,
+    allow_oversized: bool,
+) -> Result<usize, String> {
+    if per_trial_bytes == 0 {
+        return Err("trial working set estimate must be >= 1 byte".to_string());
+    }
+    let max_concurrent = budget_bytes / per_trial_bytes;
+    if max_concurrent == 0 {
+        if allow_oversized {
+            return Ok(1);
+        }
+        return Err(format!(
+            "single trial estimated working set ({:.1} MiB) exceeds RAM budget ({:.1} MiB); reduce problem size/replicas or pass --allow-oversized-trial to override",
+            (per_trial_bytes as f64) / (1024.0 * 1024.0),
+            (budget_bytes as f64) / (1024.0 * 1024.0),
+        ));
+    }
+    Ok(max_concurrent)
+}
+
 pub fn estimate_trial_working_set_bytes(
     kernel: KernelKind,
     num_nodes: usize,
     replicas: usize,
 ) -> usize {
     let words = num_nodes.div_ceil(64);
-    let bits_bytes = replicas.saturating_mul(words.saturating_mul(8));
+    let bits_bytes = replicas
+        .saturating_add(1)
+        .saturating_mul(words.saturating_mul(8));
     let cont_bytes = match kernel {
         KernelKind::S1 => replicas.saturating_mul(num_nodes.saturating_mul(4)),
         KernelKind::S3 => {
-            let bytes_per_node = if replicas % 8 == 0 { 48 } else { 64 };
+            let bytes_per_node = if replicas > 0 && replicas % 8 == 0 {
+                32
+            } else {
+                64
+            };
             replicas.saturating_mul(num_nodes.saturating_mul(bytes_per_node))
         }
         KernelKind::MetropolisMsc => replicas
             .div_ceil(64)
+            .max(1)
             .saturating_mul(num_nodes.saturating_mul(8)),
     };
     let ws_bytes = num_nodes
@@ -536,6 +763,7 @@ fn run_s1_trial(
 ) -> TrialResult {
     let t_run = Instant::now();
     let graph = &prepared.graph;
+    let coloring = &prepared.coloring;
     let s1_graph = prepared.s1_graph.as_ref().expect("s1_graph prepared");
     let n = graph.num_nodes();
     let r = cfg.replicas;
@@ -543,33 +771,47 @@ fn run_s1_trial(
 
     let mut batches = if r % 16 == 0 {
         let nb = r / 16;
-        let vec = (0..nb)
-            .map(|b| {
-                let mut bseeds = [0u64; 16];
-                for (l, slot) in bseeds.iter_mut().enumerate() {
-                    *slot = seed.wrapping_add((b * 16 + l) as u64);
-                }
-                S1StateW16::new(n, &bseeds)
-            })
-            .collect();
+        let make_b = |b: usize| {
+            let mut bseeds = [0u64; 16];
+            for (l, slot) in bseeds.iter_mut().enumerate() {
+                *slot = seed.wrapping_add((b * 16 + l) as u64);
+            }
+            S1StateW16::new(n, &bseeds)
+        };
+        let vec = if parallel && nb > 1 {
+            (0..nb).into_par_iter().map(make_b).collect()
+        } else {
+            (0..nb).map(make_b).collect()
+        };
         S1Batches::W16(vec)
     } else {
         let nb = r / 8;
-        let vec = (0..nb)
-            .map(|b| {
-                let mut bseeds = [0u64; 8];
-                for (l, slot) in bseeds.iter_mut().enumerate() {
-                    *slot = seed.wrapping_add((b * 8 + l) as u64);
-                }
-                S1StateW8::new(n, &bseeds)
-            })
-            .collect();
+        let make_b = |b: usize| {
+            let mut bseeds = [0u64; 8];
+            for (l, slot) in bseeds.iter_mut().enumerate() {
+                *slot = seed.wrapping_add((b * 8 + l) as u64);
+            }
+            S1StateW8::new(n, &bseeds)
+        };
+        let vec = if parallel && nb > 1 {
+            (0..nb).into_par_iter().map(make_b).collect()
+        } else {
+            (0..nb).map(make_b).collect()
+        };
         S1Batches::W8(vec)
     };
 
-    let mut replicas: Vec<RgcxReplica<S1Replica>> = (0..r)
-        .map(|_| RgcxReplica::new(vec![0u64; graph.num_words()], i64::MIN, S1Replica(vec![0u16; n])))
-        .collect();
+    let num_words = graph.num_words();
+    let mut replicas: Vec<RgcxReplica<S1Replica>> = if parallel && r > 1 {
+        (0..r)
+            .into_par_iter()
+            .map(|_| RgcxReplica::new(vec![0u64; num_words], i64::MIN, S1Replica(vec![0u16; n])))
+            .collect()
+    } else {
+        (0..r)
+            .map(|_| RgcxReplica::new(vec![0u64; num_words], i64::MIN, S1Replica(vec![0u16; n])))
+            .collect()
+    };
 
     let (pos_phase, neg_phase): (u16, u16) = if graph.has_fields() {
         (0x0000, 0x8000)
@@ -591,9 +833,11 @@ fn run_s1_trial(
                 };
                 match &batches {
                     S1Batches::W16(vec) => {
-                        for (rep_chunk, batch) in replicas.chunks_mut(16).zip(vec.iter()) {
+                        if n_warm % 16 != 0 {
+                            let b_partial = n_warm / 16;
+                            let lo = b_partial * 16;
                             let [r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, r13, r14, r15] =
-                                rep_chunk
+                                &mut replicas[lo..lo + 16]
                             else {
                                 unreachable!()
                             };
@@ -615,12 +859,14 @@ fn run_s1_trial(
                                 r14.cont.0.as_mut_slice(),
                                 r15.cont.0.as_mut_slice(),
                             ];
-                            batch.unpack_into(&mut dst_slices);
+                            vec[b_partial].unpack_into(&mut dst_slices);
                         }
                     }
                     S1Batches::W8(vec) => {
-                        for (rep_chunk, batch) in replicas.chunks_mut(8).zip(vec.iter()) {
-                            let [r0, r1, r2, r3, r4, r5, r6, r7] = rep_chunk else {
+                        if n_warm % 8 != 0 {
+                            let b_partial = n_warm / 8;
+                            let lo = b_partial * 8;
+                            let [r0, r1, r2, r3, r4, r5, r6, r7] = &mut replicas[lo..lo + 8] else {
                                 unreachable!()
                             };
                             let mut dst_slices = [
@@ -633,7 +879,7 @@ fn run_s1_trial(
                                 r6.cont.0.as_mut_slice(),
                                 r7.cont.0.as_mut_slice(),
                             ];
-                            batch.unpack_into(&mut dst_slices);
+                            vec[b_partial].unpack_into(&mut dst_slices);
                         }
                     }
                 }
@@ -650,9 +896,9 @@ fn run_s1_trial(
                         }
                     }
                     let (sx, sy) = warm_start_seam_coords(
-                        repair.width,
-                        repair.height,
-                        repair.winding,
+                        repair.width(),
+                        repair.height(),
+                        repair.winding(),
                         idx,
                         n_warm,
                     );
@@ -685,7 +931,11 @@ fn run_s1_trial(
                     }
                 }
 
-                pack_s1_batches(&mut batches, &replicas, None, parallel);
+                let mut warm_dirty = vec![false; r];
+                for flag in warm_dirty.iter_mut().take(n_warm) {
+                    *flag = true;
+                }
+                pack_s1_batches(&mut batches, &replicas, Some(&warm_dirty), parallel);
             }
         }
     }
@@ -776,7 +1026,7 @@ fn run_s1_trial(
         }
     }
 
-    let mut engine = RgcxEngine::new(graph, r, parallel);
+    let mut engine: Option<RgcxEngine<S1Replica>> = None;
     let mut timing = TimingSplit::default();
     let mut pass_stats = RgcxPassStats::default();
     let mut checkpoints = Vec::new();
@@ -789,7 +1039,7 @@ fn run_s1_trial(
             }
             (graph.calculate_cut_bits(&bits), bits)
         } else {
-            (i64::MIN, vec![0u64; graph.num_words()])
+            (i64::MIN, vec![0u64; num_words])
         };
     let mut rgcx_calls = 0usize;
 
@@ -811,22 +1061,22 @@ fn run_s1_trial(
             S1Batches::W16(vec) => {
                 if parallel && vec.len() > 1 {
                     vec.par_iter_mut().for_each(|batch| {
-                        batch.step_sweeps(s1_graph, step_len, alpha_rad);
+                        batch.step_sweeps_with_graph(s1_graph, graph, coloring, step_len, alpha_rad);
                     });
                 } else {
                     for batch in vec.iter_mut() {
-                        batch.step_sweeps(s1_graph, step_len, alpha_rad);
+                        batch.step_sweeps_with_graph(s1_graph, graph, coloring, step_len, alpha_rad);
                     }
                 }
             }
             S1Batches::W8(vec) => {
                 if parallel && vec.len() > 1 {
                     vec.par_iter_mut().for_each(|batch| {
-                        batch.step_sweeps(s1_graph, step_len, alpha_rad);
+                        batch.step_sweeps_with_graph(s1_graph, graph, coloring, step_len, alpha_rad);
                     });
                 } else {
                     for batch in vec.iter_mut() {
-                        batch.step_sweeps(s1_graph, step_len, alpha_rad);
+                        batch.step_sweeps_with_graph(s1_graph, graph, coloring, step_len, alpha_rad);
                     }
                 }
             }
@@ -975,9 +1225,10 @@ fn run_s1_trial(
 
         let mut cur_pass = RgcxPassStats::default();
         let mut dirty_replicas: Vec<bool> = Vec::new();
-        if !(cfg.no_rgcx || (stop_on_target && first_hit.is_some())) {
+        if !(cfg.no_rgcx || r < 2 || (stop_on_target && first_hit.is_some())) {
+            let eng = engine.get_or_insert_with(|| RgcxEngine::new(graph, r, parallel));
             let t2 = Instant::now();
-            let (ps, dirty) = engine.run_pass(graph, &mut replicas, parallel, cfg.pair_schedule);
+            let (ps, dirty) = eng.run_pass(graph, &mut replicas, parallel, cfg.pair_schedule);
             cur_pass = ps;
             dirty_replicas = dirty;
             rgcx_calls += 1;
@@ -1026,6 +1277,9 @@ fn run_s1_trial(
         }
     }
 
+    if best_cut_overall == i64::MIN {
+        best_cut_overall = graph.calculate_cut_bits(&best_bits_overall);
+    }
     timing.total_s = t_run.elapsed().as_secs_f64();
     let best_bits_orig = prepared.unpermute_internal_bits_to_old(&best_bits_overall);
     let cuts: Vec<i64> = replicas.iter().map(|rep| rep.cut).collect();
@@ -1046,8 +1300,7 @@ fn run_s1_trial(
     }
 }
 
-enum S3Batches {
-    F32W8(Vec<S3StateF32W8>),
+enum S3F64Batches {
     W4(Vec<S3StateF64W4>),
     W2(Vec<S3StateF64>),
 }
@@ -1061,67 +1314,304 @@ fn run_s3_trial(
     stop_on_target: bool,
     parallel: bool,
 ) -> TrialResult {
+    if cfg.replicas > 0 && cfg.replicas % 8 == 0 {
+        run_s3_f32_w8_trial(
+            prepared,
+            cfg,
+            trial_idx,
+            seed,
+            target_cut,
+            stop_on_target,
+            parallel,
+        )
+    } else {
+        run_s3_f64_trial(
+            prepared,
+            cfg,
+            trial_idx,
+            seed,
+            target_cut,
+            stop_on_target,
+            parallel,
+        )
+    }
+}
+
+fn run_s3_f32_w8_trial(
+    prepared: &PreparedSolver,
+    cfg: &SolveConfig,
+    trial_idx: usize,
+    seed: u64,
+    target_cut: Option<i64>,
+    stop_on_target: bool,
+    parallel: bool,
+) -> TrialResult {
     let t_run = Instant::now();
     let graph = &prepared.graph;
+    let coloring = &prepared.coloring;
     let s3_graph = prepared.s3_graph.as_ref().expect("s3_graph prepared");
     let n = graph.num_nodes();
     let r = cfg.replicas;
+    let num_words = graph.num_words();
     let alpha_rad = cfg.alpha_deg.to_radians();
 
-    let mut batches = if r > 0 && r % 8 == 0 {
-        let nb = r / 8;
-        let vec = (0..nb)
-            .map(|b| {
-                let mut s = [0u64; 8];
-                for (l, slot) in s.iter_mut().enumerate() {
-                    *slot = seed.wrapping_add((b * 8 + l) as u64);
-                }
-                S3StateF32W8::new(n, &s)
-            })
-            .collect();
-        S3Batches::F32W8(vec)
-    } else if r % 4 == 0 {
-        let nb = r / 4;
-        let vec = (0..nb)
-            .map(|b| {
-                let s = [
-                    seed.wrapping_add((b * 4) as u64),
-                    seed.wrapping_add((b * 4 + 1) as u64),
-                    seed.wrapping_add((b * 4 + 2) as u64),
-                    seed.wrapping_add((b * 4 + 3) as u64),
-                ];
-                S3StateF64W4::new(n, &s)
-            })
-            .collect();
-        S3Batches::W4(vec)
+    let nb = r / 8;
+    let make_batch = |b: usize| {
+        let mut s = [0u64; 8];
+        for (l, slot) in s.iter_mut().enumerate() {
+            *slot = seed.wrapping_add((b * 8 + l) as u64);
+        }
+        S3StateF32W8::new(n, &s)
+    };
+    let mut batches: Vec<S3StateF32W8> = if parallel && nb > 1 {
+        (0..nb).into_par_iter().map(make_batch).collect()
     } else {
-        let nb = r / 2;
-        let vec = (0..nb)
-            .map(|b| {
-                let s = [
-                    seed.wrapping_add((b * 2) as u64),
-                    seed.wrapping_add((b * 2 + 1) as u64),
-                ];
-                S3StateF64::new(n, &s)
-            })
-            .collect();
-        S3Batches::W2(vec)
+        (0..nb).map(make_batch).collect()
     };
 
-    let mut replicas: Vec<RgcxReplica<S3ReplicaF64>> = (0..r)
-        .map(|_| {
-            RgcxReplica::new(
-                vec![0u64; graph.num_words()],
-                i64::MIN,
-                S3ReplicaF64(vec![[0.0; 4]; n]),
-            )
-        })
-        .collect();
-
     if let Some(kw_bits) = prepared.kw_seed_bits.as_deref() {
-        match &mut batches {
-            S3Batches::F32W8(vec) => {
-                let [r0, r1, r2, r3, r4, r5, r6, r7] = &mut replicas[..8] else {
+        batches[0].fill_lane_f32(0, |u| {
+            let bit = (kw_bits[u >> 6] >> (u & 63)) & 1;
+            if bit != 0 {
+                [1.0_f32, 0.0, 0.0, 0.0]
+            } else {
+                [-1.0_f32, 0.0, 0.0, 0.0]
+            }
+        });
+        if r >= 2 {
+            let jitter_rad = 5.0_f64.to_radians();
+            let cos_j = jitter_rad.cos();
+            let sin_j = jitter_rad.sin();
+            let mut wrng = ChaCha8Rng::seed_from_u64(
+                seed.wrapping_mul(0xD1B5_4A32_D192_ED03) ^ 0x4B57_5333_5345_4544,
+            );
+            batches[0].fill_lane_f32(1, |u| {
+                let bit = (kw_bits[u >> 6] >> (u & 63)) & 1;
+                let sgn = if bit != 0 { 1.0 } else { -1.0 };
+                let x1 = wrng.random_range(-1.0_f64..1.0_f64);
+                let x2 = wrng.random_range(-1.0_f64..1.0_f64);
+                let x3 = wrng.random_range(-1.0_f64..1.0_f64);
+                let n2 = x1 * x1 + x2 * x2 + x3 * x3;
+                let (d1, d2, d3) = if n2 > 1e-18 {
+                    let inv = sin_j / n2.sqrt();
+                    (x1 * inv, x2 * inv, x3 * inv)
+                } else {
+                    (sin_j, 0.0, 0.0)
+                };
+                [(sgn * cos_j) as f32, d1 as f32, d2 as f32, d3 as f32]
+            });
+        }
+    }
+
+    let mut timing = TimingSplit::default();
+    let mut pass_stats = RgcxPassStats::default();
+    let mut checkpoints = Vec::new();
+    let mut first_hit: Option<FirstHit> = None;
+    let (mut best_cut_overall, mut best_bits_overall) =
+        if let Some(kw_bits) = prepared.kw_seed_bits.as_deref() {
+            let mut bits = kw_bits.to_vec();
+            if let Some(last) = bits.last_mut() {
+                *last &= graph.last_word_mask();
+            }
+            (graph.calculate_cut_bits(&bits), bits)
+        } else {
+            (i64::MIN, vec![0u64; num_words])
+        };
+    let mut rgcx_calls = 0usize;
+
+    let mut sweep = 0usize;
+    let total_sweeps = cfg.sweeps;
+    let mut first_chunk = true;
+    let mut pass_idx = 0usize;
+    let s3_rc = cfg.s3_random_cuts;
+
+    if cfg.no_rgcx || r < 2 {
+        let mut replicas: Vec<RgcxReplica<()>> = (0..r)
+            .map(|_| RgcxReplica::new(vec![0u64; num_words], i64::MIN, ()))
+            .collect();
+        let mut batch_scratches: Vec<S3AlignScratch> =
+            (0..r.min(8)).map(|_| S3AlignScratch::default()).collect();
+
+        while sweep < total_sweeps {
+            let step_len = if first_chunk {
+                first_chunk = false;
+                cfg.warmup_sweeps.max(cfg.interval).min(total_sweeps - sweep)
+            } else {
+                cfg.interval.min(total_sweeps - sweep)
+            };
+            sweep += step_len;
+
+            let t0 = Instant::now();
+            if parallel && batches.len() > 1 {
+                batches.par_iter_mut().for_each(|b| {
+                    b.step_sweeps_with_mode_and_graph(
+                        s3_graph,
+                        graph,
+                        coloring,
+                        step_len,
+                        alpha_rad,
+                        S3RetractionMode::Projective,
+                    );
+                });
+            } else {
+                for b in batches.iter_mut() {
+                    b.step_sweeps_with_mode_and_graph(
+                        s3_graph,
+                        graph,
+                        coloring,
+                        step_len,
+                        alpha_rad,
+                        S3RetractionMode::Projective,
+                    );
+                }
+            }
+            timing.dynamics_s += t0.elapsed().as_secs_f64();
+
+            let t1 = Instant::now();
+            for (b_idx, (batch, rep_chunk)) in
+                batches.iter().zip(replicas.chunks_mut(8)).enumerate()
+            {
+                let count = rep_chunk.len();
+                let mut seeds = [0u64; 8];
+                for (l, slot) in seeds.iter_mut().take(count).enumerate() {
+                    *slot = derive_s3_align_seed(seed, pass_idx, b_idx * 8 + l);
+                }
+                align_and_binarize_s3_f32_batch_ro(
+                    graph,
+                    batch,
+                    rep_chunk,
+                    &seeds[..count],
+                    s3_rc,
+                    &mut batch_scratches[..count],
+                    parallel,
+                );
+            }
+            timing.align_s += t1.elapsed().as_secs_f64();
+
+            let (post_dyn_best, post_dyn_idx) = best_cut_and_idx(&replicas);
+            if post_dyn_best > best_cut_overall {
+                best_cut_overall = post_dyn_best;
+                best_bits_overall.clone_from(&replicas[post_dyn_idx].bits);
+            }
+            if first_hit.is_none() {
+                if let Some(target) = target_cut {
+                    if post_dyn_best >= target {
+                        first_hit = Some(FirstHit {
+                            sweep,
+                            wall_s: t_run.elapsed().as_secs_f64(),
+                            source: HitSource::Dynamics,
+                        });
+                    }
+                }
+            }
+
+            checkpoints.push(TrialCheckpoint {
+                sweep,
+                elapsed_s: t_run.elapsed().as_secs_f64(),
+                best_cut_post_dynamics: post_dyn_best,
+                best_cut_post_rgcx: post_dyn_best,
+                mean_clusters_per_pair: 0.0,
+            });
+
+            if stop_on_target && first_hit.is_some() {
+                break;
+            }
+            pass_idx += 1;
+        }
+
+        if best_cut_overall == i64::MIN {
+            best_cut_overall = graph.calculate_cut_bits(&best_bits_overall);
+        }
+        timing.total_s = t_run.elapsed().as_secs_f64();
+        let best_bits_orig = prepared.unpermute_internal_bits_to_old(&best_bits_overall);
+        let cuts: Vec<i64> = replicas.iter().map(|rep| rep.cut).collect();
+        let fingerprint = compute_state_fingerprint(best_cut_overall, &cuts, &best_bits_orig);
+
+        return TrialResult {
+            trial_idx,
+            seed,
+            best_cut: best_cut_overall,
+            best_bits: best_bits_orig,
+            state_fingerprint: fingerprint,
+            first_hit,
+            sweeps_executed: sweep,
+            rgcx_calls,
+            timing,
+            pass_stats,
+            checkpoints,
+        };
+    }
+
+    let mut replicas: Vec<RgcxReplica<S3ReplicaF32>> = if parallel && r > 1 {
+        (0..r)
+            .into_par_iter()
+            .map(|_| {
+                RgcxReplica::new(
+                    vec![0u64; num_words],
+                    i64::MIN,
+                    S3ReplicaF32(vec![[0.0_f32; 4]; n]),
+                )
+            })
+            .collect()
+    } else {
+        (0..r)
+            .map(|_| {
+                RgcxReplica::new(
+                    vec![0u64; num_words],
+                    i64::MIN,
+                    S3ReplicaF32(vec![[0.0_f32; 4]; n]),
+                )
+            })
+            .collect()
+    };
+
+    let mut engine: Option<RgcxEngine<S3ReplicaF32>> = None;
+    let align_cap = if parallel {
+        rayon::current_num_threads().min(r).max(1)
+    } else {
+        1
+    };
+    let align_pool = ScratchPool::new((0..align_cap).map(|_| S3AlignScratch::default()).collect());
+
+    while sweep < total_sweeps {
+        let step_len = if first_chunk {
+            first_chunk = false;
+            cfg.warmup_sweeps.max(cfg.interval).min(total_sweeps - sweep)
+        } else {
+            cfg.interval.min(total_sweeps - sweep)
+        };
+        sweep += step_len;
+
+        let t0 = Instant::now();
+        if parallel && batches.len() > 1 {
+            batches.par_iter_mut().for_each(|b| {
+                b.step_sweeps_with_mode_and_graph(
+                    s3_graph,
+                    graph,
+                    coloring,
+                    step_len,
+                    alpha_rad,
+                    S3RetractionMode::Projective,
+                );
+            });
+        } else {
+            for b in batches.iter_mut() {
+                b.step_sweeps_with_mode_and_graph(
+                    s3_graph,
+                    graph,
+                    coloring,
+                    step_len,
+                    alpha_rad,
+                    S3RetractionMode::Projective,
+                );
+            }
+        }
+        timing.dynamics_s += t0.elapsed().as_secs_f64();
+
+        let t1 = Instant::now();
+        let unpack_batch =
+            |(batch, rep_chunk): (&S3StateF32W8, &mut [RgcxReplica<S3ReplicaF32>])| {
+                let [r0, r1, r2, r3, r4, r5, r6, r7] = rep_chunk else {
                     unreachable!()
                 };
                 let mut dst = [
@@ -1134,9 +1624,240 @@ fn run_s3_trial(
                     r6.cont.0.as_mut_slice(),
                     r7.cont.0.as_mut_slice(),
                 ];
-                vec[0].unpack_into(&mut dst);
+                batch.unpack_into_f32(&mut dst);
+            };
+        if parallel && batches.len() > 1 {
+            batches
+                .par_iter()
+                .zip(replicas.par_chunks_mut(8))
+                .for_each(unpack_batch);
+        } else {
+            for pair in batches.iter().zip(replicas.chunks_mut(8)) {
+                unpack_batch(pair);
             }
-            S3Batches::W4(vec) => {
+        }
+
+        if parallel && r > 1 {
+            replicas.par_iter_mut().enumerate().for_each_init(
+                || align_pool.checkout(S3AlignScratch::default),
+                |scratch, (rep_idx, rep)| {
+                    let mut rng = ChaCha8Rng::seed_from_u64(derive_s3_align_seed(
+                        seed, pass_idx, rep_idx,
+                    ));
+                    align_and_binarize_s3_emergent_plane_f32(graph, rep, s3_rc, &mut rng, scratch);
+                },
+            );
+        } else {
+            let mut scratch = align_pool.checkout(S3AlignScratch::default);
+            for (rep_idx, rep) in replicas.iter_mut().enumerate() {
+                let mut rng =
+                    ChaCha8Rng::seed_from_u64(derive_s3_align_seed(seed, pass_idx, rep_idx));
+                align_and_binarize_s3_emergent_plane_f32(graph, rep, s3_rc, &mut rng, &mut scratch);
+            }
+        }
+        timing.align_s += t1.elapsed().as_secs_f64();
+
+        let (post_dyn_best, post_dyn_idx) = best_cut_and_idx(&replicas);
+        if post_dyn_best > best_cut_overall {
+            best_cut_overall = post_dyn_best;
+            best_bits_overall.clone_from(&replicas[post_dyn_idx].bits);
+        }
+        if first_hit.is_none() {
+            if let Some(target) = target_cut {
+                if post_dyn_best >= target {
+                    first_hit = Some(FirstHit {
+                        sweep,
+                        wall_s: t_run.elapsed().as_secs_f64(),
+                        source: HitSource::Dynamics,
+                    });
+                }
+            }
+        }
+
+        let mut cur_pass = RgcxPassStats::default();
+        let mut dirty_replicas: Vec<bool> = Vec::new();
+        if !(stop_on_target && first_hit.is_some()) {
+            let eng = engine.get_or_insert_with(|| RgcxEngine::new(graph, r, parallel));
+            let t2 = Instant::now();
+            let (ps, dirty) = eng.run_pass(graph, &mut replicas, parallel, cfg.pair_schedule);
+            cur_pass = ps;
+            dirty_replicas = dirty;
+            rgcx_calls += 1;
+            pass_stats.accumulate(cur_pass);
+            timing.rgcx_s += t2.elapsed().as_secs_f64();
+        }
+
+        let (post_rgcx_best, post_rgcx_idx) = best_cut_and_idx(&replicas);
+        if post_rgcx_best > best_cut_overall {
+            best_cut_overall = post_rgcx_best;
+            best_bits_overall.clone_from(&replicas[post_rgcx_idx].bits);
+        }
+        if first_hit.is_none() {
+            if let Some(target) = target_cut {
+                if post_rgcx_best >= target {
+                    first_hit = Some(FirstHit {
+                        sweep,
+                        wall_s: t_run.elapsed().as_secs_f64(),
+                        source: HitSource::Rgcx,
+                    });
+                }
+            }
+        }
+
+        let cl_per_pair = if cur_pass.total_pairs > 0 {
+            (cur_pass.total_clusters as f64) / (cur_pass.total_pairs as f64)
+        } else {
+            0.0
+        };
+        checkpoints.push(TrialCheckpoint {
+            sweep,
+            elapsed_s: t_run.elapsed().as_secs_f64(),
+            best_cut_post_dynamics: post_dyn_best,
+            best_cut_post_rgcx: post_rgcx_best,
+            mean_clusters_per_pair: cl_per_pair,
+        });
+
+        if stop_on_target && first_hit.is_some() {
+            break;
+        }
+
+        if sweep < total_sweeps && cur_pass.exchanged_clusters > 0 {
+            let t3 = Instant::now();
+            let pack_batch =
+                |((b, batch), rep_chunk): ((usize, &mut S3StateF32W8), &[RgcxReplica<S3ReplicaF32>])| {
+                    let lo = b * 8;
+                    if !dirty_replicas[lo..lo + 8].iter().any(|&d| d) {
+                        return;
+                    }
+                    let src = [
+                        rep_chunk[0].cont.0.as_slice(),
+                        rep_chunk[1].cont.0.as_slice(),
+                        rep_chunk[2].cont.0.as_slice(),
+                        rep_chunk[3].cont.0.as_slice(),
+                        rep_chunk[4].cont.0.as_slice(),
+                        rep_chunk[5].cont.0.as_slice(),
+                        rep_chunk[6].cont.0.as_slice(),
+                        rep_chunk[7].cont.0.as_slice(),
+                    ];
+                    batch.pack_from_f32(&src);
+                };
+            if parallel && batches.len() > 1 {
+                batches
+                    .par_iter_mut()
+                    .enumerate()
+                    .zip(replicas.par_chunks(8))
+                    .for_each(pack_batch);
+            } else {
+                for pair in batches.iter_mut().enumerate().zip(replicas.chunks(8)) {
+                    pack_batch(pair);
+                }
+            }
+            timing.align_s += t3.elapsed().as_secs_f64();
+        }
+        pass_idx += 1;
+    }
+
+    if best_cut_overall == i64::MIN {
+        best_cut_overall = graph.calculate_cut_bits(&best_bits_overall);
+    }
+    timing.total_s = t_run.elapsed().as_secs_f64();
+    let best_bits_orig = prepared.unpermute_internal_bits_to_old(&best_bits_overall);
+    let cuts: Vec<i64> = replicas.iter().map(|rep| rep.cut).collect();
+    let fingerprint = compute_state_fingerprint(best_cut_overall, &cuts, &best_bits_orig);
+
+    TrialResult {
+        trial_idx,
+        seed,
+        best_cut: best_cut_overall,
+        best_bits: best_bits_orig,
+        state_fingerprint: fingerprint,
+        first_hit,
+        sweeps_executed: sweep,
+        rgcx_calls,
+        timing,
+        pass_stats,
+        checkpoints,
+    }
+}
+
+fn run_s3_f64_trial(
+    prepared: &PreparedSolver,
+    cfg: &SolveConfig,
+    trial_idx: usize,
+    seed: u64,
+    target_cut: Option<i64>,
+    stop_on_target: bool,
+    parallel: bool,
+) -> TrialResult {
+    let t_run = Instant::now();
+    let graph = &prepared.graph;
+    let coloring = &prepared.coloring;
+    let s3_graph = prepared.s3_graph.as_ref().expect("s3_graph prepared");
+    let n = graph.num_nodes();
+    let r = cfg.replicas;
+    let num_words = graph.num_words();
+    let alpha_rad = cfg.alpha_deg.to_radians();
+
+    let mut batches = if r % 4 == 0 {
+        let nb = r / 4;
+        let make_b = |b: usize| {
+            let s = [
+                seed.wrapping_add((b * 4) as u64),
+                seed.wrapping_add((b * 4 + 1) as u64),
+                seed.wrapping_add((b * 4 + 2) as u64),
+                seed.wrapping_add((b * 4 + 3) as u64),
+            ];
+            S3StateF64W4::new(n, &s)
+        };
+        let vec = if parallel && nb > 1 {
+            (0..nb).into_par_iter().map(make_b).collect()
+        } else {
+            (0..nb).map(make_b).collect()
+        };
+        S3F64Batches::W4(vec)
+    } else {
+        let nb = r / 2;
+        let make_b = |b: usize| {
+            let s = [
+                seed.wrapping_add((b * 2) as u64),
+                seed.wrapping_add((b * 2 + 1) as u64),
+            ];
+            S3StateF64::new(n, &s)
+        };
+        let vec = if parallel && nb > 1 {
+            (0..nb).into_par_iter().map(make_b).collect()
+        } else {
+            (0..nb).map(make_b).collect()
+        };
+        S3F64Batches::W2(vec)
+    };
+
+    let mut replicas: Vec<RgcxReplica<S3ReplicaF64>> = if parallel && r > 1 {
+        (0..r)
+            .into_par_iter()
+            .map(|_| {
+                RgcxReplica::new(
+                    vec![0u64; num_words],
+                    i64::MIN,
+                    S3ReplicaF64(vec![[0.0; 4]; n]),
+                )
+            })
+            .collect()
+    } else {
+        (0..r)
+            .map(|_| {
+                RgcxReplica::new(
+                    vec![0u64; num_words],
+                    i64::MIN,
+                    S3ReplicaF64(vec![[0.0; 4]; n]),
+                )
+            })
+            .collect()
+    };
+
+    if let Some(kw_bits) = prepared.kw_seed_bits.as_deref() {
+        match &mut batches {
+            S3F64Batches::W4(vec) => {
                 let [r0, r1, r2, r3] = &mut replicas[..4] else {
                     unreachable!()
                 };
@@ -1148,7 +1869,7 @@ fn run_s3_trial(
                 ];
                 vec[0].unpack_into(&mut dst);
             }
-            S3Batches::W2(vec) => {
+            S3F64Batches::W2(vec) => {
                 let [r0, r1] = &mut replicas[..2] else {
                     unreachable!()
                 };
@@ -1188,20 +1909,7 @@ fn run_s3_trial(
             }
         }
         match &mut batches {
-            S3Batches::F32W8(vec) => {
-                let src = [
-                    replicas[0].cont.0.as_slice(),
-                    replicas[1].cont.0.as_slice(),
-                    replicas[2].cont.0.as_slice(),
-                    replicas[3].cont.0.as_slice(),
-                    replicas[4].cont.0.as_slice(),
-                    replicas[5].cont.0.as_slice(),
-                    replicas[6].cont.0.as_slice(),
-                    replicas[7].cont.0.as_slice(),
-                ];
-                vec[0].pack_from(&src);
-            }
-            S3Batches::W4(vec) => {
+            S3F64Batches::W4(vec) => {
                 let src = [
                     replicas[0].cont.0.as_slice(),
                     replicas[1].cont.0.as_slice(),
@@ -1210,7 +1918,7 @@ fn run_s3_trial(
                 ];
                 vec[0].pack_from(&src);
             }
-            S3Batches::W2(vec) => {
+            S3F64Batches::W2(vec) => {
                 let src = [
                     replicas[0].cont.0.as_slice(),
                     replicas[1].cont.0.as_slice(),
@@ -1220,14 +1928,13 @@ fn run_s3_trial(
         }
     }
 
-    let mut engine = RgcxEngine::new(graph, r, parallel);
+    let mut engine: Option<RgcxEngine<S3ReplicaF64>> = None;
     let align_cap = if parallel {
         rayon::current_num_threads().min(r).max(1)
     } else {
         1
     };
-    let mut align_scratches: Vec<S3AlignScratch> =
-        (0..align_cap).map(|_| S3AlignScratch::default()).collect();
+    let align_pool = ScratchPool::new((0..align_cap).map(|_| S3AlignScratch::default()).collect());
 
     let mut timing = TimingSplit::default();
     let mut pass_stats = RgcxPassStats::default();
@@ -1241,7 +1948,7 @@ fn run_s3_trial(
             }
             (graph.calculate_cut_bits(&bits), bits)
         } else {
-            (i64::MIN, vec![0u64; graph.num_words()])
+            (i64::MIN, vec![0u64; num_words])
         };
     let mut rgcx_calls = 0usize;
 
@@ -1261,46 +1968,25 @@ fn run_s3_trial(
 
         let t0 = Instant::now();
         match &mut batches {
-            S3Batches::F32W8(vec) => {
+            S3F64Batches::W4(vec) => {
                 if parallel && vec.len() > 1 {
                     vec.par_iter_mut().for_each(|b| {
-                        b.step_sweeps_with_mode(
-                            s3_graph,
-                            step_len,
-                            alpha_rad,
-                            S3RetractionMode::Projective,
-                        );
+                        b.step_sweeps_with_graph(s3_graph, graph, coloring, step_len, alpha_rad);
                     });
                 } else {
                     for b in vec.iter_mut() {
-                        b.step_sweeps_with_mode(
-                            s3_graph,
-                            step_len,
-                            alpha_rad,
-                            S3RetractionMode::Projective,
-                        );
+                        b.step_sweeps_with_graph(s3_graph, graph, coloring, step_len, alpha_rad);
                     }
                 }
             }
-            S3Batches::W4(vec) => {
+            S3F64Batches::W2(vec) => {
                 if parallel && vec.len() > 1 {
                     vec.par_iter_mut().for_each(|b| {
-                        b.step_sweeps(s3_graph, step_len, alpha_rad);
+                        b.step_sweeps_with_graph(s3_graph, graph, coloring, step_len, alpha_rad);
                     });
                 } else {
                     for b in vec.iter_mut() {
-                        b.step_sweeps(s3_graph, step_len, alpha_rad);
-                    }
-                }
-            }
-            S3Batches::W2(vec) => {
-                if parallel && vec.len() > 1 {
-                    vec.par_iter_mut().for_each(|b| {
-                        b.step_sweeps(s3_graph, step_len, alpha_rad);
-                    });
-                } else {
-                    for b in vec.iter_mut() {
-                        b.step_sweeps(s3_graph, step_len, alpha_rad);
+                        b.step_sweeps_with_graph(s3_graph, graph, coloring, step_len, alpha_rad);
                     }
                 }
             }
@@ -1309,10 +1995,10 @@ fn run_s3_trial(
 
         let t1 = Instant::now();
         match &batches {
-            S3Batches::F32W8(vec) => {
+            S3F64Batches::W4(vec) => {
                 let unpack_batch =
-                    |(batch, rep_chunk): (&S3StateF32W8, &mut [RgcxReplica<S3ReplicaF64>])| {
-                        let [r0, r1, r2, r3, r4, r5, r6, r7] = rep_chunk else {
+                    |(batch, rep_chunk): (&S3StateF64W4, &mut [RgcxReplica<S3ReplicaF64>])| {
+                        let [r0, r1, r2, r3] = rep_chunk else {
                             unreachable!()
                         };
                         let mut dst = [
@@ -1320,70 +2006,55 @@ fn run_s3_trial(
                             r1.cont.0.as_mut_slice(),
                             r2.cont.0.as_mut_slice(),
                             r3.cont.0.as_mut_slice(),
-                            r4.cont.0.as_mut_slice(),
-                            r5.cont.0.as_mut_slice(),
-                            r6.cont.0.as_mut_slice(),
-                            r7.cont.0.as_mut_slice(),
                         ];
                         batch.unpack_into(&mut dst);
                     };
                 if parallel && vec.len() > 1 {
                     vec.par_iter()
-                        .zip(replicas.par_chunks_mut(8))
+                        .zip(replicas.par_chunks_mut(4))
                         .for_each(unpack_batch);
                 } else {
-                    for pair in vec.iter().zip(replicas.chunks_mut(8)) {
+                    for pair in vec.iter().zip(replicas.chunks_mut(4)) {
                         unpack_batch(pair);
                     }
                 }
             }
-            S3Batches::W4(vec) => {
-                for (batch, rep_chunk) in vec.iter().zip(replicas.chunks_mut(4)) {
-                    let [r0, r1, r2, r3] = rep_chunk else {
-                        unreachable!()
+            S3F64Batches::W2(vec) => {
+                let unpack_batch =
+                    |(batch, rep_chunk): (&S3StateF64, &mut [RgcxReplica<S3ReplicaF64>])| {
+                        let [r0, r1] = rep_chunk else { unreachable!() };
+                        let mut dst = [r0.cont.0.as_mut_slice(), r1.cont.0.as_mut_slice()];
+                        batch.unpack_into(&mut dst);
                     };
-                    let mut dst = [
-                        r0.cont.0.as_mut_slice(),
-                        r1.cont.0.as_mut_slice(),
-                        r2.cont.0.as_mut_slice(),
-                        r3.cont.0.as_mut_slice(),
-                    ];
-                    batch.unpack_into(&mut dst);
-                }
-            }
-            S3Batches::W2(vec) => {
-                for (batch, rep_chunk) in vec.iter().zip(replicas.chunks_mut(2)) {
-                    let [r0, r1] = rep_chunk else { unreachable!() };
-                    let mut dst = [r0.cont.0.as_mut_slice(), r1.cont.0.as_mut_slice()];
-                    batch.unpack_into(&mut dst);
+                if parallel && vec.len() > 1 {
+                    vec.par_iter()
+                        .zip(replicas.par_chunks_mut(2))
+                        .for_each(unpack_batch);
+                } else {
+                    for pair in vec.iter().zip(replicas.chunks_mut(2)) {
+                        unpack_batch(pair);
+                    }
                 }
             }
         }
 
         let s3_rc = cfg.s3_random_cuts;
         if parallel && r > 1 {
-            let num_scratches = align_scratches.len().min(r).max(1);
-            let chunk_size = r.div_ceil(num_scratches);
-            replicas
-                .par_chunks_mut(chunk_size)
-                .enumerate()
-                .zip(align_scratches[..num_scratches].par_iter_mut())
-                .for_each(|((chunk_idx, rep_chunk), scratch)| {
-                    let base = chunk_idx * chunk_size;
-                    for (offset, rep) in rep_chunk.iter_mut().enumerate() {
-                        let rep_idx = base + offset;
-                        let mut rng = ChaCha8Rng::seed_from_u64(derive_s3_align_seed(
-                            seed, pass_idx, rep_idx,
-                        ));
-                        align_and_binarize_s3_emergent_plane(graph, rep, s3_rc, &mut rng, scratch);
-                    }
-                });
+            replicas.par_iter_mut().enumerate().for_each_init(
+                || align_pool.checkout(S3AlignScratch::default),
+                |scratch, (rep_idx, rep)| {
+                    let mut rng = ChaCha8Rng::seed_from_u64(derive_s3_align_seed(
+                        seed, pass_idx, rep_idx,
+                    ));
+                    align_and_binarize_s3_emergent_plane(graph, rep, s3_rc, &mut rng, scratch);
+                },
+            );
         } else {
-            let scratch = &mut align_scratches[0];
+            let mut scratch = align_pool.checkout(S3AlignScratch::default);
             for (rep_idx, rep) in replicas.iter_mut().enumerate() {
                 let mut rng =
                     ChaCha8Rng::seed_from_u64(derive_s3_align_seed(seed, pass_idx, rep_idx));
-                align_and_binarize_s3_emergent_plane(graph, rep, s3_rc, &mut rng, scratch);
+                align_and_binarize_s3_emergent_plane(graph, rep, s3_rc, &mut rng, &mut scratch);
             }
         }
         timing.align_s += t1.elapsed().as_secs_f64();
@@ -1407,9 +2078,10 @@ fn run_s3_trial(
 
         let mut cur_pass = RgcxPassStats::default();
         let mut dirty_replicas: Vec<bool> = Vec::new();
-        if !(cfg.no_rgcx || (stop_on_target && first_hit.is_some())) {
+        if !(cfg.no_rgcx || r < 2 || (stop_on_target && first_hit.is_some())) {
+            let eng = engine.get_or_insert_with(|| RgcxEngine::new(graph, r, parallel));
             let t2 = Instant::now();
-            let (ps, dirty) = engine.run_pass(graph, &mut replicas, parallel, cfg.pair_schedule);
+            let (ps, dirty) = eng.run_pass(graph, &mut replicas, parallel, cfg.pair_schedule);
             cur_pass = ps;
             dirty_replicas = dirty;
             rgcx_calls += 1;
@@ -1454,78 +2126,54 @@ fn run_s3_trial(
         if sweep < total_sweeps && !cfg.no_rgcx && cur_pass.exchanged_clusters > 0 {
             let t3 = Instant::now();
             match &mut batches {
-                S3Batches::F32W8(vec) => {
-                    if parallel && vec.len() > 1 {
-                        vec.par_iter_mut()
-                            .enumerate()
-                            .zip(replicas.par_chunks(8))
-                            .for_each(|((b, batch), rep_chunk)| {
-                                let lo = b * 8;
-                                if !dirty_replicas[lo..lo + 8].iter().any(|&d| d) {
-                                    return;
-                                }
-                                let src = [
-                                    rep_chunk[0].cont.0.as_slice(),
-                                    rep_chunk[1].cont.0.as_slice(),
-                                    rep_chunk[2].cont.0.as_slice(),
-                                    rep_chunk[3].cont.0.as_slice(),
-                                    rep_chunk[4].cont.0.as_slice(),
-                                    rep_chunk[5].cont.0.as_slice(),
-                                    rep_chunk[6].cont.0.as_slice(),
-                                    rep_chunk[7].cont.0.as_slice(),
-                                ];
-                                batch.pack_from(&src);
-                            });
-                    } else {
-                        for (b, (batch, rep_chunk)) in
-                            vec.iter_mut().zip(replicas.chunks(8)).enumerate()
-                        {
-                            let lo = b * 8;
-                            if !dirty_replicas[lo..lo + 8].iter().any(|&d| d) {
-                                continue;
+                S3F64Batches::W4(vec) => {
+                    let pack_batch =
+                        |((b, batch), rep_chunk): ((usize, &mut S3StateF64W4), &[RgcxReplica<S3ReplicaF64>])| {
+                            let lo = b * 4;
+                            if !dirty_replicas[lo..lo + 4].iter().any(|&d| d) {
+                                return;
                             }
                             let src = [
                                 rep_chunk[0].cont.0.as_slice(),
                                 rep_chunk[1].cont.0.as_slice(),
                                 rep_chunk[2].cont.0.as_slice(),
                                 rep_chunk[3].cont.0.as_slice(),
-                                rep_chunk[4].cont.0.as_slice(),
-                                rep_chunk[5].cont.0.as_slice(),
-                                rep_chunk[6].cont.0.as_slice(),
-                                rep_chunk[7].cont.0.as_slice(),
                             ];
                             batch.pack_from(&src);
+                        };
+                    if parallel && vec.len() > 1 {
+                        vec.par_iter_mut()
+                            .enumerate()
+                            .zip(replicas.par_chunks(4))
+                            .for_each(pack_batch);
+                    } else {
+                        for pair in vec.iter_mut().enumerate().zip(replicas.chunks(4)) {
+                            pack_batch(pair);
                         }
                     }
                 }
-                S3Batches::W4(vec) => {
-                    for (b, (batch, rep_chunk)) in vec.iter_mut().zip(replicas.chunks(4)).enumerate()
-                    {
-                        let lo = b * 4;
-                        if !dirty_replicas[lo..lo + 4].iter().any(|&d| d) {
-                            continue;
+                S3F64Batches::W2(vec) => {
+                    let pack_batch =
+                        |((b, batch), rep_chunk): ((usize, &mut S3StateF64), &[RgcxReplica<S3ReplicaF64>])| {
+                            let lo = b * 2;
+                            if !dirty_replicas[lo..lo + 2].iter().any(|&d| d) {
+                                return;
+                            }
+                            let src = [
+                                rep_chunk[0].cont.0.as_slice(),
+                                rep_chunk[1].cont.0.as_slice(),
+                            ];
+                            batch.pack_from(&src);
+                        };
+                    if parallel && vec.len() > 1 {
+                        vec.par_iter_mut()
+                            .enumerate()
+                            .zip(replicas.par_chunks(2))
+                            .for_each(pack_batch);
+                    } else {
+                        for pair in vec.iter_mut().enumerate().zip(replicas.chunks(2)) {
+                            pack_batch(pair);
                         }
-                        let src = [
-                            rep_chunk[0].cont.0.as_slice(),
-                            rep_chunk[1].cont.0.as_slice(),
-                            rep_chunk[2].cont.0.as_slice(),
-                            rep_chunk[3].cont.0.as_slice(),
-                        ];
-                        batch.pack_from(&src);
-                    }
-                }
-                S3Batches::W2(vec) => {
-                    for (b, (batch, rep_chunk)) in vec.iter_mut().zip(replicas.chunks(2)).enumerate()
-                    {
-                        let lo = b * 2;
-                        if !dirty_replicas[lo..lo + 2].iter().any(|&d| d) {
-                            continue;
-                        }
-                        let src = [
-                            rep_chunk[0].cont.0.as_slice(),
-                            rep_chunk[1].cont.0.as_slice(),
-                        ];
-                        batch.pack_from(&src);
                     }
                 }
             }
@@ -1534,6 +2182,9 @@ fn run_s3_trial(
         pass_idx += 1;
     }
 
+    if best_cut_overall == i64::MIN {
+        best_cut_overall = graph.calculate_cut_bits(&best_bits_overall);
+    }
     timing.total_s = t_run.elapsed().as_secs_f64();
     let best_bits_orig = prepared.unpermute_internal_bits_to_old(&best_bits_overall);
     let cuts: Vec<i64> = replicas.iter().map(|rep| rep.cut).collect();
@@ -1581,36 +2232,52 @@ fn run_msc_trial(
     let last_mask = graph.last_word_mask();
     let num_batches = r.div_ceil(64);
     let params = MscAcceptParams::new(cfg.temperature);
+    let par_sub = parallel
+        && num_batches < rayon::current_num_threads()
+        && (num_batches == 1 || graph.num_nodes() >= 8192);
 
-    let mut replicas: Vec<RgcxReplica<()>> = (0..r)
-        .map(|idx| {
-            let mut rng = FastXoshiro256Pp::seed_from_u64(seed.wrapping_add(idx as u64));
-            let mut bits = vec![0u64; num_words];
-            for w in &mut bits {
-                *w = rng.next_u64();
-            }
-            if let Some(last) = bits.last_mut() {
-                *last &= last_mask;
-            }
-            RgcxReplica::new(bits, i64::MIN, ())
-        })
-        .collect();
+    let make_replica = |idx: usize| {
+        let mut rng = FastXoshiro256Pp::seed_from_u64(seed.wrapping_add(idx as u64));
+        let mut bits = vec![0u64; num_words];
+        for w in &mut bits {
+            *w = rng.next_u64();
+        }
+        if let Some(last) = bits.last_mut() {
+            *last &= last_mask;
+        }
+        RgcxReplica::new(bits, i64::MIN, ())
+    };
+    let mut replicas: Vec<RgcxReplica<()>> = if parallel && r > 1 {
+        (0..r).into_par_iter().map(make_replica).collect()
+    } else {
+        (0..r).map(make_replica).collect()
+    };
 
     if cfg.warm_start_mwpm {
         if let Some(repair) = prepared.torus_repair.as_ref() {
             let rand_frac = cfg.warm_start_random_frac.clamp(0.0, 1.0);
             let n_warm = (((1.0 - rand_frac) * (r as f64)).round() as usize).min(r);
-            for (idx, rep) in replicas.iter_mut().take(n_warm).enumerate() {
+            let init_warm = |(idx, rep): (usize, &mut RgcxReplica<()>)| {
                 let (sx, sy) = warm_start_seam_coords(
-                    repair.width,
-                    repair.height,
-                    repair.winding,
+                    repair.width(),
+                    repair.height(),
+                    repair.winding(),
                     idx,
                     n_warm,
                 );
                 let raw_bits = project_mwpm_seam_spins(repair, sx, sy);
                 let bits = prepared.permute_old_bits_to_internal(&raw_bits);
                 rep.bits = bits;
+            };
+            if parallel && n_warm > 1 {
+                replicas[..n_warm]
+                    .par_iter_mut()
+                    .enumerate()
+                    .for_each(init_warm);
+            } else {
+                for pair in replicas[..n_warm].iter_mut().enumerate() {
+                    init_warm(pair);
+                }
             }
         }
     }
@@ -1623,20 +2290,23 @@ fn run_msc_trial(
         replicas[0].bits = bits;
     }
 
-    let mut batches: Vec<MscBatchState> = (0..num_batches)
-        .map(|b| {
-            let mut st = MscBatchState::new(
-                msc_graph,
-                seed.wrapping_add(((b as u64) + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
-            );
-            let lo = b * 64;
-            let hi = (lo + 64).min(r);
-            st.pack_from_replicas(msc_graph, num_words, &replicas[lo..hi]);
-            st
-        })
-        .collect();
+    let make_batch = |b: usize| {
+        let mut st = MscBatchState::new(
+            msc_graph,
+            seed.wrapping_add(((b as u64) + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
+        );
+        let lo = b * 64;
+        let hi = (lo + 64).min(r);
+        st.pack_from_replicas_par(msc_graph, num_words, &replicas[lo..hi], par_sub);
+        st
+    };
+    let mut batches: Vec<MscBatchState> = if parallel && num_batches > 1 {
+        (0..num_batches).into_par_iter().map(make_batch).collect()
+    } else {
+        (0..num_batches).map(make_batch).collect()
+    };
 
-    let mut engine = RgcxEngine::new(graph, r, parallel);
+    let mut engine: Option<RgcxEngine<()>> = None;
     let mut timing = TimingSplit::default();
     let mut pass_stats = RgcxPassStats::default();
     let mut checkpoints = Vec::new();
@@ -1682,13 +2352,13 @@ fn run_msc_trial(
                         sweep_start,
                         total_sweeps,
                         step_len,
-                        false,
+                        par_sub,
                     );
                 } else {
-                    batch.run_sweeps(msc_graph, &params, step_len, false);
+                    batch.run_sweeps(msc_graph, &params, step_len, par_sub);
                 }
                 if do_quench {
-                    batch.quench(msc_graph, false);
+                    batch.quench(msc_graph, par_sub);
                 }
             });
         } else {
@@ -1701,27 +2371,35 @@ fn run_msc_trial(
                         sweep_start,
                         total_sweeps,
                         step_len,
-                        parallel,
+                        par_sub,
                     );
                 } else {
-                    batch.run_sweeps(msc_graph, &params, step_len, parallel);
+                    batch.run_sweeps(msc_graph, &params, step_len, par_sub);
                 }
                 if do_quench {
-                    batch.quench(msc_graph, parallel);
+                    batch.quench(msc_graph, par_sub);
                 }
             }
         }
         timing.dynamics_s += t0.elapsed().as_secs_f64();
 
         let t1 = Instant::now();
-        for (b, batch) in batches.iter().enumerate() {
-            let lo = b * 64;
-            let hi = (lo + 64).min(r);
-            let cuts = batch.evaluate_cuts(msc_graph, parallel && num_batches == 1);
-            batch.unpack_to_replicas(msc_graph, num_words, &mut replicas[lo..hi]);
-            for (offset, rep) in replicas[lo..hi].iter_mut().enumerate() {
+        let eval_and_unpack = |(batch, rep_chunk): (&MscBatchState, &mut [RgcxReplica<()>])| {
+            let cuts = batch.evaluate_cuts(msc_graph, par_sub);
+            batch.unpack_to_replicas_par(msc_graph, num_words, rep_chunk, par_sub);
+            for (offset, rep) in rep_chunk.iter_mut().enumerate() {
                 rep.cut = cuts[offset];
                 rep.cont_flipped = false;
+            }
+        };
+        if parallel && num_batches > 1 {
+            batches
+                .par_iter()
+                .zip(replicas.par_chunks_mut(64))
+                .for_each(eval_and_unpack);
+        } else {
+            for pair in batches.iter().zip(replicas.chunks_mut(64)) {
+                eval_and_unpack(pair);
             }
         }
         timing.align_s += t1.elapsed().as_secs_f64();
@@ -1745,9 +2423,10 @@ fn run_msc_trial(
 
         let mut cur_pass = RgcxPassStats::default();
         let mut dirty_replicas: Vec<bool> = Vec::new();
-        if !(cfg.no_rgcx || (stop_on_target && first_hit.is_some())) {
+        if !(cfg.no_rgcx || r < 2 || (stop_on_target && first_hit.is_some())) {
+            let eng = engine.get_or_insert_with(|| RgcxEngine::new(graph, r, parallel));
             let t2 = Instant::now();
-            let (ps, dirty) = engine.run_pass(graph, &mut replicas, parallel, cfg.pair_schedule);
+            let (ps, dirty) = eng.run_pass(graph, &mut replicas, parallel, cfg.pair_schedule);
             cur_pass = ps;
             dirty_replicas = dirty;
             rgcx_calls += 1;
@@ -1791,13 +2470,25 @@ fn run_msc_trial(
 
         if sweep < total_sweeps && !cfg.no_rgcx && cur_pass.exchanged_clusters > 0 {
             let t3 = Instant::now();
-            for (b, batch) in batches.iter_mut().enumerate() {
-                let lo = b * 64;
-                let hi = (lo + 64).min(r);
-                if !dirty_replicas[lo..hi].iter().any(|&d| d) {
-                    continue;
+            let pack_dirty =
+                |((b, batch), rep_chunk): ((usize, &mut MscBatchState), &[RgcxReplica<()>])| {
+                    let lo = b * 64;
+                    let hi = (lo + 64).min(r);
+                    if !dirty_replicas[lo..hi].iter().any(|&d| d) {
+                        return;
+                    }
+                    batch.pack_from_replicas_par(msc_graph, num_words, rep_chunk, par_sub);
+                };
+            if parallel && num_batches > 1 {
+                batches
+                    .par_iter_mut()
+                    .enumerate()
+                    .zip(replicas.par_chunks(64))
+                    .for_each(pack_dirty);
+            } else {
+                for pair in batches.iter_mut().enumerate().zip(replicas.chunks(64)) {
+                    pack_dirty(pair);
                 }
-                batch.pack_from_replicas(msc_graph, num_words, &replicas[lo..hi]);
             }
             timing.align_s += t3.elapsed().as_secs_f64();
         }
@@ -1821,6 +2512,9 @@ fn run_msc_trial(
         }
     }
 
+    if best_cut_overall == i64::MIN {
+        best_cut_overall = graph.calculate_cut_bits(&best_bits_overall);
+    }
     timing.total_s = t_run.elapsed().as_secs_f64();
     let best_bits_orig = prepared.unpermute_internal_bits_to_old(&best_bits_overall);
     let cuts: Vec<i64> = replicas.iter().map(|rep| rep.cut).collect();
@@ -1852,39 +2546,44 @@ fn run_general_metropolis_trial(
 ) -> TrialResult {
     let t_run = Instant::now();
     let graph = &prepared.graph;
+    let coloring = &prepared.coloring;
     let metro_graph = prepared
         .general_metro_graph
         .as_ref()
         .expect("general_metro_graph prepared");
+    let n = graph.num_nodes();
     let r = cfg.replicas;
     let num_words = graph.num_words();
     let last_mask = graph.last_word_mask();
     let temp = cfg.temperature;
 
-    let mut replicas: Vec<RgcxReplica<()>> = (0..r)
-        .map(|idx| {
-            let mut rng = FastXoshiro256Pp::seed_from_u64(seed.wrapping_add(idx as u64));
-            let mut bits = vec![0u64; num_words];
-            for w in &mut bits {
-                *w = rng.next_u64();
-            }
-            if let Some(last) = bits.last_mut() {
-                *last &= last_mask;
-            }
-            let cut = graph.calculate_cut_bits(&bits);
-            RgcxReplica::new(bits, cut, ())
-        })
-        .collect();
+    let make_replica = |idx: usize| {
+        let mut rng = FastXoshiro256Pp::seed_from_u64(seed.wrapping_add(idx as u64));
+        let mut bits = vec![0u64; num_words];
+        for w in &mut bits {
+            *w = rng.next_u64();
+        }
+        if let Some(last) = bits.last_mut() {
+            *last &= last_mask;
+        }
+        let cut = graph.calculate_cut_bits(&bits);
+        RgcxReplica::new(bits, cut, ())
+    };
+    let mut replicas: Vec<RgcxReplica<()>> = if parallel && r > 1 {
+        (0..r).into_par_iter().map(make_replica).collect()
+    } else {
+        (0..r).map(make_replica).collect()
+    };
 
     if cfg.warm_start_mwpm {
         if let Some(repair) = prepared.torus_repair.as_ref() {
             let rand_frac = cfg.warm_start_random_frac.clamp(0.0, 1.0);
             let n_warm = (((1.0 - rand_frac) * (r as f64)).round() as usize).min(r);
-            for (idx, rep) in replicas.iter_mut().take(n_warm).enumerate() {
+            let init_warm = |(idx, rep): (usize, &mut RgcxReplica<()>)| {
                 let (sx, sy) = warm_start_seam_coords(
-                    repair.width,
-                    repair.height,
-                    repair.winding,
+                    repair.width(),
+                    repair.height(),
+                    repair.winding(),
                     idx,
                     n_warm,
                 );
@@ -1892,6 +2591,16 @@ fn run_general_metropolis_trial(
                 let bits = prepared.permute_old_bits_to_internal(&raw_bits);
                 rep.cut = graph.calculate_cut_bits(&bits);
                 rep.bits = bits;
+            };
+            if parallel && n_warm > 1 {
+                replicas[..n_warm]
+                    .par_iter_mut()
+                    .enumerate()
+                    .for_each(init_warm);
+            } else {
+                for pair in replicas[..n_warm].iter_mut().enumerate() {
+                    init_warm(pair);
+                }
             }
         }
     }
@@ -1914,7 +2623,7 @@ fn run_general_metropolis_trial(
         })
         .collect();
 
-    let mut engine = RgcxEngine::new(graph, r, parallel);
+    let mut engine: Option<RgcxEngine<()>> = None;
     let mut timing = TimingSplit::default();
     let mut pass_stats = RgcxPassStats::default();
     let mut checkpoints = Vec::new();
@@ -1931,8 +2640,15 @@ fn run_general_metropolis_trial(
         };
     let mut rgcx_calls = 0usize;
 
-    let mut h_effs: Vec<Vec<i64>> = (0..r).map(|_| vec![0i64; graph.num_nodes()]).collect();
-    let mut fields_dirty = true;
+    let workers = if parallel {
+        rayon::current_num_threads().min(r).max(1)
+    } else {
+        1
+    };
+    let keep_per_replica = r <= workers;
+    let mut persistent_h_effs: Vec<Vec<i64>> = Vec::new();
+    let mut fields_dirty: Vec<bool> = vec![true; r];
+    let h_eff_pool: ScratchPool<Vec<i64>> = ScratchPool::new(Vec::new());
 
     let mut sweep = 0usize;
     let total_sweeps = cfg.sweeps;
@@ -1952,48 +2668,26 @@ fn run_general_metropolis_trial(
         let do_quench = cfg.quench && sweep >= total_sweeps;
 
         let t0 = Instant::now();
-        let need_init = fields_dirty;
-        if parallel && r > 1 {
-            replicas
-                .par_iter_mut()
-                .zip(rngs.par_iter_mut())
-                .zip(h_effs.par_iter_mut())
-                .for_each(|((rep, rng), h_eff)| {
-                    if need_init {
-                        metro_graph.init_local_fields(&rep.bits, h_eff);
-                    }
-                    let delta = if sa_cooling {
-                        metro_graph.run_sweeps_schedule_with_fields(
-                            &mut rep.bits,
-                            h_eff,
-                            rng,
-                            temp,
-                            t_final,
-                            sweep_start,
-                            total_sweeps,
-                            step_len,
-                        )
-                    } else {
-                        metro_graph.run_sweeps_with_fields(&mut rep.bits, h_eff, rng, temp, step_len)
-                    };
-                    rep.cut += delta;
-                    if do_quench {
-                        rep.cut += metro_graph.quench_with_fields(&mut rep.bits, h_eff);
-                    }
-                    rep.cont_flipped = false;
-                    debug_assert_eq!(rep.cut, graph.calculate_cut_bits(&rep.bits));
-                });
-        } else {
-            for ((rep, rng), h_eff) in replicas
-                .iter_mut()
-                .zip(rngs.iter_mut())
-                .zip(h_effs.iter_mut())
-            {
-                if need_init {
-                    metro_graph.init_local_fields(&rep.bits, h_eff);
+        if keep_per_replica {
+            if persistent_h_effs.is_empty() {
+                persistent_h_effs = if parallel && r > 1 {
+                    (0..r).into_par_iter().map(|_| vec![0i64; n]).collect()
+                } else {
+                    (0..r).map(|_| vec![0i64; n]).collect()
+                };
+            }
+            let step_one = |rep: &mut RgcxReplica<()>,
+                            rng: &mut FastXoshiro256Pp,
+                            h_eff: &mut Vec<i64>,
+                            dirty: &mut bool| {
+                if *dirty {
+                    metro_graph.init_local_fields_with_graph(graph, &rep.bits, h_eff);
+                    *dirty = false;
                 }
                 let delta = if sa_cooling {
-                    metro_graph.run_sweeps_schedule_with_fields(
+                    metro_graph.run_sweeps_schedule_with_fields_and_graph(
+                        graph,
+                        coloring,
                         &mut rep.bits,
                         h_eff,
                         rng,
@@ -2004,17 +2698,131 @@ fn run_general_metropolis_trial(
                         step_len,
                     )
                 } else {
-                    metro_graph.run_sweeps_with_fields(&mut rep.bits, h_eff, rng, temp, step_len)
+                    metro_graph.run_sweeps_with_fields_and_graph(
+                        graph,
+                        coloring,
+                        &mut rep.bits,
+                        h_eff,
+                        rng,
+                        temp,
+                        step_len,
+                    )
                 };
                 rep.cut += delta;
                 if do_quench {
-                    rep.cut += metro_graph.quench_with_fields(&mut rep.bits, h_eff);
+                    rep.cut += metro_graph.quench_with_fields_and_graph(
+                        graph,
+                        coloring,
+                        &mut rep.bits,
+                        h_eff,
+                    );
+                }
+                rep.cont_flipped = false;
+                debug_assert_eq!(rep.cut, graph.calculate_cut_bits(&rep.bits));
+            };
+            if parallel && r > 1 {
+                replicas
+                    .par_iter_mut()
+                    .zip(rngs.par_iter_mut())
+                    .zip(persistent_h_effs.par_iter_mut())
+                    .zip(fields_dirty.par_iter_mut())
+                    .for_each(|(((rep, rng), h_eff), dirty)| step_one(rep, rng, h_eff, dirty));
+            } else {
+                for (((rep, rng), h_eff), dirty) in replicas
+                    .iter_mut()
+                    .zip(rngs.iter_mut())
+                    .zip(persistent_h_effs.iter_mut())
+                    .zip(fields_dirty.iter_mut())
+                {
+                    step_one(rep, rng, h_eff, dirty);
+                }
+            }
+        } else if parallel && r > 1 {
+            replicas
+                .par_iter_mut()
+                .zip(rngs.par_iter_mut())
+                .for_each_init(
+                    || h_eff_pool.checkout(|| vec![0i64; n]),
+                    |h_eff, (rep, rng)| {
+                        metro_graph.init_local_fields_with_graph(graph, &rep.bits, h_eff);
+                        let delta = if sa_cooling {
+                            metro_graph.run_sweeps_schedule_with_fields_and_graph(
+                                graph,
+                                coloring,
+                                &mut rep.bits,
+                                h_eff,
+                                rng,
+                                temp,
+                                t_final,
+                                sweep_start,
+                                total_sweeps,
+                                step_len,
+                            )
+                        } else {
+                            metro_graph.run_sweeps_with_fields_and_graph(
+                                graph,
+                                coloring,
+                                &mut rep.bits,
+                                h_eff,
+                                rng,
+                                temp,
+                                step_len,
+                            )
+                        };
+                        rep.cut += delta;
+                        if do_quench {
+                            rep.cut += metro_graph.quench_with_fields_and_graph(
+                                graph,
+                                coloring,
+                                &mut rep.bits,
+                                h_eff,
+                            );
+                        }
+                        rep.cont_flipped = false;
+                        debug_assert_eq!(rep.cut, graph.calculate_cut_bits(&rep.bits));
+                    },
+                );
+        } else {
+            let mut h_eff = h_eff_pool.checkout(|| vec![0i64; n]);
+            for (rep, rng) in replicas.iter_mut().zip(rngs.iter_mut()) {
+                metro_graph.init_local_fields_with_graph(graph, &rep.bits, &mut h_eff);
+                let delta = if sa_cooling {
+                    metro_graph.run_sweeps_schedule_with_fields_and_graph(
+                        graph,
+                        coloring,
+                        &mut rep.bits,
+                        &mut h_eff,
+                        rng,
+                        temp,
+                        t_final,
+                        sweep_start,
+                        total_sweeps,
+                        step_len,
+                    )
+                } else {
+                    metro_graph.run_sweeps_with_fields_and_graph(
+                        graph,
+                        coloring,
+                        &mut rep.bits,
+                        &mut h_eff,
+                        rng,
+                        temp,
+                        step_len,
+                    )
+                };
+                rep.cut += delta;
+                if do_quench {
+                    rep.cut += metro_graph.quench_with_fields_and_graph(
+                        graph,
+                        coloring,
+                        &mut rep.bits,
+                        &mut h_eff,
+                    );
                 }
                 rep.cont_flipped = false;
                 debug_assert_eq!(rep.cut, graph.calculate_cut_bits(&rep.bits));
             }
         }
-        fields_dirty = false;
         timing.dynamics_s += t0.elapsed().as_secs_f64();
 
         let (post_dyn_best, post_dyn_idx) = best_cut_and_idx(&replicas);
@@ -2035,14 +2843,32 @@ fn run_general_metropolis_trial(
         }
 
         let mut cur_pass = RgcxPassStats::default();
-        if !(cfg.no_rgcx || (stop_on_target && first_hit.is_some())) {
+        if !(cfg.no_rgcx || r < 2 || (stop_on_target && first_hit.is_some())) {
+            let track_flip = keep_per_replica && !graph.has_fields() && n > 0;
+            let word0_before: Vec<u64> = if track_flip {
+                replicas.iter().map(|rep| rep.bits[0]).collect()
+            } else {
+                Vec::new()
+            };
+            let eng = engine.get_or_insert_with(|| RgcxEngine::new(graph, r, parallel));
             let t2 = Instant::now();
-            let (ps, _dirty) = engine.run_pass(graph, &mut replicas, parallel, cfg.pair_schedule);
+            let (ps, dirty) = eng.run_pass(graph, &mut replicas, parallel, cfg.pair_schedule);
             cur_pass = ps;
             rgcx_calls += 1;
             pass_stats.accumulate(cur_pass);
             timing.rgcx_s += t2.elapsed().as_secs_f64();
-            fields_dirty = true;
+            if keep_per_replica {
+                for (idx, (slot, &changed)) in fields_dirty.iter_mut().zip(dirty.iter()).enumerate()
+                {
+                    if changed {
+                        *slot = true;
+                    } else if track_flip && replicas[idx].bits[0] != word0_before[idx] {
+                        for h in &mut persistent_h_effs[idx] {
+                            *h = -*h;
+                        }
+                    }
+                }
+            }
         }
 
         let (post_rgcx_best, post_rgcx_idx) = best_cut_and_idx(&replicas);
@@ -2082,7 +2908,18 @@ fn run_general_metropolis_trial(
 
     if cfg.quench && best_cut_overall != i64::MIN {
         let tq = Instant::now();
-        let dq = metro_graph.quench_single(&mut best_bits_overall);
+        let mut h_eff = if let Some(v) = persistent_h_effs.pop() {
+            v
+        } else {
+            h_eff_pool.into_inner().pop().unwrap_or_else(|| vec![0i64; n])
+        };
+        metro_graph.init_local_fields_with_graph(graph, &best_bits_overall, &mut h_eff);
+        let dq = metro_graph.quench_with_fields_and_graph(
+            graph,
+            coloring,
+            &mut best_bits_overall,
+            &mut h_eff,
+        );
         best_cut_overall += dq;
         timing.dynamics_s += tq.elapsed().as_secs_f64();
         debug_assert_eq!(best_cut_overall, graph.calculate_cut_bits(&best_bits_overall));
@@ -2099,6 +2936,9 @@ fn run_general_metropolis_trial(
         }
     }
 
+    if best_cut_overall == i64::MIN {
+        best_cut_overall = graph.calculate_cut_bits(&best_bits_overall);
+    }
     timing.total_s = t_run.elapsed().as_secs_f64();
     let best_bits_orig = prepared.unpermute_internal_bits_to_old(&best_bits_overall);
     let cuts: Vec<i64> = replicas.iter().map(|rep| rep.cut).collect();
@@ -2174,9 +3014,34 @@ pub fn run_solve_batch(
     graph: Graph,
     coloring: VertexColoring,
     profile: GraphProfile,
-    mut config: SolveConfig,
+    config: SolveConfig,
     opts: BatchRunOptions,
 ) -> Result<SolveBatchReport, String> {
+    run_solve_batch_with_ram_policy(graph, coloring, profile, config, opts, false)
+}
+
+pub fn run_solve_batch_with_ram_policy(
+    graph: Graph,
+    coloring: VertexColoring,
+    profile: GraphProfile,
+    mut config: SolveConfig,
+    opts: BatchRunOptions,
+    allow_oversized_trial: bool,
+) -> Result<SolveBatchReport, String> {
+    if coloring.graph_id() != graph.graph_id() {
+        return Err(format!(
+            "coloring graph_id {} does not match graph graph_id {}",
+            coloring.graph_id(),
+            graph.graph_id()
+        ));
+    }
+    if coloring.num_nodes() != graph.num_nodes() {
+        return Err(format!(
+            "coloring num_nodes {} does not match graph num_nodes {}",
+            coloring.num_nodes(),
+            graph.num_nodes()
+        ));
+    }
     if graph.has_fields() {
         config.certify_torus = false;
         config.warm_start_mwpm = false;
@@ -2235,7 +3100,7 @@ pub fn run_solve_batch(
                 certified_optimal: direct,
                 optimality_gap: if direct { Some(0) } else { None },
                 first_feasible_try: dec.first_feasible_try,
-                winding: Some(repair.winding),
+                winding: Some(repair.winding()),
                 warm_start_used,
                 kw_windows_requested: config.kw_windows,
                 kw_windows_run: 0,
@@ -2327,7 +3192,7 @@ pub fn run_solve_batch(
     }
 
     let num_nodes = graph.num_nodes();
-    let prepared = PreparedSolver::build_with_rcm(
+    let mut prepared = PreparedSolver::build_with_rcm(
         graph,
         coloring,
         profile.clone(),
@@ -2336,24 +3201,69 @@ pub fn run_solve_batch(
         config.enable_rcm_reorder,
     )?
     .with_kw_seed(kw_seed_opt);
+    if !prepared.borrows_graph_coloring() {
+        let empty = Graph::from_edges(0, Vec::new()).expect("empty graph");
+        prepared.coloring = VertexColoring::compute(&empty);
+    }
 
     let requested_cores = opts.cores.max(1);
-    let effective_cores = if opts.parallel_mode == ParallelMode::Trials {
-        let per_trial = estimate_trial_working_set_bytes(config.kernel, num_nodes, config.replicas);
-        let max_concurrent = (TRIAL_RAM_BUDGET_BYTES / per_trial).max(1);
-        if requested_cores > max_concurrent {
-            eprintln!(
-                "Note: capping --parallel-mode trials concurrency from {} to {} workers (~{:.1} MiB/trial, 4.0 GiB RAM guard).",
-                requested_cores,
-                max_concurrent,
-                (per_trial as f64) / (1024.0 * 1024.0)
-            );
-            max_concurrent
-        } else {
-            requested_cores
+    let effective_cores = match opts.parallel_mode {
+        ParallelMode::Trials => {
+            let per_trial = prepared.estimate_trial_working_set_bytes(&config, 1);
+            let max_concurrent = check_trial_ram_budget(
+                per_trial,
+                TRIAL_RAM_BUDGET_BYTES,
+                allow_oversized_trial,
+            )?;
+            if per_trial > TRIAL_RAM_BUDGET_BYTES {
+                eprintln!(
+                    "Warning: single trial (~{:.1} MiB) exceeds 4.0 GiB RAM guard; proceeding because --allow-oversized-trial is set.",
+                    (per_trial as f64) / (1024.0 * 1024.0)
+                );
+            }
+            let wanted = requested_cores.min(opts.trials).max(1);
+            if wanted > max_concurrent {
+                eprintln!(
+                    "Note: capping --parallel-mode trials concurrency from {} to {} workers (~{:.1} MiB/trial, 4.0 GiB RAM guard).",
+                    wanted,
+                    max_concurrent,
+                    (per_trial as f64) / (1024.0 * 1024.0)
+                );
+                max_concurrent
+            } else {
+                wanted
+            }
         }
-    } else {
-        requested_cores
+        ParallelMode::Inside => {
+            let max_inside = prepared.max_inside_parallelism(&config);
+            let wanted = requested_cores.min(max_inside).max(1);
+            let mut capped = wanted;
+            while capped > 1
+                && prepared.estimate_trial_working_set_bytes(&config, capped)
+                    > TRIAL_RAM_BUDGET_BYTES
+            {
+                capped -= 1;
+            }
+            let min_ws = prepared.estimate_trial_working_set_bytes(&config, capped);
+            check_trial_ram_budget(min_ws, TRIAL_RAM_BUDGET_BYTES, allow_oversized_trial)?;
+            if min_ws > TRIAL_RAM_BUDGET_BYTES {
+                eprintln!(
+                    "Warning: single trial (~{:.1} MiB) exceeds 4.0 GiB RAM guard; proceeding because --allow-oversized-trial is set.",
+                    (min_ws as f64) / (1024.0 * 1024.0)
+                );
+            }
+            if capped < wanted {
+                let per_trial = prepared.estimate_trial_working_set_bytes(&config, wanted);
+                eprintln!(
+                    "Note: capping --parallel-mode inside concurrency from {} to {} workers (~{:.1} MiB at {} workers, 4.0 GiB RAM guard).",
+                    wanted,
+                    capped,
+                    (per_trial as f64) / (1024.0 * 1024.0),
+                    wanted
+                );
+            }
+            capped
+        }
     };
 
     let seed_stride = (config.replicas as u64).max(1000);
@@ -2361,13 +3271,7 @@ pub fn run_solve_batch(
         .map(|i| opts.seed.wrapping_add((i as u64).wrapping_mul(seed_stride)))
         .collect();
 
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(effective_cores)
-        .build()
-        .map_err(|e| format!("failed to build rayon thread pool: {}", e))?;
-
-    let t_batch = Instant::now();
-    let results: Vec<TrialResult> = pool.install(|| match opts.parallel_mode {
+    let run_trials = || match opts.parallel_mode {
         ParallelMode::Inside => {
             let par_inside = effective_cores > 1;
             trial_seeds
@@ -2386,22 +3290,53 @@ pub fn run_solve_batch(
                 })
                 .collect()
         }
-        ParallelMode::Trials => trial_seeds
-            .par_iter()
-            .enumerate()
-            .map(|(idx, &s)| {
-                run_single_trial(
-                    &prepared,
-                    &config,
-                    idx,
-                    s,
-                    effective_target,
-                    effective_stop,
-                    false,
-                )
-            })
-            .collect(),
-    });
+        ParallelMode::Trials => {
+            if effective_cores > 1 {
+                trial_seeds
+                    .par_iter()
+                    .enumerate()
+                    .map(|(idx, &s)| {
+                        run_single_trial(
+                            &prepared,
+                            &config,
+                            idx,
+                            s,
+                            effective_target,
+                            effective_stop,
+                            false,
+                        )
+                    })
+                    .collect()
+            } else {
+                trial_seeds
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, &s)| {
+                        run_single_trial(
+                            &prepared,
+                            &config,
+                            idx,
+                            s,
+                            effective_target,
+                            effective_stop,
+                            false,
+                        )
+                    })
+                    .collect()
+            }
+        }
+    };
+
+    let t_batch = Instant::now();
+    let results: Vec<TrialResult> = if effective_cores <= 1 {
+        run_trials()
+    } else {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(effective_cores)
+            .build()
+            .map_err(|e| format!("failed to build rayon thread pool: {}", e))?;
+        pool.install(run_trials)
+    };
     let batch_wall_s = t_batch.elapsed().as_secs_f64();
 
     let best_cut = results.iter().map(|r| r.best_cut).max().unwrap_or(i64::MIN);

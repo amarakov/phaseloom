@@ -881,23 +881,33 @@ impl BitPackedTorus {
     }
 
     pub fn positive_edges_p(&self) -> i64 {
+        let n = self.num_nodes();
+        let n_words = n.div_ceil(64);
+        let mask = last_word_mask(n);
         let mut p = 0i64;
-        for &w in &self.j_h {
-            p += i64::from(w.count_ones());
+        for (idx, &w) in self.j_h.iter().take(n_words).enumerate() {
+            let word = if idx + 1 == n_words { w & mask } else { w };
+            p += i64::from(word.count_ones());
         }
-        for &w in &self.j_v {
-            p += i64::from(w.count_ones());
+        for (idx, &w) in self.j_v.iter().take(n_words).enumerate() {
+            let word = if idx + 1 == n_words { w & mask } else { w };
+            p += i64::from(word.count_ones());
         }
         p
     }
 
     pub fn bonds_sha256_hex(&self) -> String {
+        let n = self.num_nodes();
+        let n_words = n.div_ceil(64);
+        let mask = last_word_mask(n);
         let mut hasher = Sha256::new();
-        for &w in &self.j_h {
-            hasher.update(w.to_le_bytes());
+        for (idx, &w) in self.j_h.iter().take(n_words).enumerate() {
+            let word = if idx + 1 == n_words { w & mask } else { w };
+            hasher.update(word.to_le_bytes());
         }
-        for &w in &self.j_v {
-            hasher.update(w.to_le_bytes());
+        for (idx, &w) in self.j_v.iter().take(n_words).enumerate() {
+            let word = if idx + 1 == n_words { w & mask } else { w };
+            hasher.update(word.to_le_bytes());
         }
         format!("{:x}", hasher.finalize())
     }
@@ -1023,6 +1033,10 @@ impl BitPackedTorus {
                 self.width,
                 self.height
             ));
+        }
+        let mask = last_word_mask(n);
+        if n_words > 0 && ((self.j_h[n_words - 1] & !mask) != 0 || (self.j_v[n_words - 1] & !mask) != 0) {
+            return Err("bond buffers contain nonzero unused padding bits".to_string());
         }
         let p = self.positive_edges_p();
         let defects = self.odd_face_defects();
@@ -1335,6 +1349,18 @@ pub fn write_cert_bundle(
         .dual_cert_bytes
         .as_deref()
         .ok_or_else(|| "cannot write cert bundle without dual certificate bytes".to_string())?;
+    let n = torus.num_nodes();
+    let n_words = n.div_ceil(64);
+    if res.spins.len() < n_words {
+        return Err(format!(
+            "spin buffer length {} < expected {} words",
+            res.spins.len(),
+            n_words
+        ));
+    }
+    if n_words > 0 && (res.spins[n_words - 1] & !last_word_mask(n)) != 0 {
+        return Err("spins contain nonzero unused padding bits".to_string());
+    }
     fs::create_dir_all(bundle_dir).map_err(|e| {
         format!(
             "failed to create cert bundle directory '{}': {}",
@@ -1343,7 +1369,6 @@ pub fn write_cert_bundle(
         )
     })?;
 
-    let n = torus.num_nodes();
     let spin_bytes_len = n.div_ceil(8);
     let spins_path = bundle_dir.join("spins.bin");
     let spins_sha256 = {
@@ -1935,5 +1960,26 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn dirty_padding_bit63_masked_in_p_and_hash_and_rejected_in_certify_kw() {
+        let clean = BitPackedTorus {
+            width: 4,
+            height: 4,
+            j_h: vec![0xFFFFu64],
+            j_v: vec![0xFFFFu64],
+        };
+        let dirty = BitPackedTorus {
+            width: 4,
+            height: 4,
+            j_h: vec![0xFFFFu64 | (1u64 << 63)],
+            j_v: vec![0xFFFFu64 | (1u64 << 63)],
+        };
+        assert_eq!(clean.positive_edges_p(), 32);
+        assert_eq!(dirty.positive_edges_p(), clean.positive_edges_p());
+        assert_eq!(dirty.bonds_sha256_hex(), clean.bonds_sha256_hex());
+        assert!(clean.certify_kw(0, 1, false).is_ok());
+        assert!(dirty.certify_kw(0, 1, false).is_err());
     }
 }

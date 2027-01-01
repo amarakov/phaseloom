@@ -18,6 +18,7 @@ use warpblossom::{
 
 #[derive(Debug, Clone)]
 pub struct TorusWindowGrid {
+    graph_id: u64,
     width: usize,
     height: usize,
     horiz_prefer_cut: Vec<u64>,
@@ -248,6 +249,7 @@ impl TorusWindowGrid {
             }
         }
         Ok(Self {
+            graph_id: graph.graph_id(),
             width,
             height,
             horiz_prefer_cut,
@@ -256,8 +258,11 @@ impl TorusWindowGrid {
     }
 
     pub fn from_repair(repair: &TorusMatchingRepair) -> Result<Self, String> {
-        let width = repair.width;
-        let height = repair.height;
+        if !repair.is_certified() {
+            return Err("repair lacks certified dual-bound provenance".into());
+        }
+        let width = repair.width();
+        let height = repair.height();
         if width < 4 || height < 4 {
             return Err(format!(
                 "planar (W-2)x(H-2) window requires W >= 4 and H >= 4, got {}x{}",
@@ -268,14 +273,15 @@ impl TorusWindowGrid {
             .checked_mul(height)
             .ok_or_else(|| "torus dimensions overflow usize".to_string())?;
         let n_words = n.div_ceil(64);
-        if repair.prefer_cut_h.len() != n_words || repair.prefer_cut_v.len() != n_words {
+        if repair.prefer_cut_h().len() != n_words || repair.prefer_cut_v().len() != n_words {
             return Err("repair prefer_cut buffer length does not match torus dimensions".into());
         }
         Ok(Self {
+            graph_id: repair.graph_id(),
             width,
             height,
-            horiz_prefer_cut: repair.prefer_cut_h.clone(),
-            vert_prefer_cut: repair.prefer_cut_v.clone(),
+            horiz_prefer_cut: repair.prefer_cut_h().to_vec(),
+            vert_prefer_cut: repair.prefer_cut_v().to_vec(),
         })
     }
 
@@ -298,6 +304,13 @@ impl TorusWindowGrid {
         solver: &mut WarpBlossomSolver,
         warm_state: Option<WarmState>,
     ) -> Result<(WindowSolveResult, WarmState), String> {
+        if graph.graph_id() != self.graph_id {
+            return Err(format!(
+                "window grid graph_id {} does not match graph graph_id {}",
+                self.graph_id,
+                graph.graph_id()
+            ));
+        }
         let w = self.width;
         let h = self.height;
         let n = w * h;
@@ -418,18 +431,12 @@ pub fn solve_kw_from_repair_with_warm(
     threads: usize,
 ) -> Result<KwSolveResult, String> {
     let t0 = Instant::now();
-    let w = repair.width;
-    let h = repair.height;
-    let n = w
-        .checked_mul(h)
-        .ok_or_else(|| "torus dimensions overflow usize".to_string())?;
-    let n_words = n.div_ceil(64);
-    assert_eq!(graph.num_nodes(), n);
-    if repair.prefer_cut_h.len() != n_words || repair.prefer_cut_v.len() != n_words {
-        return Err("repair prefer_cut buffer length does not match torus dimensions".into());
-    }
-    let u = repair.upper_bound;
-    let direct = !repair.winding[0] && !repair.winding[1];
+    repair.verify_matches_graph(graph)?;
+    let w = repair.width();
+    let h = repair.height();
+    let u = repair.upper_bound();
+    let winding = repair.winding();
+    let direct = !winding[0] && !winding[1];
     let seam_x = w / 2;
     let seam_y = h / 2;
 
@@ -438,15 +445,26 @@ pub fn solve_kw_from_repair_with_warm(
     }
 
     let mut cur_spins = project_mwpm_seam_spins(repair, seam_x, seam_y);
-    let init_cut = cut_bits_packed(
+    let init_cut = graph.calculate_cut_bits(&cur_spins);
+    let packed_init_cut = cut_bits_packed(
         w,
         h,
-        &repair.prefer_cut_h,
-        &repair.prefer_cut_v,
+        repair.prefer_cut_h(),
+        repair.prefer_cut_v(),
         &cur_spins,
     );
-    debug_assert_eq!(init_cut, graph.calculate_cut_bits(&cur_spins));
-    assert!(init_cut <= u);
+    if init_cut != packed_init_cut {
+        return Err(format!(
+            "initial cut mismatch: graph cut {} != packed cut {}",
+            init_cut, packed_init_cut
+        ));
+    }
+    if init_cut > u {
+        return Err(format!(
+            "initial cut {} exceeds repair upper bound {}",
+            init_cut, u
+        ));
+    }
 
     if direct || init_cut == u || kw_windows == 0 {
         drop(cur_warm);
@@ -454,12 +472,12 @@ pub fn solve_kw_from_repair_with_warm(
             width: w,
             height: h,
             upper_bound: u,
-            winding: repair.winding,
+            winding,
             init_cut,
             best_cut: init_cut,
             best_bits: cur_spins,
             certified_direct: direct,
-            certified_optimal: init_cut == u,
+            certified_optimal: repair.is_certified() && init_cut == u,
             windows_run: 0,
             elapsed_s: t0.elapsed().as_secs_f64(),
             window_records: Vec::new(),
@@ -500,8 +518,8 @@ pub fn solve_kw_from_repair_with_warm(
         let (step, next_warm) = solve_window_packed_into(
             w,
             h,
-            &repair.prefer_cut_h,
-            &repair.prefer_cut_v,
+            repair.prefer_cut_h(),
+            repair.prefer_cut_v(),
             &mut cur_spins,
             &mut prefer_cut_eff_h,
             ax,
@@ -512,8 +530,12 @@ pub fn solve_kw_from_repair_with_warm(
         )?;
         let win_s = tw.elapsed().as_secs_f64();
         cur_warm = Some(next_warm);
-        assert!(step.cut >= cur_cut);
-        assert!(step.cut <= u);
+        if step.cut < cur_cut || step.cut > u {
+            return Err(format!(
+                "window cut {} out of valid range [{}, {}]",
+                step.cut, cur_cut, u
+            ));
+        }
         records.push(KwWindowRecord {
             window_idx: win_idx,
             anchor: step.anchor,
@@ -541,12 +563,12 @@ pub fn solve_kw_from_repair_with_warm(
         width: w,
         height: h,
         upper_bound: u,
-        winding: repair.winding,
+        winding,
         init_cut,
         best_cut: cur_cut,
         best_bits: cur_spins,
         certified_direct: false,
-        certified_optimal: cur_cut == u,
+        certified_optimal: repair.is_certified() && cur_cut == u,
         windows_run: records.len(),
         elapsed_s: t0.elapsed().as_secs_f64(),
         window_records: records,
@@ -918,8 +940,8 @@ mod tests {
         assert_eq!(grid_g.horiz_prefer_cut, grid_r.horiz_prefer_cut);
         assert_eq!(grid_g.vert_prefer_cut, grid_r.vert_prefer_cut);
 
-        let w = repair.width;
-        let h = repair.height;
+        let w = repair.width();
+        let h = repair.height();
         let dw = w - 1;
         let ih = h - 2;
         let topo = Topology::PlanarGrid2D {
@@ -949,8 +971,8 @@ mod tests {
             let (step_a, next_a) = solve_window_packed_into(
                 w,
                 h,
-                &repair.prefer_cut_h,
-                &repair.prefer_cut_v,
+                repair.prefer_cut_h(),
+                repair.prefer_cut_v(),
                 &mut spins_a,
                 &mut eff_a,
                 ax,
@@ -963,8 +985,8 @@ mod tests {
             let (step_b, next_b) = solve_window_packed_into(
                 w,
                 h,
-                &repair.prefer_cut_h,
-                &repair.prefer_cut_v,
+                repair.prefer_cut_h(),
+                repair.prefer_cut_v(),
                 &mut spins_b,
                 &mut eff_b,
                 ax,
@@ -986,13 +1008,62 @@ mod tests {
             warm_b = Some(next_b);
         }
 
-        let mut bad_len_repair = repair.clone();
-        bad_len_repair.prefer_cut_h.pop();
+        let mut bad_h = repair.prefer_cut_h().to_vec();
+        bad_h.pop();
+        let bad_len_repair = repair.clone().with_test_overrides(
+            repair.width(),
+            repair.height(),
+            bad_h,
+            repair.upper_bound(),
+            repair.graph_id(),
+            true,
+        );
         assert!(TorusWindowGrid::from_repair(&bad_len_repair).is_err());
 
-        let mut overflow_repair = repair;
-        overflow_repair.width = usize::MAX;
-        overflow_repair.height = 4;
+        let overflow_repair = repair.clone().with_test_overrides(
+            usize::MAX,
+            4,
+            repair.prefer_cut_h().to_vec(),
+            repair.upper_bound(),
+            repair.graph_id(),
+            true,
+        );
         assert!(TorusWindowGrid::from_repair(&overflow_repair).is_err());
+
+        let (n4, e4) = generate_torus_edges(TorusDim::D2, 4, 1).unwrap();
+        let pos_edges: Vec<(u32, u32, i32)> = e4.into_iter().map(|(u, v, _)| (u, v, 1)).collect();
+        let all_pos = Graph::from_edges(n4, pos_edges).unwrap();
+        let (_, real_pos) = crate::torus_cert::certify_torus_graph(&all_pos, 1, 1, true)
+            .unwrap()
+            .unwrap();
+        let forged_untrusted = real_pos.clone().with_test_overrides(
+            4,
+            4,
+            vec![0xffff],
+            0,
+            all_pos.graph_id(),
+            false,
+        );
+        assert!(solve_kw_from_repair_with_warm(&all_pos, &forged_untrusted, None, 0, 1).is_err());
+        let forged_wrong_id = real_pos.clone().with_test_overrides(
+            4,
+            4,
+            vec![0xffff],
+            32,
+            all_pos.graph_id().wrapping_add(1),
+            true,
+        );
+        assert!(solve_kw_from_repair_with_warm(&all_pos, &forged_wrong_id, None, 0, 1).is_err());
+        let forged_mismatch_bonds = real_pos.with_test_overrides(
+            4,
+            4,
+            vec![0x0000],
+            0,
+            all_pos.graph_id(),
+            true,
+        );
+        assert!(
+            solve_kw_from_repair_with_warm(&all_pos, &forged_mismatch_bonds, None, 0, 1).is_err()
+        );
     }
 }

@@ -80,6 +80,10 @@ enum S1ColorStorage {
         nbr_idx: Vec<u32>,
         nbr_w: Vec<i8>,
     },
+    CsrI8Ref {
+        num_colors: usize,
+        nbr_w: Vec<i8>,
+    },
     CsrFieldI32 {
         colors: Vec<Vec<u32>>,
         offsets: Vec<u32>,
@@ -91,10 +95,20 @@ enum S1ColorStorage {
         force_fits_i32: bool,
         max_abs_force: u64,
     },
+    CsrFieldI32Ref {
+        num_colors: usize,
+        num_half_edges: usize,
+        has_fields: bool,
+        small_coeffs: bool,
+        weights_fit_i16: bool,
+        force_fits_i32: bool,
+        max_abs_force: u64,
+    },
 }
 
 #[derive(Debug, Clone)]
 pub struct S1ColorGraph {
+    graph_id: u64,
     num_nodes: usize,
     is_bipartite: bool,
     storage: S1ColorStorage,
@@ -102,19 +116,23 @@ pub struct S1ColorGraph {
 
 impl S1ColorGraph {
     pub fn from_graph(graph: &Graph, coloring: &VertexColoring) -> Self {
-        Self::from_graph_inner(graph, coloring, false, false, false)
+        Self::from_graph_inner(graph, coloring, false, false, false, false)
+    }
+
+    pub fn from_graph_ref(graph: &Graph, coloring: &VertexColoring) -> Self {
+        Self::from_graph_inner(graph, coloring, false, false, false, true)
     }
 
     pub fn from_graph_force_u32(graph: &Graph, coloring: &VertexColoring) -> Self {
-        Self::from_graph_inner(graph, coloring, true, false, false)
+        Self::from_graph_inner(graph, coloring, true, false, false, false)
     }
 
     pub fn from_graph_force_csr(graph: &Graph, coloring: &VertexColoring) -> Self {
-        Self::from_graph_inner(graph, coloring, false, true, false)
+        Self::from_graph_inner(graph, coloring, false, true, false, false)
     }
 
     pub fn from_graph_force_i64_fallback(graph: &Graph, coloring: &VertexColoring) -> Self {
-        Self::from_graph_inner(graph, coloring, false, true, true)
+        Self::from_graph_inner(graph, coloring, false, true, true, false)
     }
 
     fn from_graph_inner(
@@ -123,8 +141,11 @@ impl S1ColorGraph {
         force_u32: bool,
         force_csr: bool,
         force_i64_fallback: bool,
+        borrow_csr: bool,
     ) -> Self {
         let n = graph.num_nodes();
+        assert_eq!(coloring.graph_id(), graph.graph_id());
+        assert_eq!(coloring.num_nodes(), n);
         let storage = match graph.adj() {
             Adjacency::UnitDeg4(adj4) if !force_csr => {
                 if !force_u32 && n <= (u16::MAX as usize) + 1 {
@@ -311,11 +332,18 @@ impl S1ColorGraph {
                     }
                 } else if !force_i64_fallback && !graph.has_fields() && graph.weights_fit_i8() {
                     let nbr_w_i8: Vec<i8> = nbr_w.iter().map(|&w| w as i8).collect();
-                    S1ColorStorage::CsrI8 {
-                        colors: coloring.colors().to_vec(),
-                        offsets: offsets.clone(),
-                        nbr_idx: nbr_idx.clone(),
-                        nbr_w: nbr_w_i8,
+                    if borrow_csr {
+                        S1ColorStorage::CsrI8Ref {
+                            num_colors: coloring.num_colors(),
+                            nbr_w: nbr_w_i8,
+                        }
+                    } else {
+                        S1ColorStorage::CsrI8 {
+                            colors: coloring.colors().to_vec(),
+                            offsets: offsets.clone(),
+                            nbr_idx: nbr_idx.clone(),
+                            nbr_w: nbr_w_i8,
+                        }
                     }
                 } else {
                     let max_abs_field = graph
@@ -345,26 +373,44 @@ impl S1ColorGraph {
                     let force_fits_i32 =
                         !force_i64_fallback && max_abs_force <= u128::from(i32::MAX as u32);
                     let max_abs_force_u64 = max_abs_force.min(u128::from(u64::MAX)) as u64;
-                    S1ColorStorage::CsrFieldI32 {
-                        colors: coloring.colors().to_vec(),
-                        offsets: offsets.clone(),
-                        nbr_idx: nbr_idx.clone(),
-                        nbr_w: nbr_w.clone(),
-                        fields: fields_slice.to_vec(),
-                        small_coeffs,
-                        weights_fit_i16,
-                        force_fits_i32,
-                        max_abs_force: max_abs_force_u64,
+                    if borrow_csr {
+                        S1ColorStorage::CsrFieldI32Ref {
+                            num_colors: coloring.num_colors(),
+                            num_half_edges: nbr_idx.len(),
+                            has_fields: !fields_slice.is_empty(),
+                            small_coeffs,
+                            weights_fit_i16,
+                            force_fits_i32,
+                            max_abs_force: max_abs_force_u64,
+                        }
+                    } else {
+                        S1ColorStorage::CsrFieldI32 {
+                            colors: coloring.colors().to_vec(),
+                            offsets: offsets.clone(),
+                            nbr_idx: nbr_idx.clone(),
+                            nbr_w: nbr_w.clone(),
+                            fields: fields_slice.to_vec(),
+                            small_coeffs,
+                            weights_fit_i16,
+                            force_fits_i32,
+                            max_abs_force: max_abs_force_u64,
+                        }
                     }
                 }
             }
         };
 
         Self {
+            graph_id: graph.graph_id(),
             num_nodes: n,
             is_bipartite: coloring.is_bipartite(),
             storage,
         }
+    }
+
+    #[inline]
+    pub fn graph_id(&self) -> u64 {
+        self.graph_id
     }
 
     #[inline]
@@ -392,8 +438,79 @@ impl S1ColorGraph {
             S1ColorStorage::CsrFieldI32 {
                 force_fits_i32: true,
                 ..
+            } | S1ColorStorage::CsrFieldI32Ref {
+                force_fits_i32: true,
+                ..
             }
         )
+    }
+
+    #[inline]
+    pub fn is_borrowed_csr(&self) -> bool {
+        matches!(
+            self.storage,
+            S1ColorStorage::CsrI8Ref { .. } | S1ColorStorage::CsrFieldI32Ref { .. }
+        )
+    }
+
+    pub fn heap_bytes(&self) -> usize {
+        match &self.storage {
+            S1ColorStorage::Deg4U16 { colors } => colors
+                .iter()
+                .map(|(i, n)| {
+                    i.len() * std::mem::size_of::<u16>()
+                        + n.len() * std::mem::size_of::<Node4U16>()
+                })
+                .sum(),
+            S1ColorStorage::Deg4U32 { colors } => colors
+                .iter()
+                .map(|(i, n)| {
+                    i.len() * std::mem::size_of::<u32>()
+                        + n.len() * std::mem::size_of::<Node4U32>()
+                })
+                .sum(),
+            S1ColorStorage::Deg6U16 { colors, .. } => colors
+                .iter()
+                .map(|(i, n)| {
+                    i.len() * std::mem::size_of::<u16>()
+                        + n.len() * std::mem::size_of::<Node6U16>()
+                })
+                .sum(),
+            S1ColorStorage::Deg6U32 { colors, .. } => colors
+                .iter()
+                .map(|(i, n)| {
+                    i.len() * std::mem::size_of::<u32>()
+                        + n.len() * std::mem::size_of::<Node6U32>()
+                })
+                .sum(),
+            S1ColorStorage::CsrI8 {
+                colors,
+                offsets,
+                nbr_idx,
+                nbr_w,
+            } => {
+                colors.iter().map(|v| v.len() * 4).sum::<usize>()
+                    + offsets.len() * 4
+                    + nbr_idx.len() * 4
+                    + nbr_w.len()
+            }
+            S1ColorStorage::CsrI8Ref { nbr_w, .. } => nbr_w.len(),
+            S1ColorStorage::CsrFieldI32 {
+                colors,
+                offsets,
+                nbr_idx,
+                nbr_w,
+                fields,
+                ..
+            } => {
+                colors.iter().map(|v| v.len() * 4).sum::<usize>()
+                    + offsets.len() * 4
+                    + nbr_idx.len() * 4
+                    + nbr_w.len() * 4
+                    + fields.len() * 4
+            }
+            S1ColorStorage::CsrFieldI32Ref { .. } => 0,
+        }
     }
 
     #[inline]
@@ -404,7 +521,9 @@ impl S1ColorGraph {
             S1ColorStorage::Deg6U16 { colors, .. } => colors.len(),
             S1ColorStorage::Deg6U32 { colors, .. } => colors.len(),
             S1ColorStorage::CsrI8 { colors, .. } => colors.len(),
+            S1ColorStorage::CsrI8Ref { num_colors, .. } => *num_colors,
             S1ColorStorage::CsrFieldI32 { colors, .. } => colors.len(),
+            S1ColorStorage::CsrFieldI32Ref { num_colors, .. } => *num_colors,
         }
     }
 }
@@ -2244,7 +2363,31 @@ impl S1StateW8 {
     }
 
     pub fn step_sweeps(&mut self, graph: &S1ColorGraph, num_sweeps: usize, alpha_rad: f64) {
+        self.step_sweeps_inner(graph, None, num_sweeps, alpha_rad);
+    }
+
+    pub fn step_sweeps_with_graph(
+        &mut self,
+        s1_graph: &S1ColorGraph,
+        graph: &Graph,
+        coloring: &VertexColoring,
+        num_sweeps: usize,
+        alpha_rad: f64,
+    ) {
+        self.step_sweeps_inner(s1_graph, Some((graph, coloring)), num_sweeps, alpha_rad);
+    }
+
+    fn step_sweeps_inner(
+        &mut self,
+        graph: &S1ColorGraph,
+        ext: Option<(&Graph, &VertexColoring)>,
+        num_sweeps: usize,
+        alpha_rad: f64,
+    ) {
         assert_eq!(self.phases.len(), graph.num_nodes);
+        if let Some((ext_graph, _)) = ext {
+            assert_eq!(ext_graph.graph_id(), graph.graph_id);
+        }
         if num_sweeps == 0 || alpha_rad == 0.0 {
             return;
         }
@@ -2331,6 +2474,38 @@ impl S1StateW8 {
                     }
                 }
             }
+            S1ColorStorage::CsrI8Ref { nbr_w, .. } => {
+                let (ext_graph, ext_coloring) =
+                    ext.expect("borrowed S1ColorGraph requires step_sweeps_with_graph");
+                assert_eq!(ext_coloring.graph_id(), ext_graph.graph_id());
+                let n = graph.num_nodes;
+                assert_eq!(ext_graph.num_nodes(), n);
+                assert_eq!(ext_coloring.num_nodes(), n);
+                if step_u16 == 0 {
+                    return;
+                }
+                let Adjacency::Csr {
+                    offsets, nbr_idx, ..
+                } = ext_graph.adj()
+                else {
+                    panic!("borrowed S1 CsrI8Ref requires Adjacency::Csr");
+                };
+                assert_eq!(offsets.len(), n + 1);
+                assert_eq!(nbr_idx.len(), nbr_w.len());
+                assert_eq!(offsets[n] as usize, nbr_idx.len());
+                for _ in 0..num_sweeps {
+                    for idxs in ext_coloring.colors() {
+                        color_step_csr_w8(
+                            &mut self.phases,
+                            idxs,
+                            offsets,
+                            nbr_idx,
+                            nbr_w,
+                            step_u16,
+                        );
+                    }
+                }
+            }
             S1ColorStorage::CsrFieldI32 {
                 colors,
                 offsets,
@@ -2345,6 +2520,56 @@ impl S1StateW8 {
                 let use_exact_u16 = *small_coeffs && step_u16 > 0;
                 for _ in 0..num_sweeps {
                     for idxs in colors {
+                        color_step_csr_field_i32_w8(
+                            &mut self.phases,
+                            idxs,
+                            offsets,
+                            nbr_idx,
+                            nbr_w,
+                            fields,
+                            step_u16,
+                            step_f64,
+                            use_exact_u16,
+                            *weights_fit_i16,
+                            *force_fits_i32,
+                            *max_abs_force,
+                        );
+                    }
+                }
+            }
+            S1ColorStorage::CsrFieldI32Ref {
+                num_half_edges,
+                has_fields,
+                small_coeffs,
+                weights_fit_i16,
+                force_fits_i32,
+                max_abs_force,
+                ..
+            } => {
+                let (ext_graph, ext_coloring) =
+                    ext.expect("borrowed S1ColorGraph requires step_sweeps_with_graph");
+                assert_eq!(ext_coloring.graph_id(), ext_graph.graph_id());
+                let n = graph.num_nodes;
+                assert_eq!(ext_graph.num_nodes(), n);
+                assert_eq!(ext_coloring.num_nodes(), n);
+                let Adjacency::Csr {
+                    offsets,
+                    nbr_idx,
+                    nbr_w,
+                } = ext_graph.adj()
+                else {
+                    panic!("borrowed S1 CsrFieldI32Ref requires Adjacency::Csr");
+                };
+                let fields = ext_graph.fields();
+                assert_eq!(offsets.len(), n + 1);
+                assert_eq!(nbr_idx.len(), *num_half_edges);
+                assert_eq!(nbr_idx.len(), nbr_w.len());
+                assert_eq!(offsets[n] as usize, nbr_idx.len());
+                assert_eq!(!fields.is_empty(), *has_fields);
+                assert!(fields.is_empty() || fields.len() == n);
+                let use_exact_u16 = *small_coeffs && step_u16 > 0;
+                for _ in 0..num_sweeps {
+                    for idxs in ext_coloring.colors() {
                         color_step_csr_field_i32_w8(
                             &mut self.phases,
                             idxs,
@@ -2549,7 +2774,31 @@ impl S1StateW16 {
     }
 
     pub fn step_sweeps(&mut self, graph: &S1ColorGraph, num_sweeps: usize, alpha_rad: f64) {
+        self.step_sweeps_inner(graph, None, num_sweeps, alpha_rad);
+    }
+
+    pub fn step_sweeps_with_graph(
+        &mut self,
+        s1_graph: &S1ColorGraph,
+        graph: &Graph,
+        coloring: &VertexColoring,
+        num_sweeps: usize,
+        alpha_rad: f64,
+    ) {
+        self.step_sweeps_inner(s1_graph, Some((graph, coloring)), num_sweeps, alpha_rad);
+    }
+
+    fn step_sweeps_inner(
+        &mut self,
+        graph: &S1ColorGraph,
+        ext: Option<(&Graph, &VertexColoring)>,
+        num_sweeps: usize,
+        alpha_rad: f64,
+    ) {
         assert_eq!(self.phases.len(), graph.num_nodes);
+        if let Some((ext_graph, _)) = ext {
+            assert_eq!(ext_graph.graph_id(), graph.graph_id);
+        }
         if num_sweeps == 0 || alpha_rad == 0.0 {
             return;
         }
@@ -2636,6 +2885,38 @@ impl S1StateW16 {
                     }
                 }
             }
+            S1ColorStorage::CsrI8Ref { nbr_w, .. } => {
+                let (ext_graph, ext_coloring) =
+                    ext.expect("borrowed S1ColorGraph requires step_sweeps_with_graph");
+                assert_eq!(ext_coloring.graph_id(), ext_graph.graph_id());
+                let n = graph.num_nodes;
+                assert_eq!(ext_graph.num_nodes(), n);
+                assert_eq!(ext_coloring.num_nodes(), n);
+                if step_u16 == 0 {
+                    return;
+                }
+                let Adjacency::Csr {
+                    offsets, nbr_idx, ..
+                } = ext_graph.adj()
+                else {
+                    panic!("borrowed S1 CsrI8Ref requires Adjacency::Csr");
+                };
+                assert_eq!(offsets.len(), n + 1);
+                assert_eq!(nbr_idx.len(), nbr_w.len());
+                assert_eq!(offsets[n] as usize, nbr_idx.len());
+                for _ in 0..num_sweeps {
+                    for idxs in ext_coloring.colors() {
+                        color_step_csr_w16(
+                            &mut self.phases,
+                            idxs,
+                            offsets,
+                            nbr_idx,
+                            nbr_w,
+                            step_u16,
+                        );
+                    }
+                }
+            }
             S1ColorStorage::CsrFieldI32 {
                 colors,
                 offsets,
@@ -2650,6 +2931,56 @@ impl S1StateW16 {
                 let use_exact_u16 = *small_coeffs && step_u16 > 0;
                 for _ in 0..num_sweeps {
                     for idxs in colors {
+                        color_step_csr_field_i32_w16(
+                            &mut self.phases,
+                            idxs,
+                            offsets,
+                            nbr_idx,
+                            nbr_w,
+                            fields,
+                            step_u16,
+                            step_f64,
+                            use_exact_u16,
+                            *weights_fit_i16,
+                            *force_fits_i32,
+                            *max_abs_force,
+                        );
+                    }
+                }
+            }
+            S1ColorStorage::CsrFieldI32Ref {
+                num_half_edges,
+                has_fields,
+                small_coeffs,
+                weights_fit_i16,
+                force_fits_i32,
+                max_abs_force,
+                ..
+            } => {
+                let (ext_graph, ext_coloring) =
+                    ext.expect("borrowed S1ColorGraph requires step_sweeps_with_graph");
+                assert_eq!(ext_coloring.graph_id(), ext_graph.graph_id());
+                let n = graph.num_nodes;
+                assert_eq!(ext_graph.num_nodes(), n);
+                assert_eq!(ext_coloring.num_nodes(), n);
+                let Adjacency::Csr {
+                    offsets,
+                    nbr_idx,
+                    nbr_w,
+                } = ext_graph.adj()
+                else {
+                    panic!("borrowed S1 CsrFieldI32Ref requires Adjacency::Csr");
+                };
+                let fields = ext_graph.fields();
+                assert_eq!(offsets.len(), n + 1);
+                assert_eq!(nbr_idx.len(), *num_half_edges);
+                assert_eq!(nbr_idx.len(), nbr_w.len());
+                assert_eq!(offsets[n] as usize, nbr_idx.len());
+                assert_eq!(!fields.is_empty(), *has_fields);
+                assert!(fields.is_empty() || fields.len() == n);
+                let use_exact_u16 = *small_coeffs && step_u16 > 0;
+                for _ in 0..num_sweeps {
+                    for idxs in ext_coloring.colors() {
                         color_step_csr_field_i32_w16(
                             &mut self.phases,
                             idxs,

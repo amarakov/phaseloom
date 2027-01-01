@@ -40,6 +40,13 @@ pub struct GraphProfile {
 
 impl GraphProfile {
     pub fn analyze(graph: &Graph, coloring: &VertexColoring) -> Self {
+        assert_eq!(
+            coloring.graph_id(),
+            graph.graph_id(),
+            "coloring graph_id {} does not match graph graph_id {}",
+            coloring.graph_id(),
+            graph.graph_id()
+        );
         let n = graph.num_nodes();
         let m = graph.num_edges();
         let mean_degree = if n > 0 {
@@ -476,6 +483,9 @@ impl SolveConfig {
                 w,
                 self.kernel.as_str()
             ));
+        }
+        if self.sweeps == 0 {
+            return Err("sweeps must be >= 1".to_string());
         }
         if self.interval == 0 {
             return Err("interval must be >= 1".to_string());

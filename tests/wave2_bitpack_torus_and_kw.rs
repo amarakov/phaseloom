@@ -67,14 +67,14 @@ fn reference_bfs_seam_spins(
     seam_x: usize,
     seam_y: usize,
 ) -> Vec<u64> {
-    let w = repair.width;
-    let h = repair.height;
+    let w = repair.width();
+    let h = repair.height();
     let n = w * h;
     if n == 0 {
         return Vec::new();
     }
-    let cut_x = repair.winding[0];
-    let cut_y = repair.winding[1];
+    let cut_x = repair.winding()[0];
+    let cut_y = repair.winding()[1];
     let sx = seam_x % w;
     let sy = seam_y % h;
 
@@ -96,7 +96,7 @@ fn reference_bfs_seam_spins(
 
         if !(cut_x && x == sx) {
             let v = y * w + (x + 1) % w;
-            let parity = (get_bit(&repair.prefer_cut_h, u) ^ get_bit(&repair.repaired_h, u)) as u8;
+            let parity = (get_bit(repair.prefer_cut_h(), u) ^ get_bit(repair.repaired_h(), u)) as u8;
             if !visited[v] {
                 visited[v] = true;
                 spin[v] = su ^ parity;
@@ -109,7 +109,7 @@ fn reference_bfs_seam_spins(
         let lx = (x + w - 1) % w;
         if !(cut_x && lx == sx) {
             let v = y * w + lx;
-            let parity = (get_bit(&repair.prefer_cut_h, v) ^ get_bit(&repair.repaired_h, v)) as u8;
+            let parity = (get_bit(repair.prefer_cut_h(), v) ^ get_bit(repair.repaired_h(), v)) as u8;
             if !visited[v] {
                 visited[v] = true;
                 spin[v] = su ^ parity;
@@ -121,7 +121,7 @@ fn reference_bfs_seam_spins(
 
         if !(cut_y && y == sy) {
             let v = ((y + 1) % h) * w + x;
-            let parity = (get_bit(&repair.prefer_cut_v, u) ^ get_bit(&repair.repaired_v, u)) as u8;
+            let parity = (get_bit(repair.prefer_cut_v(), u) ^ get_bit(repair.repaired_v(), u)) as u8;
             if !visited[v] {
                 visited[v] = true;
                 spin[v] = su ^ parity;
@@ -134,7 +134,7 @@ fn reference_bfs_seam_spins(
         let uy = (y + h - 1) % h;
         if !(cut_y && uy == sy) {
             let v = uy * w + x;
-            let parity = (get_bit(&repair.prefer_cut_v, v) ^ get_bit(&repair.repaired_v, v)) as u8;
+            let parity = (get_bit(repair.prefer_cut_v(), v) ^ get_bit(repair.repaired_v(), v)) as u8;
             if !visited[v] {
                 visited[v] = true;
                 spin[v] = su ^ parity;
@@ -314,13 +314,13 @@ fn bitpacked_torus_cert_and_seam_projection_match_bfs_and_graph_cut() {
         assert_eq!(repair_auto, repair_dims);
 
         let n_words = (w * h).div_ceil(64);
-        assert_eq!(repair_auto.prefer_cut_h.len(), n_words);
-        assert_eq!(repair_auto.prefer_cut_v.len(), n_words);
-        assert_eq!(repair_auto.repaired_h.len(), n_words);
-        assert_eq!(repair_auto.repaired_v.len(), n_words);
+        assert_eq!(repair_auto.prefer_cut_h().len(), n_words);
+        assert_eq!(repair_auto.prefer_cut_v().len(), n_words);
+        assert_eq!(repair_auto.repaired_h().len(), n_words);
+        assert_eq!(repair_auto.repaired_v().len(), n_words);
         assert_eq!(
             dec_auto.has_direct_witness,
-            !repair_auto.winding[0] && !repair_auto.winding[1]
+            !repair_auto.winding()[0] && !repair_auto.winding()[1]
         );
 
         let wrong_dims = if w != h { Some((h, w)) } else { Some((w + 1, h)) };
@@ -341,8 +341,8 @@ fn bitpacked_torus_cert_and_seam_projection_match_bfs_and_graph_cut() {
                 cut_bits_packed(
                     w,
                     h,
-                    &repair_multi.prefer_cut_h,
-                    &repair_multi.prefer_cut_v,
+                    repair_multi.prefer_cut_h(),
+                    repair_multi.prefer_cut_v(),
                     &multi_bits
                 ),
                 g.calculate_cut_bits(&multi_bits)
@@ -361,8 +361,8 @@ fn bitpacked_torus_cert_and_seam_projection_match_bfs_and_graph_cut() {
             let packed_cut = cut_bits_packed(
                 w,
                 h,
-                &repair_auto.prefer_cut_h,
-                &repair_auto.prefer_cut_v,
+                repair_auto.prefer_cut_h(),
+                repair_auto.prefer_cut_v(),
                 &linear_bits,
             );
             let graph_cut = g.calculate_cut_bits(&linear_bits);
@@ -378,13 +378,13 @@ fn bitpacked_torus_cert_and_seam_projection_match_bfs_and_graph_cut() {
     for seed in 1u64..=128 {
         let g = random_rect_torus_graph(17, 19, 500 + seed);
         let (dec, repair) = certify_torus_graph(&g, 1, seed, true).unwrap().unwrap();
-        let idx = (usize::from(repair.winding[0])) | (usize::from(repair.winding[1]) << 1);
+        let idx = (usize::from(repair.winding()[0])) | (usize::from(repair.winding()[1]) << 1);
         seen_windings[idx] = true;
         let linear = project_mwpm_seam_spins(&repair, 5, 11);
         let bfs = reference_bfs_seam_spins(&repair, 5, 11);
         assert_eq!(linear, bfs);
         assert_eq!(
-            cut_bits_packed(17, 19, &repair.prefer_cut_h, &repair.prefer_cut_v, &linear),
+            cut_bits_packed(17, 19, repair.prefer_cut_h(), repair.prefer_cut_v(), &linear),
             g.calculate_cut_bits(&linear)
         );
         if dec.has_direct_witness {
@@ -512,7 +512,7 @@ fn bit_torus_and_graph_torus_cert_agree_on_non_multiple_of_64_shapes() {
         let bt_res = torus.certify_kw(6, 1, true).unwrap();
         assert_eq!(bt_res.odd_faces, dec.odd_faces);
         assert_eq!(bt_res.upper_bound_u, dec.upper_bound);
-        assert_eq!(bt_res.winding, repair.winding);
+        assert_eq!(bt_res.winding, repair.winding());
         assert_eq!(bt_res.certified_direct, dec.has_direct_witness);
         assert_eq!(bt_res.witness_cut, g.calculate_cut_bits(&bt_res.spins));
         assert!(bt_res.dual_cert_bytes.is_some());
