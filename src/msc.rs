@@ -4,6 +4,7 @@ use rayon::prelude::*;
 use std::collections::VecDeque;
 
 pub const MSC_PAR_CHUNKS: usize = 32;
+const MSC_PACK_WORD_CHUNK_MIN: usize = 64;
 const MSC_RARE_P_CUTOFF: f64 = 0.02;
 
 #[derive(Debug, Clone)]
@@ -71,6 +72,282 @@ enum MscStorage {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MscPackChunk {
+    w_lo: usize,
+    w_hi: usize,
+    e_base: usize,
+    e_count: usize,
+    o_base: usize,
+    o_count: usize,
+}
+
+fn compute_pack_chunks(
+    orig_to_sub: &[u32],
+    num_nodes: usize,
+    even_len: usize,
+    odd_len: usize,
+) -> Vec<MscPackChunk> {
+    if num_nodes == 0 {
+        return Vec::new();
+    }
+    let effective_words = num_nodes.div_ceil(64);
+    if effective_words < MSC_PACK_WORD_CHUNK_MIN * 2 {
+        return Vec::new();
+    }
+    let word_chunk = effective_words
+        .div_ceil(MSC_PAR_CHUNKS)
+        .max(MSC_PACK_WORD_CHUNK_MIN);
+    let node_chunk = word_chunk << 6;
+    let e_counts: Vec<usize> = if num_nodes >= (1 << 18) {
+        orig_to_sub
+            .par_chunks(node_chunk)
+            .map(|chunk| chunk.iter().filter(|&&e| (e & SIGN_BIT_U32) == 0).count())
+            .collect()
+    } else {
+        orig_to_sub
+            .chunks(node_chunk)
+            .map(|chunk| chunk.iter().filter(|&&e| (e & SIGN_BIT_U32) == 0).count())
+            .collect()
+    };
+    let num_tasks = effective_words.div_ceil(word_chunk);
+    debug_assert_eq!(e_counts.len(), num_tasks);
+    let mut chunks = Vec::with_capacity(num_tasks);
+    let mut e_base = 0usize;
+    let mut o_base = 0usize;
+    for (t, &e_count) in e_counts.iter().enumerate() {
+        let w_lo = t * word_chunk;
+        let w_hi = (w_lo + word_chunk).min(effective_words);
+        let u_lo = w_lo << 6;
+        let u_hi = (w_hi << 6).min(num_nodes);
+        let o_count = (u_hi - u_lo) - e_count;
+        chunks.push(MscPackChunk {
+            w_lo,
+            w_hi,
+            e_base,
+            e_count,
+            o_base,
+            o_count,
+        });
+        e_base += e_count;
+        o_base += o_count;
+    }
+    debug_assert_eq!(e_base, even_len);
+    debug_assert_eq!(o_base, odd_len);
+    chunks
+}
+
+fn validate_msc_graph_shape(graph: &Graph) -> Result<usize, String> {
+    if graph.has_fields() {
+        return Err(
+            "metropolis-msc 64-way bit-parallel fast path requires zero linear fields".to_string(),
+        );
+    }
+    let n = graph.num_nodes();
+    if n == 0 {
+        return Err("metropolis-msc requires a non-empty graph".to_string());
+    }
+    if !graph.is_unit_weight_4_regular() {
+        return Err("metropolis-msc requires a bipartite 4-regular +-1 graph".to_string());
+    }
+    match graph.adj() {
+        Adjacency::UnitDeg4(adj4) => {
+            if adj4.len() != n {
+                return Err(
+                    "metropolis-msc requires a bipartite 4-regular +-1 graph".to_string(),
+                );
+            }
+        }
+        Adjacency::Csr {
+            offsets,
+            nbr_idx,
+            nbr_w,
+        } => {
+            if offsets.len() != n + 1
+                || nbr_idx.len() != nbr_w.len()
+                || offsets[n] as usize != nbr_idx.len()
+            {
+                return Err(
+                    "metropolis-msc requires a bipartite 4-regular +-1 graph".to_string(),
+                );
+            }
+            for u in 0..n {
+                let lo = offsets[u] as usize;
+                let hi = offsets[u + 1] as usize;
+                if hi.checked_sub(lo) != Some(4) {
+                    return Err(
+                        "metropolis-msc requires a bipartite 4-regular +-1 graph".to_string(),
+                    );
+                }
+                for &w in &nbr_w[lo..hi] {
+                    if w != 1 && w != -1 {
+                        return Err(
+                            "metropolis-msc requires a bipartite 4-regular +-1 graph".to_string(),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    Ok(n)
+}
+
+fn build_msc_storage(
+    graph: &Graph,
+    orig_to_sub: &[u32],
+    even_len: usize,
+    odd_len: usize,
+) -> Result<MscStorage, String> {
+    let n = orig_to_sub.len();
+    let non_bip_err =
+        "graph is non-bipartite; metropolis-msc requires a bipartite 4-regular +-1 graph";
+    if even_len <= (u16::MAX as usize) + 1 && odd_len <= (u16::MAX as usize) + 1 {
+        let mut even_nbrs = Vec::with_capacity(even_len);
+        let mut odd_nbrs = Vec::with_capacity(odd_len);
+        match graph.adj() {
+            Adjacency::UnitDeg4(adj4) => {
+                for (u, &entries) in adj4.iter().enumerate() {
+                    let u_sign = orig_to_sub[u] & SIGN_BIT_U32;
+                    let mut nbr = [0u16; 4];
+                    let mut sign = [0i8; 4];
+                    for k in 0..4 {
+                        let v = (entries[k] & INDEX_MASK_U32) as usize;
+                        if v >= n {
+                            return Err(non_bip_err.to_string());
+                        }
+                        let sub_v = orig_to_sub[v];
+                        if (sub_v & SIGN_BIT_U32) == u_sign {
+                            return Err(non_bip_err.to_string());
+                        }
+                        nbr[k] = (sub_v & INDEX_MASK_U32) as u16;
+                        sign[k] = if (entries[k] & SIGN_BIT_U32) != 0 {
+                            -1i8
+                        } else {
+                            0i8
+                        };
+                    }
+                    let node = MscNode4U16 { nbr, sign };
+                    if u_sign == 0 {
+                        debug_assert_eq!(even_nbrs.len(), (orig_to_sub[u] & INDEX_MASK_U32) as usize);
+                        even_nbrs.push(node);
+                    } else {
+                        debug_assert_eq!(odd_nbrs.len(), (orig_to_sub[u] & INDEX_MASK_U32) as usize);
+                        odd_nbrs.push(node);
+                    }
+                }
+            }
+            Adjacency::Csr {
+                offsets,
+                nbr_idx,
+                nbr_w,
+            } => {
+                for u in 0..n {
+                    let u_sign = orig_to_sub[u] & SIGN_BIT_U32;
+                    let lo = offsets[u] as usize;
+                    let mut nbr = [0u16; 4];
+                    let mut sign = [0i8; 4];
+                    for k in 0..4 {
+                        let v = nbr_idx[lo + k] as usize;
+                        if v >= n {
+                            return Err(non_bip_err.to_string());
+                        }
+                        let sub_v = orig_to_sub[v];
+                        if (sub_v & SIGN_BIT_U32) == u_sign {
+                            return Err(non_bip_err.to_string());
+                        }
+                        nbr[k] = (sub_v & INDEX_MASK_U32) as u16;
+                        sign[k] = if nbr_w[lo + k] < 0 { -1i8 } else { 0i8 };
+                    }
+                    let node = MscNode4U16 { nbr, sign };
+                    if u_sign == 0 {
+                        debug_assert_eq!(even_nbrs.len(), (orig_to_sub[u] & INDEX_MASK_U32) as usize);
+                        even_nbrs.push(node);
+                    } else {
+                        debug_assert_eq!(odd_nbrs.len(), (orig_to_sub[u] & INDEX_MASK_U32) as usize);
+                        odd_nbrs.push(node);
+                    }
+                }
+            }
+        }
+        Ok(MscStorage::Deg4U16 {
+            even_nbrs,
+            odd_nbrs,
+        })
+    } else {
+        let mut even_nbrs = Vec::with_capacity(even_len);
+        let mut odd_nbrs = Vec::with_capacity(odd_len);
+        match graph.adj() {
+            Adjacency::UnitDeg4(adj4) => {
+                for (u, &entries) in adj4.iter().enumerate() {
+                    let u_sign = orig_to_sub[u] & SIGN_BIT_U32;
+                    let mut nbr = [0u32; 4];
+                    let mut sign = [0i8; 4];
+                    for k in 0..4 {
+                        let v = (entries[k] & INDEX_MASK_U32) as usize;
+                        if v >= n {
+                            return Err(non_bip_err.to_string());
+                        }
+                        let sub_v = orig_to_sub[v];
+                        if (sub_v & SIGN_BIT_U32) == u_sign {
+                            return Err(non_bip_err.to_string());
+                        }
+                        nbr[k] = sub_v & INDEX_MASK_U32;
+                        sign[k] = if (entries[k] & SIGN_BIT_U32) != 0 {
+                            -1i8
+                        } else {
+                            0i8
+                        };
+                    }
+                    let node = MscNode4U32 { nbr, sign };
+                    if u_sign == 0 {
+                        debug_assert_eq!(even_nbrs.len(), (orig_to_sub[u] & INDEX_MASK_U32) as usize);
+                        even_nbrs.push(node);
+                    } else {
+                        debug_assert_eq!(odd_nbrs.len(), (orig_to_sub[u] & INDEX_MASK_U32) as usize);
+                        odd_nbrs.push(node);
+                    }
+                }
+            }
+            Adjacency::Csr {
+                offsets,
+                nbr_idx,
+                nbr_w,
+            } => {
+                for u in 0..n {
+                    let u_sign = orig_to_sub[u] & SIGN_BIT_U32;
+                    let lo = offsets[u] as usize;
+                    let mut nbr = [0u32; 4];
+                    let mut sign = [0i8; 4];
+                    for k in 0..4 {
+                        let v = nbr_idx[lo + k] as usize;
+                        if v >= n {
+                            return Err(non_bip_err.to_string());
+                        }
+                        let sub_v = orig_to_sub[v];
+                        if (sub_v & SIGN_BIT_U32) == u_sign {
+                            return Err(non_bip_err.to_string());
+                        }
+                        nbr[k] = sub_v & INDEX_MASK_U32;
+                        sign[k] = if nbr_w[lo + k] < 0 { -1i8 } else { 0i8 };
+                    }
+                    let node = MscNode4U32 { nbr, sign };
+                    if u_sign == 0 {
+                        debug_assert_eq!(even_nbrs.len(), (orig_to_sub[u] & INDEX_MASK_U32) as usize);
+                        even_nbrs.push(node);
+                    } else {
+                        debug_assert_eq!(odd_nbrs.len(), (orig_to_sub[u] & INDEX_MASK_U32) as usize);
+                        odd_nbrs.push(node);
+                    }
+                }
+            }
+        }
+        Ok(MscStorage::Deg4U32 {
+            even_nbrs,
+            odd_nbrs,
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct MscBipartiteGraph {
     graph_id: u64,
@@ -78,36 +355,18 @@ pub struct MscBipartiteGraph {
     even_len: usize,
     odd_len: usize,
     orig_to_sub: Vec<u32>,
+    pack_chunks: Vec<MscPackChunk>,
     storage: MscStorage,
 }
 
 impl MscBipartiteGraph {
     pub fn try_from_graph(graph: &Graph) -> Result<Self, String> {
-        if graph.has_fields() {
-            return Err(
-                "metropolis-msc 64-way bit-parallel fast path requires zero linear fields"
-                    .to_string(),
-            );
-        }
-        let n = graph.num_nodes();
-        if n == 0 {
-            return Err("metropolis-msc requires a non-empty graph".to_string());
-        }
-        if !graph.is_unit_weight_4_regular() {
-            return Err(
-                "metropolis-msc requires a bipartite 4-regular +-1 graph".to_string(),
-            );
-        }
+        let n = validate_msc_graph_shape(graph)?;
 
         let mut color = vec![-1i8; n];
         let mut queue = VecDeque::new();
         match graph.adj() {
             Adjacency::UnitDeg4(adj4) => {
-                if adj4.len() != n {
-                    return Err(
-                        "metropolis-msc requires a bipartite 4-regular +-1 graph".to_string(),
-                    );
-                }
                 for start in 0..n {
                     if color[start] != -1 {
                         continue;
@@ -134,32 +393,8 @@ impl MscBipartiteGraph {
             Adjacency::Csr {
                 offsets,
                 nbr_idx,
-                nbr_w,
+                ..
             } => {
-                if offsets.len() != n + 1
-                    || nbr_idx.len() != nbr_w.len()
-                    || offsets[n] as usize != nbr_idx.len()
-                {
-                    return Err(
-                        "metropolis-msc requires a bipartite 4-regular +-1 graph".to_string(),
-                    );
-                }
-                for u in 0..n {
-                    let lo = offsets[u] as usize;
-                    let hi = offsets[u + 1] as usize;
-                    if hi - lo != 4 {
-                        return Err(
-                            "metropolis-msc requires a bipartite 4-regular +-1 graph".to_string(),
-                        );
-                    }
-                    for &w in &nbr_w[lo..hi] {
-                        if w != 1 && w != -1 {
-                            return Err(
-                                "metropolis-msc requires a bipartite 4-regular +-1 graph".to_string(),
-                            );
-                        }
-                    }
-                }
                 for start in 0..n {
                     if color[start] != -1 {
                         continue;
@@ -186,6 +421,7 @@ impl MscBipartiteGraph {
                 }
             }
         }
+        drop(queue);
 
         let mut orig_to_sub = vec![0u32; n];
         let mut even_len = 0usize;
@@ -199,120 +435,10 @@ impl MscBipartiteGraph {
                 odd_len += 1;
             }
         }
+        drop(color);
 
-        let storage = if even_len <= (u16::MAX as usize) + 1 && odd_len <= (u16::MAX as usize) + 1 {
-            let mut even_nbrs = Vec::with_capacity(even_len);
-            let mut odd_nbrs = Vec::with_capacity(odd_len);
-            match graph.adj() {
-                Adjacency::UnitDeg4(adj4) => {
-                    for (u, &entries) in adj4.iter().enumerate() {
-                        let mut nbr = [0u16; 4];
-                        let mut sign = [0i8; 4];
-                        for k in 0..4 {
-                            let v = (entries[k] & INDEX_MASK_U32) as usize;
-                            let sub_v = orig_to_sub[v];
-                            debug_assert_ne!(color[u], (sub_v >> 31) as i8);
-                            nbr[k] = (sub_v & INDEX_MASK_U32) as u16;
-                            sign[k] = if (entries[k] & SIGN_BIT_U32) != 0 {
-                                -1i8
-                            } else {
-                                0i8
-                            };
-                        }
-                        let node = MscNode4U16 { nbr, sign };
-                        if color[u] == 0 {
-                            even_nbrs.push(node);
-                        } else {
-                            odd_nbrs.push(node);
-                        }
-                    }
-                }
-                Adjacency::Csr {
-                    offsets,
-                    nbr_idx,
-                    nbr_w,
-                } => {
-                    for u in 0..n {
-                        let lo = offsets[u] as usize;
-                        let mut nbr = [0u16; 4];
-                        let mut sign = [0i8; 4];
-                        for k in 0..4 {
-                            let v = nbr_idx[lo + k] as usize;
-                            let sub_v = orig_to_sub[v];
-                            debug_assert_ne!(color[u], (sub_v >> 31) as i8);
-                            nbr[k] = (sub_v & INDEX_MASK_U32) as u16;
-                            sign[k] = if nbr_w[lo + k] < 0 { -1i8 } else { 0i8 };
-                        }
-                        let node = MscNode4U16 { nbr, sign };
-                        if color[u] == 0 {
-                            even_nbrs.push(node);
-                        } else {
-                            odd_nbrs.push(node);
-                        }
-                    }
-                }
-            }
-            MscStorage::Deg4U16 {
-                even_nbrs,
-                odd_nbrs,
-            }
-        } else {
-            let mut even_nbrs = Vec::with_capacity(even_len);
-            let mut odd_nbrs = Vec::with_capacity(odd_len);
-            match graph.adj() {
-                Adjacency::UnitDeg4(adj4) => {
-                    for (u, &entries) in adj4.iter().enumerate() {
-                        let mut nbr = [0u32; 4];
-                        let mut sign = [0i8; 4];
-                        for k in 0..4 {
-                            let v = (entries[k] & INDEX_MASK_U32) as usize;
-                            let sub_v = orig_to_sub[v];
-                            debug_assert_ne!(color[u], (sub_v >> 31) as i8);
-                            nbr[k] = sub_v & INDEX_MASK_U32;
-                            sign[k] = if (entries[k] & SIGN_BIT_U32) != 0 {
-                                -1i8
-                            } else {
-                                0i8
-                            };
-                        }
-                        let node = MscNode4U32 { nbr, sign };
-                        if color[u] == 0 {
-                            even_nbrs.push(node);
-                        } else {
-                            odd_nbrs.push(node);
-                        }
-                    }
-                }
-                Adjacency::Csr {
-                    offsets,
-                    nbr_idx,
-                    nbr_w,
-                } => {
-                    for u in 0..n {
-                        let lo = offsets[u] as usize;
-                        let mut nbr = [0u32; 4];
-                        let mut sign = [0i8; 4];
-                        for k in 0..4 {
-                            let v = nbr_idx[lo + k] as usize;
-                            let sub_v = orig_to_sub[v];
-                            debug_assert_ne!(color[u], (sub_v >> 31) as i8);
-                            nbr[k] = sub_v & INDEX_MASK_U32;
-                            sign[k] = if nbr_w[lo + k] < 0 { -1i8 } else { 0i8 };
-                        }
-                        let node = MscNode4U32 { nbr, sign };
-                        if color[u] == 0 {
-                            even_nbrs.push(node);
-                        } else {
-                            odd_nbrs.push(node);
-                        }
-                    }
-                }
-            }
-            MscStorage::Deg4U32 {
-                even_nbrs,
-                odd_nbrs,
-            }
-        };
+        let storage = build_msc_storage(graph, &orig_to_sub, even_len, odd_len)?;
+        let pack_chunks = compute_pack_chunks(&orig_to_sub, n, even_len, odd_len);
 
         Ok(Self {
             graph_id: graph.graph_id(),
@@ -320,8 +446,97 @@ impl MscBipartiteGraph {
             even_len,
             odd_len,
             orig_to_sub,
+            pack_chunks,
             storage,
         })
+    }
+
+    pub fn try_from_graph_with_coloring(
+        graph: &Graph,
+        coloring: &VertexColoring,
+    ) -> Result<Self, String> {
+        let n = validate_msc_graph_shape(graph)?;
+        if coloring.graph_id() != graph.graph_id() {
+            return Err(format!(
+                "coloring graph_id {} does not match graph graph_id {}",
+                coloring.graph_id(),
+                graph.graph_id()
+            ));
+        }
+        if coloring.num_nodes() != n {
+            return Err(format!(
+                "coloring num_nodes {} does not match graph num_nodes {}",
+                coloring.num_nodes(),
+                n
+            ));
+        }
+        if !coloring.is_bipartite() {
+            return Err(
+                "graph is non-bipartite; metropolis-msc requires a bipartite 4-regular +-1 graph"
+                    .to_string(),
+            );
+        }
+        let classes = coloring.colors();
+        if classes.len() != 2 {
+            return Err(
+                "graph is non-bipartite; metropolis-msc requires a bipartite 4-regular +-1 graph"
+                    .to_string(),
+            );
+        }
+        let even_nodes = &classes[0];
+        let odd_nodes = &classes[1];
+        let even_len = even_nodes.len();
+        let odd_len = odd_nodes.len();
+        if even_len.saturating_add(odd_len) != n
+            || even_len > INDEX_MASK_U32 as usize
+            || odd_len > INDEX_MASK_U32 as usize
+        {
+            return Err(
+                "invalid bipartite vertex coloring for metropolis-msc".to_string(),
+            );
+        }
+
+        let mut orig_to_sub = vec![u32::MAX; n];
+        let mut prev_u: Option<usize> = None;
+        for (local, &u_u32) in even_nodes.iter().enumerate() {
+            let u = u_u32 as usize;
+            if u >= n || prev_u.is_some_and(|p| u <= p) || orig_to_sub[u] != u32::MAX {
+                return Err(
+                    "invalid bipartite vertex coloring for metropolis-msc".to_string(),
+                );
+            }
+            orig_to_sub[u] = local as u32;
+            prev_u = Some(u);
+        }
+        prev_u = None;
+        for (local, &u_u32) in odd_nodes.iter().enumerate() {
+            let u = u_u32 as usize;
+            if u >= n || prev_u.is_some_and(|p| u <= p) || orig_to_sub[u] != u32::MAX {
+                return Err(
+                    "invalid bipartite vertex coloring for metropolis-msc".to_string(),
+                );
+            }
+            orig_to_sub[u] = (local as u32) | SIGN_BIT_U32;
+            prev_u = Some(u);
+        }
+
+        let storage = build_msc_storage(graph, &orig_to_sub, even_len, odd_len)?;
+        let pack_chunks = compute_pack_chunks(&orig_to_sub, n, even_len, odd_len);
+
+        Ok(Self {
+            graph_id: graph.graph_id(),
+            num_nodes: n,
+            even_len,
+            odd_len,
+            orig_to_sub,
+            pack_chunks,
+            storage,
+        })
+    }
+
+    #[inline]
+    pub fn pack_chunk_count(&self) -> usize {
+        self.pack_chunks.len()
     }
 
     #[inline]
@@ -395,7 +610,7 @@ impl MscBipartiteGraph {
                     for i in 0..n {
                         let lo = offsets[i] as usize;
                         let hi = offsets[i + 1] as usize;
-                        if hi - lo != 4 {
+                        if hi.checked_sub(lo) != Some(4) {
                             return delta_cut;
                         }
                         let si = (bits[i >> 6] >> (i & 63)) & 1;
@@ -917,10 +1132,9 @@ impl MscBatchState {
         if n == 0 || num_words == 0 {
             return;
         }
-        const WORD_CHUNK: usize = 64;
         let effective_words = n.div_ceil(64);
         assert!(num_words >= effective_words);
-        if !parallel || effective_words < WORD_CHUNK * 2 {
+        if !parallel || graph.pack_chunks.is_empty() {
             for w in 0..effective_words {
                 let mut buf = [0u64; 64];
                 for (b, rep) in replicas.iter().take(active).enumerate() {
@@ -943,55 +1157,30 @@ impl MscBatchState {
         }
 
         struct PackTask<'a> {
-            w_lo: usize,
-            w_hi: usize,
-            e_base: usize,
-            o_base: usize,
+            chunk: MscPackChunk,
             even_slice: &'a mut [u64],
             odd_slice: &'a mut [u64],
         }
 
-        let word_chunk = effective_words.div_ceil(MSC_PAR_CHUNKS).max(WORD_CHUNK);
-        let node_chunk = word_chunk << 6;
-        let e_counts: Vec<usize> = graph
-            .orig_to_sub
-            .par_chunks(node_chunk)
-            .map(|chunk| chunk.iter().filter(|&&e| (e & SIGN_BIT_U32) == 0).count())
-            .collect();
-        let num_tasks = effective_words.div_ceil(word_chunk);
-        assert_eq!(e_counts.len(), num_tasks);
-        let mut tasks: Vec<PackTask<'_>> = Vec::with_capacity(num_tasks);
+        let mut tasks: Vec<PackTask<'_>> = Vec::with_capacity(graph.pack_chunks.len());
         let mut even_rem = self.even_spins.as_mut_slice();
         let mut odd_rem = self.odd_spins.as_mut_slice();
-        let mut e_base = 0usize;
-        let mut o_base = 0usize;
-
-        for (t, &e_count) in e_counts.iter().enumerate() {
-            let w_lo = t * word_chunk;
-            let w_hi = (w_lo + word_chunk).min(effective_words);
-            let u_lo = w_lo << 6;
-            let u_hi = (w_hi << 6).min(n);
-            let o_count = (u_hi - u_lo) - e_count;
-            let (even_slice, next_even) = even_rem.split_at_mut(e_count);
-            let (odd_slice, next_odd) = odd_rem.split_at_mut(o_count);
+        for &chunk in &graph.pack_chunks {
+            let (even_slice, next_even) = even_rem.split_at_mut(chunk.e_count);
+            let (odd_slice, next_odd) = odd_rem.split_at_mut(chunk.o_count);
             even_rem = next_even;
             odd_rem = next_odd;
             tasks.push(PackTask {
-                w_lo,
-                w_hi,
-                e_base,
-                o_base,
+                chunk,
                 even_slice,
                 odd_slice,
             });
-            e_base += e_count;
-            o_base += o_count;
         }
         debug_assert!(even_rem.is_empty());
         debug_assert!(odd_rem.is_empty());
 
         tasks.par_iter_mut().for_each(|task| {
-            for w in task.w_lo..task.w_hi {
+            for w in task.chunk.w_lo..task.chunk.w_hi {
                 let mut buf = [0u64; 64];
                 for (b, rep) in replicas.iter().take(active).enumerate() {
                     buf[b] = rep.bits[w];
@@ -1003,13 +1192,225 @@ impl MscBatchState {
                     let entry = graph.orig_to_sub[base + lane];
                     let local = (entry & INDEX_MASK_U32) as usize;
                     if (entry & SIGN_BIT_U32) == 0 {
-                        task.even_slice[local - task.e_base] = word;
+                        task.even_slice[local - task.chunk.e_base] = word;
                     } else {
-                        task.odd_slice[local - task.o_base] = word;
+                        task.odd_slice[local - task.chunk.o_base] = word;
                     }
                 }
             }
         });
+    }
+
+    pub fn pack_random_lanes(
+        &mut self,
+        graph: &MscBipartiteGraph,
+        seed: u64,
+        lane_base: usize,
+        active: usize,
+        rng_lane_mask: u64,
+        last_mask: u64,
+    ) {
+        let active = active.min(64);
+        let n = graph.num_nodes;
+        assert_eq!(self.even_spins.len(), graph.even_len);
+        assert_eq!(self.odd_spins.len(), graph.odd_len);
+        if n == 0 || active == 0 || rng_lane_mask == 0 {
+            return;
+        }
+        let effective_words = n.div_ceil(64);
+        let mut active_lanes = [0usize; 64];
+        let mut active_rng_mask = 0u64;
+        let mut num_rng = 0usize;
+        for lane in 0..active {
+            if ((rng_lane_mask >> lane) & 1) != 0 {
+                active_lanes[num_rng] = lane;
+                active_rng_mask |= 1u64 << lane;
+                num_rng += 1;
+            }
+        }
+        if num_rng == 0 {
+            return;
+        }
+        let keep_mask = !active_rng_mask;
+        let mut rngs: [FastXoshiro256Pp; 64] = std::array::from_fn(|i| {
+            let lane = if i < num_rng { active_lanes[i] } else { 0 };
+            FastXoshiro256Pp::seed_from_u64(seed.wrapping_add((lane_base + lane) as u64))
+        });
+        let active_lanes = &active_lanes[..num_rng];
+        let rngs = &mut rngs[..num_rng];
+        let last_word = effective_words - 1;
+        for w in 0..effective_words {
+            let mut buf = [0u64; 64];
+            if w == last_word {
+                for (&lane, rng) in active_lanes.iter().zip(rngs.iter_mut()) {
+                    buf[lane] = rng.next_u64() & last_mask;
+                }
+            } else {
+                for (&lane, rng) in active_lanes.iter().zip(rngs.iter_mut()) {
+                    buf[lane] = rng.next_u64();
+                }
+            }
+            transpose64x64(&mut buf);
+            let base = w << 6;
+            let count = (n - base).min(64);
+            for (bit_pos, &word) in buf.iter().take(count).enumerate() {
+                let entry = graph.orig_to_sub[base + bit_pos];
+                let local = (entry & INDEX_MASK_U32) as usize;
+                if (entry & SIGN_BIT_U32) == 0 {
+                    self.even_spins[local] =
+                        (self.even_spins[local] & keep_mask) | (word & active_rng_mask);
+                } else {
+                    self.odd_spins[local] =
+                        (self.odd_spins[local] & keep_mask) | (word & active_rng_mask);
+                }
+            }
+        }
+    }
+
+    pub fn pack_single_lane_par(
+        &mut self,
+        graph: &MscBipartiteGraph,
+        lane: usize,
+        bits: &[u64],
+        parallel: bool,
+    ) {
+        assert!(lane < 64);
+        let n = graph.num_nodes;
+        assert_eq!(self.even_spins.len(), graph.even_len);
+        assert_eq!(self.odd_spins.len(), graph.odd_len);
+        let effective_words = n.div_ceil(64);
+        assert!(bits.len() >= effective_words);
+        if n == 0 || effective_words == 0 {
+            return;
+        }
+        let inv_mask = !(1u64 << lane);
+        if !parallel || graph.pack_chunks.is_empty() {
+            for (u, &entry) in graph.orig_to_sub.iter().enumerate() {
+                let local = (entry & INDEX_MASK_U32) as usize;
+                let bit = (bits[u >> 6] >> (u & 63)) & 1;
+                if (entry & SIGN_BIT_U32) == 0 {
+                    self.even_spins[local] = (self.even_spins[local] & inv_mask) | (bit << lane);
+                } else {
+                    self.odd_spins[local] = (self.odd_spins[local] & inv_mask) | (bit << lane);
+                }
+            }
+            return;
+        }
+
+        struct LanePackTask<'a> {
+            chunk: MscPackChunk,
+            even_slice: &'a mut [u64],
+            odd_slice: &'a mut [u64],
+        }
+
+        let mut tasks = Vec::with_capacity(graph.pack_chunks.len());
+        let mut even_rem = self.even_spins.as_mut_slice();
+        let mut odd_rem = self.odd_spins.as_mut_slice();
+        for &chunk in &graph.pack_chunks {
+            let (even_slice, next_even) = even_rem.split_at_mut(chunk.e_count);
+            let (odd_slice, next_odd) = odd_rem.split_at_mut(chunk.o_count);
+            even_rem = next_even;
+            odd_rem = next_odd;
+            tasks.push(LanePackTask {
+                chunk,
+                even_slice,
+                odd_slice,
+            });
+        }
+        debug_assert!(even_rem.is_empty());
+        debug_assert!(odd_rem.is_empty());
+
+        tasks.par_iter_mut().for_each(|task| {
+            let u_lo = task.chunk.w_lo << 6;
+            let u_hi = (task.chunk.w_hi << 6).min(n);
+            for (off, &entry) in graph.orig_to_sub[u_lo..u_hi].iter().enumerate() {
+                let u = u_lo + off;
+                let local = (entry & INDEX_MASK_U32) as usize;
+                let bit = (bits[u >> 6] >> (u & 63)) & 1;
+                if (entry & SIGN_BIT_U32) == 0 {
+                    let slot = &mut task.even_slice[local - task.chunk.e_base];
+                    *slot = (*slot & inv_mask) | (bit << lane);
+                } else {
+                    let slot = &mut task.odd_slice[local - task.chunk.o_base];
+                    *slot = (*slot & inv_mask) | (bit << lane);
+                }
+            }
+        });
+    }
+
+    pub fn unpack_lane_into(
+        &self,
+        graph: &MscBipartiteGraph,
+        lane: usize,
+        out_bits: &mut [u64],
+        parallel: bool,
+    ) {
+        assert!(lane < 64);
+        let n = graph.num_nodes;
+        assert_eq!(self.even_spins.len(), graph.even_len);
+        assert_eq!(self.odd_spins.len(), graph.odd_len);
+        let effective_words = n.div_ceil(64);
+        assert!(out_bits.len() >= effective_words);
+        if n == 0 {
+            for w in out_bits {
+                *w = 0;
+            }
+            return;
+        }
+        let last_mask = if n & 63 == 0 {
+            u64::MAX
+        } else {
+            (1u64 << (n & 63)) - 1
+        };
+        if !parallel || effective_words < MSC_PACK_WORD_CHUNK_MIN * 2 {
+            for (w, slot) in out_bits[..effective_words].iter_mut().enumerate() {
+                let base = w << 6;
+                let count = (n - base).min(64);
+                let mut word = 0u64;
+                for (bit_pos, &entry) in graph.orig_to_sub[base..base + count].iter().enumerate() {
+                    let local = (entry & INDEX_MASK_U32) as usize;
+                    let spin = if (entry & SIGN_BIT_U32) == 0 {
+                        self.even_spins[local]
+                    } else {
+                        self.odd_spins[local]
+                    };
+                    word |= ((spin >> lane) & 1) << bit_pos;
+                }
+                *slot = word;
+            }
+        } else {
+            let word_chunk = effective_words
+                .div_ceil(MSC_PAR_CHUNKS)
+                .max(MSC_PACK_WORD_CHUNK_MIN);
+            out_bits[..effective_words]
+                .par_chunks_mut(word_chunk)
+                .enumerate()
+                .for_each(|(t, out_chunk)| {
+                    let w_lo = t * word_chunk;
+                    for (offset, slot) in out_chunk.iter_mut().enumerate() {
+                        let w = w_lo + offset;
+                        let base = w << 6;
+                        let count = (n - base).min(64);
+                        let mut word = 0u64;
+                        for (bit_pos, &entry) in
+                            graph.orig_to_sub[base..base + count].iter().enumerate()
+                        {
+                            let local = (entry & INDEX_MASK_U32) as usize;
+                            let spin = if (entry & SIGN_BIT_U32) == 0 {
+                                self.even_spins[local]
+                            } else {
+                                self.odd_spins[local]
+                            };
+                            word |= ((spin >> lane) & 1) << bit_pos;
+                        }
+                        *slot = word;
+                    }
+                });
+        }
+        out_bits[effective_words - 1] &= last_mask;
+        for w in &mut out_bits[effective_words..] {
+            *w = 0;
+        }
     }
 
     pub fn unpack_to_replicas(
@@ -1117,6 +1518,11 @@ impl MscBatchState {
         assert_eq!(self.odd_spins.len(), graph.odd_len);
         let chunk_len = even_len.div_ceil(MSC_PAR_CHUNKS).max(1);
         let odd_spins = &self.odd_spins;
+        let add_in_place = |dst: &mut [i64; 64], src: &[i64; 64]| {
+            for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                *d += s;
+            }
+        };
 
         match &graph.storage {
             MscStorage::Deg4U16 { even_nbrs, .. } => {
@@ -1137,26 +1543,37 @@ impl MscBatchState {
                     decode_bit_slice_cuts(&pos_acc, &neg_acc)
                 };
 
-                let partials: Vec<[i64; 64]> = if parallel && even_len >= 512 {
+                if parallel && even_len >= 512 {
                     self.even_spins
                         .par_chunks(chunk_len)
                         .zip(even_nbrs.par_chunks(chunk_len))
-                        .map(eval_chunk)
-                        .collect()
+                        .fold(
+                            || [0i64; 64],
+                            |mut acc, pair| {
+                                let part = eval_chunk(pair);
+                                add_in_place(&mut acc, &part);
+                                acc
+                            },
+                        )
+                        .reduce(
+                            || [0i64; 64],
+                            |mut a, b| {
+                                add_in_place(&mut a, &b);
+                                a
+                            },
+                        )
                 } else {
-                    self.even_spins
+                    let mut total = [0i64; 64];
+                    for pair in self
+                        .even_spins
                         .chunks(chunk_len)
                         .zip(even_nbrs.chunks(chunk_len))
-                        .map(eval_chunk)
-                        .collect()
-                };
-                let mut total = [0i64; 64];
-                for part in partials {
-                    for b in 0..64 {
-                        total[b] += part[b];
+                    {
+                        let part = eval_chunk(pair);
+                        add_in_place(&mut total, &part);
                     }
+                    total
                 }
-                total
             }
             MscStorage::Deg4U32 { even_nbrs, .. } => {
                 let eval_chunk = |(s_chunk, n_chunk): (&[u64], &[MscNode4U32])| -> [i64; 64] {
@@ -1176,26 +1593,37 @@ impl MscBatchState {
                     decode_bit_slice_cuts(&pos_acc, &neg_acc)
                 };
 
-                let partials: Vec<[i64; 64]> = if parallel && even_len >= 512 {
+                if parallel && even_len >= 512 {
                     self.even_spins
                         .par_chunks(chunk_len)
                         .zip(even_nbrs.par_chunks(chunk_len))
-                        .map(eval_chunk)
-                        .collect()
+                        .fold(
+                            || [0i64; 64],
+                            |mut acc, pair| {
+                                let part = eval_chunk(pair);
+                                add_in_place(&mut acc, &part);
+                                acc
+                            },
+                        )
+                        .reduce(
+                            || [0i64; 64],
+                            |mut a, b| {
+                                add_in_place(&mut a, &b);
+                                a
+                            },
+                        )
                 } else {
-                    self.even_spins
+                    let mut total = [0i64; 64];
+                    for pair in self
+                        .even_spins
                         .chunks(chunk_len)
                         .zip(even_nbrs.chunks(chunk_len))
-                        .map(eval_chunk)
-                        .collect()
-                };
-                let mut total = [0i64; 64];
-                for part in partials {
-                    for b in 0..64 {
-                        total[b] += part[b];
+                    {
+                        let part = eval_chunk(pair);
+                        add_in_place(&mut total, &part);
                     }
+                    total
                 }
-                total
             }
         }
     }
@@ -2852,5 +3280,173 @@ mod tests {
         let ch_b = msc_quench_chunk_u32(&mut even_b, &even_u32, &odd);
         assert_eq!(ch_a, ch_b);
         assert_eq!(even_a, even_b);
+    }
+
+    fn assert_msc_graphs_identical(a: &MscBipartiteGraph, b: &MscBipartiteGraph) {
+        assert_eq!(a.graph_id, b.graph_id);
+        assert_eq!(a.num_nodes, b.num_nodes);
+        assert_eq!(a.even_len, b.even_len);
+        assert_eq!(a.odd_len, b.odd_len);
+        assert_eq!(a.orig_to_sub, b.orig_to_sub);
+        assert_eq!(a.pack_chunks, b.pack_chunks);
+        match (&a.storage, &b.storage) {
+            (
+                MscStorage::Deg4U16 {
+                    even_nbrs: ea,
+                    odd_nbrs: oa,
+                },
+                MscStorage::Deg4U16 {
+                    even_nbrs: eb,
+                    odd_nbrs: ob,
+                },
+            ) => {
+                assert_eq!(ea.len(), eb.len());
+                assert_eq!(oa.len(), ob.len());
+                for (x, y) in ea.iter().zip(eb.iter()) {
+                    assert_eq!(x.nbr, y.nbr);
+                    assert_eq!(x.sign, y.sign);
+                }
+                for (x, y) in oa.iter().zip(ob.iter()) {
+                    assert_eq!(x.nbr, y.nbr);
+                    assert_eq!(x.sign, y.sign);
+                }
+            }
+            (
+                MscStorage::Deg4U32 {
+                    even_nbrs: ea,
+                    odd_nbrs: oa,
+                },
+                MscStorage::Deg4U32 {
+                    even_nbrs: eb,
+                    odd_nbrs: ob,
+                },
+            ) => {
+                assert_eq!(ea.len(), eb.len());
+                assert_eq!(oa.len(), ob.len());
+                for (x, y) in ea.iter().zip(eb.iter()) {
+                    assert_eq!(x.nbr, y.nbr);
+                    assert_eq!(x.sign, y.sign);
+                }
+                for (x, y) in oa.iter().zip(ob.iter()) {
+                    assert_eq!(x.nbr, y.nbr);
+                    assert_eq!(x.sign, y.sign);
+                }
+            }
+            _ => panic!("MscStorage variant mismatch"),
+        }
+    }
+
+    #[test]
+    fn try_from_graph_with_coloring_matches_bfs_connected_and_disconnected() {
+        let (n1, edges1) = generate_torus_edges(TorusDim::D2, 8, 17).unwrap();
+        let g_deg4 = Graph::from_edges(n1, edges1.clone()).unwrap();
+        let g_csr = Graph::from_edges_csr(n1, edges1.clone()).unwrap();
+        let vc_deg4 = VertexColoring::compute(&g_deg4);
+        let vc_csr = VertexColoring::compute(&g_csr);
+        assert_msc_graphs_identical(
+            &MscBipartiteGraph::try_from_graph(&g_deg4).unwrap(),
+            &MscBipartiteGraph::try_from_graph_with_coloring(&g_deg4, &vc_deg4).unwrap(),
+        );
+        assert_msc_graphs_identical(
+            &MscBipartiteGraph::try_from_graph(&g_csr).unwrap(),
+            &MscBipartiteGraph::try_from_graph_with_coloring(&g_csr, &vc_csr).unwrap(),
+        );
+
+        let (n2, edges2) = generate_torus_edges(TorusDim::D2, 6, 31).unwrap();
+        let mut disc_edges = edges1;
+        for (u, v, w) in edges2 {
+            disc_edges.push((u + n1 as u32, v + n1 as u32, w));
+        }
+        let g_disc_deg4 = Graph::from_edges(n1 + n2, disc_edges.clone()).unwrap();
+        let g_disc_csr = Graph::from_edges_csr(n1 + n2, disc_edges).unwrap();
+        let vc_disc_deg4 = VertexColoring::compute(&g_disc_deg4);
+        let vc_disc_csr = VertexColoring::compute(&g_disc_csr);
+        assert_msc_graphs_identical(
+            &MscBipartiteGraph::try_from_graph(&g_disc_deg4).unwrap(),
+            &MscBipartiteGraph::try_from_graph_with_coloring(&g_disc_deg4, &vc_disc_deg4).unwrap(),
+        );
+        assert_msc_graphs_identical(
+            &MscBipartiteGraph::try_from_graph(&g_disc_csr).unwrap(),
+            &MscBipartiteGraph::try_from_graph_with_coloring(&g_disc_csr, &vc_disc_csr).unwrap(),
+        );
+
+        assert!(MscBipartiteGraph::try_from_graph_with_coloring(&g_deg4, &vc_csr).is_err());
+
+        let (n_odd, edges_odd) = generate_torus_edges(TorusDim::D2, 5, 13).unwrap();
+        let g_odd = Graph::from_edges(n_odd, edges_odd).unwrap();
+        let vc_odd = VertexColoring::compute(&g_odd);
+        assert!(!vc_odd.is_bipartite());
+        assert!(MscBipartiteGraph::try_from_graph_with_coloring(&g_odd, &vc_odd).is_err());
+    }
+
+    #[test]
+    fn pack_random_single_lane_and_unpack_lane_match_full_batch_par_and_seq() {
+        let (n, edges) = generate_torus_edges(TorusDim::D2, 96, 53).unwrap();
+        assert_eq!(n, 9216);
+        let g = Graph::from_edges(n, edges).unwrap();
+        let vc = VertexColoring::compute(&g);
+        let msc_g = MscBipartiteGraph::try_from_graph_with_coloring(&g, &vc).unwrap();
+        assert!(!msc_g.pack_chunks.is_empty());
+
+        let num_words = g.num_words();
+        let last_mask = g.last_word_mask();
+        let seed = 0x1234_5678_9ABC_DEF0_u64;
+        let r = 64usize;
+
+        let mut replicas: Vec<RgcxReplica<()>> = (0..r)
+            .map(|idx| {
+                let mut rng = FastXoshiro256Pp::seed_from_u64(seed.wrapping_add(idx as u64));
+                let mut bits = vec![0u64; num_words];
+                for w in &mut bits {
+                    *w = rng.next_u64();
+                }
+                if let Some(last) = bits.last_mut() {
+                    *last &= last_mask;
+                }
+                RgcxReplica::new(bits, i64::MIN, ())
+            })
+            .collect();
+
+        let mut rng_ov = FastXoshiro256Pp::seed_from_u64(0xCAFE_BABE);
+        let ov0: Vec<u64> = (0..num_words).map(|_| rng_ov.next_u64()).collect();
+        let ov7: Vec<u64> = (0..num_words).map(|_| rng_ov.next_u64()).collect();
+        let mut ov0_m = ov0.clone();
+        let mut ov7_m = ov7.clone();
+        *ov0_m.last_mut().unwrap() &= last_mask;
+        *ov7_m.last_mut().unwrap() &= last_mask;
+        replicas[0].bits = ov0_m.clone();
+        replicas[7].bits = ov7_m.clone();
+
+        for &par in &[false, true] {
+            let mut st_full = MscBatchState::new(&msc_g, 77);
+            st_full.pack_from_replicas_par(&msc_g, num_words, &replicas, par);
+
+            let mut st_dir = MscBatchState::new(&msc_g, 77);
+            let rng_mask = !((1u64 << 0) | (1u64 << 7));
+            st_dir.pack_random_lanes(&msc_g, seed, 0, r, rng_mask, last_mask);
+            st_dir.pack_single_lane_par(&msc_g, 0, &ov0_m, par);
+            st_dir.pack_single_lane_par(&msc_g, 7, &ov7_m, par);
+
+            assert_eq!(st_full.even_spins, st_dir.even_spins);
+            assert_eq!(st_full.odd_spins, st_dir.odd_spins);
+
+            let mut st_pre = MscBatchState::new(&msc_g, 77);
+            st_pre.pack_single_lane_par(&msc_g, 0, &ov0_m, par);
+            st_pre.pack_single_lane_par(&msc_g, 7, &ov7_m, par);
+            st_pre.pack_random_lanes(&msc_g, seed, 0, r, rng_mask, last_mask);
+            assert_eq!(st_full.even_spins, st_pre.even_spins);
+            assert_eq!(st_full.odd_spins, st_pre.odd_spins);
+
+            let cuts_seq = st_dir.evaluate_cuts(&msc_g, false);
+            let cuts_par = st_dir.evaluate_cuts(&msc_g, true);
+            assert_eq!(cuts_seq, cuts_par);
+
+            for lane in [0usize, 1, 7, 31, 63] {
+                let mut unpacked = vec![0u64; num_words];
+                st_dir.unpack_lane_into(&msc_g, lane, &mut unpacked, par);
+                assert_eq!(unpacked, replicas[lane].bits);
+                assert_eq!(g.calculate_cut_bits(&unpacked), cuts_par[lane]);
+            }
+        }
     }
 }
