@@ -14,6 +14,111 @@ pub const INDEX_MASK_U32: u32 = 0x7FFF_FFFF;
 pub const RCM_MIN_NODES: usize = 256;
 pub const RCM_MAX_SPAN_INFLATION_RATIO: f64 = 10.0;
 
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
+#[repr(transparent)]
+#[serde(transparent)]
+pub struct CutValue(pub i64);
+
+impl CutValue {
+    #[inline]
+    pub const fn raw(self) -> i64 {
+        self.0
+    }
+}
+
+impl std::fmt::Display for CutValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
+#[repr(transparent)]
+#[serde(transparent)]
+pub struct GraphObjective(pub i64);
+
+impl GraphObjective {
+    #[inline]
+    pub const fn raw(self) -> i64 {
+        self.0
+    }
+}
+
+impl std::fmt::Display for GraphObjective {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
+#[repr(transparent)]
+#[serde(transparent)]
+pub struct IsingEnergy(pub i64);
+
+impl IsingEnergy {
+    #[inline]
+    pub const fn raw(self) -> i64 {
+        self.0
+    }
+}
+
+impl std::fmt::Display for IsingEnergy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ObjectiveConvention {
+    EdgeCut,
+    FieldIsing2x,
+}
+
+impl ObjectiveConvention {
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ObjectiveConvention::EdgeCut => "edge-cut",
+            ObjectiveConvention::FieldIsing2x => "field-ising2x",
+        }
+    }
+
+    #[inline]
+    pub const fn scale_pair_delta(self, raw_pair_delta: i64) -> i64 {
+        match self {
+            ObjectiveConvention::EdgeCut => raw_pair_delta,
+            ObjectiveConvention::FieldIsing2x => raw_pair_delta << 1,
+        }
+    }
+
+    #[inline]
+    pub const fn ising_energy_from_objective(
+        self,
+        total_edge_weight: i64,
+        obj: GraphObjective,
+    ) -> IsingEnergy {
+        match self {
+            ObjectiveConvention::EdgeCut => IsingEnergy(total_edge_weight - 2 * obj.0),
+            ObjectiveConvention::FieldIsing2x => IsingEnergy(total_edge_weight - obj.0),
+        }
+    }
+
+    #[inline]
+    pub const fn cut_value_from_objective(self, obj: GraphObjective) -> Option<CutValue> {
+        match self {
+            ObjectiveConvention::EdgeCut => Some(CutValue(obj.0)),
+            ObjectiveConvention::FieldIsing2x => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum Adjacency {
     UnitDeg4(Vec<[u32; 4]>),
@@ -453,15 +558,38 @@ impl Graph {
     }
 
     #[inline]
-    pub fn ising_energy_from_objective(&self, objective: i64) -> i64 {
+    pub fn objective_convention(&self) -> ObjectiveConvention {
         if self.fields.is_empty() {
-            self.total_edge_weight - 2 * objective
+            ObjectiveConvention::EdgeCut
         } else {
-            self.total_edge_weight - objective
+            ObjectiveConvention::FieldIsing2x
         }
     }
 
-    pub fn calculate_cut_bits(&self, bits: &[u64]) -> i64 {
+    #[inline]
+    pub fn scale_pair_delta(&self, raw_pair_delta: i64) -> i64 {
+        self.objective_convention().scale_pair_delta(raw_pair_delta)
+    }
+
+    #[inline]
+    pub fn ising_energy_from_typed_objective(&self, objective: GraphObjective) -> IsingEnergy {
+        self.objective_convention()
+            .ising_energy_from_objective(self.total_edge_weight, objective)
+    }
+
+    #[inline]
+    pub fn cut_value_from_objective(&self, objective: GraphObjective) -> Option<CutValue> {
+        self.objective_convention()
+            .cut_value_from_objective(objective)
+    }
+
+    #[inline]
+    pub fn ising_energy_from_objective(&self, objective: i64) -> i64 {
+        self.ising_energy_from_typed_objective(GraphObjective(objective))
+            .raw()
+    }
+
+    pub fn evaluate_edge_cut_bits(&self, bits: &[u64]) -> CutValue {
         assert!(
             bits.len() >= self.num_words,
             "bits length {} < num_words {}",
@@ -478,8 +606,13 @@ impl Graph {
                 pair_cut += i64::from(w);
             }
         }
+        CutValue(pair_cut)
+    }
+
+    pub fn evaluate_objective_bits(&self, bits: &[u64]) -> GraphObjective {
+        let pair_cut = self.evaluate_edge_cut_bits(bits).raw();
         if self.fields.is_empty() {
-            pair_cut
+            GraphObjective(pair_cut)
         } else {
             let mut obj = pair_cut << 1;
             for (i, &h) in self.fields.iter().enumerate() {
@@ -492,8 +625,16 @@ impl Graph {
                     };
                 }
             }
-            obj
+            GraphObjective(obj)
         }
+    }
+
+    pub fn evaluate_ising_energy_bits(&self, bits: &[u64]) -> IsingEnergy {
+        self.ising_energy_from_typed_objective(self.evaluate_objective_bits(bits))
+    }
+
+    pub fn calculate_cut_bits(&self, bits: &[u64]) -> i64 {
+        self.evaluate_objective_bits(bits).raw()
     }
 
     pub fn mean_neighbor_span(&self) -> f64 {

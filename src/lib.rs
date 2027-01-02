@@ -13,9 +13,10 @@ pub mod torus_cert;
 pub use factorized::{
     butterfly2_recombine_binary_pair, format_binary_spins, solve_factorized, BinaryCandidate,
     ButterflyWorkspace, ExplicitIsingQubo, FactorizedBatchS1F32, FactorizedBatchS3F32,
-    FactorizedEnergyBreakdown, FactorizedIsing, FactorizedKernel, FactorizedRgcxStats,
-    FactorizedSolveConfig, FactorizedSolveResult,
+    FactorizedEnergy, FactorizedEnergyBreakdown, FactorizedIsing, FactorizedKernel,
+    FactorizedRgcxStats, FactorizedSolveConfig, FactorizedSolveResult,
 };
+pub use graph::{CutValue, GraphObjective, IsingEnergy, ObjectiveConvention};
 pub use profile::S3Dynamics;
 pub use s3::{
     solve_s3_f32_w8, S3FastConfig, S3FastResult, S3RetractionMode, S3StateF32W1, S3StateF32W2,

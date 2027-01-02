@@ -894,6 +894,24 @@ pub fn check_factorized_ram_budget(
     Ok(max_concurrent)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Default, Serialize, Deserialize)]
+#[repr(transparent)]
+#[serde(transparent)]
+pub struct FactorizedEnergy(pub f64);
+
+impl FactorizedEnergy {
+    #[inline]
+    pub const fn raw(self) -> f64 {
+        self.0
+    }
+}
+
+impl std::fmt::Display for FactorizedEnergy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct FactorizedEnergyBreakdown {
     pub total: f64,
@@ -901,6 +919,13 @@ pub struct FactorizedEnergyBreakdown {
     pub reg: f64,
     pub linear: f64,
     pub rel_residual: f64,
+}
+
+impl FactorizedEnergyBreakdown {
+    #[inline]
+    pub fn total_energy(&self) -> FactorizedEnergy {
+        FactorizedEnergy(self.total)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -912,6 +937,25 @@ pub struct ExplicitIsingQubo {
 }
 
 impl ExplicitIsingQubo {
+    pub fn from_graph(graph: &crate::graph::Graph) -> Self {
+        let num_vars = graph.num_nodes();
+        let edges = graph
+            .edges()
+            .iter()
+            .map(|&(u, v, w)| (u, v, w as f64))
+            .collect();
+        let mut fields = vec![0.0f64; num_vars];
+        for (i, &h) in graph.fields().iter().enumerate() {
+            fields[i] = -(h as f64);
+        }
+        Self {
+            num_vars,
+            edges,
+            fields,
+            const_offset: 0.0,
+        }
+    }
+
     pub fn eval_binary(&self, x: &[u8]) -> f64 {
         assert_eq!(x.len(), self.num_vars);
         let mut e = self.const_offset;
@@ -925,6 +969,11 @@ impl ExplicitIsingQubo {
             e -= h * si;
         }
         e
+    }
+
+    #[inline]
+    pub fn eval_binary_energy(&self, x: &[u8]) -> FactorizedEnergy {
+        FactorizedEnergy(self.eval_binary(x))
     }
 
     pub fn local_field_s1(&self, u: &[[f64; 2]], i: usize) -> [f64; 2] {
@@ -1090,6 +1139,11 @@ impl<'a> BinaryCandidate<'a> {
     #[inline]
     pub fn energy(&self) -> f64 {
         self.energy
+    }
+
+    #[inline]
+    pub fn typed_energy(&self) -> FactorizedEnergy {
+        FactorizedEnergy(self.energy)
     }
 
     #[inline]
@@ -1928,6 +1982,11 @@ impl FactorizedIsing {
     pub fn eval_binary(&self, x: &[u8]) -> f64 {
         let res = self.compute_scalar_residual(x);
         self.eval_binary_from_residual_raw(x, &res).total
+    }
+
+    #[inline]
+    pub fn eval_binary_energy(&self, x: &[u8]) -> FactorizedEnergy {
+        FactorizedEnergy(self.eval_binary(x))
     }
 
     pub fn eval_binary_breakdown(&self, x: &[u8]) -> FactorizedEnergyBreakdown {
@@ -7018,6 +7077,13 @@ pub struct FactorizedSolveResult {
     pub quench_flips: usize,
     #[serde(skip_serializing)]
     pub best_x: Vec<u8>,
+}
+
+impl FactorizedSolveResult {
+    #[inline]
+    pub fn best_factorized_energy(&self) -> FactorizedEnergy {
+        FactorizedEnergy(self.best_energy)
+    }
 }
 
 fn update_global_best(

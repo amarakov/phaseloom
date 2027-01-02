@@ -1,6 +1,7 @@
 use crate::bit_torus::project_seam_spins_packed;
 use crate::graph::{
-    permute_bits_new_to_old, permute_bits_old_to_new, Graph, VertexColoring, RCM_MIN_NODES,
+    permute_bits_new_to_old, permute_bits_old_to_new, CutValue, Graph, GraphObjective,
+    IsingEnergy, ObjectiveConvention, VertexColoring, RCM_MIN_NODES,
 };
 use crate::kw_window::solve_kw_from_repair_with_warm;
 use crate::msc::{
@@ -80,6 +81,23 @@ pub struct TrialResult {
     pub timing: TimingSplit,
     pub pass_stats: RgcxPassStats,
     pub checkpoints: Vec<TrialCheckpoint>,
+}
+
+impl TrialResult {
+    #[inline]
+    pub fn best_objective(&self) -> GraphObjective {
+        GraphObjective(self.best_cut)
+    }
+
+    #[inline]
+    pub fn pure_cut(&self, graph: &Graph) -> CutValue {
+        graph.evaluate_edge_cut_bits(&self.best_bits)
+    }
+
+    #[inline]
+    pub fn ising_energy(&self, graph: &Graph) -> IsingEnergy {
+        graph.ising_energy_from_typed_objective(self.best_objective())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -165,6 +183,9 @@ pub struct SolveBatchReport {
     pub stop_on_target: bool,
     pub batch_wall_s: f64,
     pub mean_trial_wall_s: f64,
+    pub objective_convention: ObjectiveConvention,
+    pub best_objective: GraphObjective,
+    pub best_edge_cut: Option<CutValue>,
     pub best_cut: i64,
     pub best_ising_energy: i64,
     pub mean_cut: f64,
@@ -183,10 +204,20 @@ pub struct SolveBatchReport {
     pub best_witness_bits: Option<Vec<u64>>,
 }
 
+impl SolveBatchReport {
+    #[inline]
+    pub fn best_ising_energy_typed(&self) -> IsingEnergy {
+        IsingEnergy(self.best_ising_energy)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrialSummary {
     pub trial_idx: usize,
     pub seed: u64,
+    pub objective_convention: ObjectiveConvention,
+    pub best_objective: GraphObjective,
+    pub best_edge_cut: Option<CutValue>,
     pub best_cut: i64,
     pub state_fingerprint: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4739,7 +4770,12 @@ pub fn run_solve_batch_with_ram_policy(
                         witness_cut, u
                     ));
                 }
-                let best_ising_energy = graph.ising_energy_from_objective(u);
+                let best_objective = GraphObjective(u);
+                let best_edge_cut = Some(graph.evaluate_edge_cut_bits(&witness));
+                let objective_convention = graph.objective_convention();
+                let best_ising_energy = graph
+                    .ising_energy_from_typed_objective(best_objective)
+                    .raw();
                 return Ok(SolveBatchReport {
                     profile,
                     config,
@@ -4756,6 +4792,9 @@ pub fn run_solve_batch_with_ram_policy(
                     stop_on_target: effective_stop,
                     batch_wall_s: certify_time_s,
                     mean_trial_wall_s: 0.0,
+                    objective_convention,
+                    best_objective,
+                    best_edge_cut,
                     best_cut: u,
                     best_ising_energy,
                     mean_cut: u as f64,
@@ -4814,7 +4853,12 @@ pub fn run_solve_batch_with_ram_policy(
                 } else {
                     "cert-kw"
                 };
-                let best_ising_energy = graph.ising_energy_from_objective(u);
+                let best_objective = GraphObjective(u);
+                let best_edge_cut = Some(graph.evaluate_edge_cut_bits(&witness));
+                let objective_convention = graph.objective_convention();
+                let best_ising_energy = graph
+                    .ising_energy_from_typed_objective(best_objective)
+                    .raw();
                 return Ok(SolveBatchReport {
                     profile,
                     config,
@@ -4831,6 +4875,9 @@ pub fn run_solve_batch_with_ram_policy(
                     stop_on_target: effective_stop,
                     batch_wall_s: certify_time_s + kw.elapsed_s,
                     mean_trial_wall_s: 0.0,
+                    objective_convention,
+                    best_objective,
+                    best_edge_cut,
                     best_cut: u,
                     best_ising_energy,
                     mean_cut: u as f64,
@@ -4954,6 +5001,9 @@ pub fn run_solve_batch_with_ram_policy(
         } else {
             None
         };
+        let trial_objective = r.best_objective();
+        let trial_edge_cut = Some(prepared.graph.evaluate_edge_cut_bits(&r.best_bits));
+        let trial_convention = prepared.graph.objective_convention();
         {
             let mut guard = best_witness.lock().unwrap_or_else(|e| e.into_inner());
             if r.best_cut > guard.0 || (r.best_cut == guard.0 && r.trial_idx < guard.1) {
@@ -4967,6 +5017,9 @@ pub fn run_solve_batch_with_ram_policy(
             summary: TrialSummary {
                 trial_idx: r.trial_idx,
                 seed: r.seed,
+                objective_convention: trial_convention,
+                best_objective: trial_objective,
+                best_edge_cut: trial_edge_cut,
                 best_cut: r.best_cut,
                 state_fingerprint: r.state_fingerprint,
                 best_spins,
@@ -5110,6 +5163,12 @@ pub fn run_solve_batch_with_ram_policy(
 
     let executed_kernel = prepared.executed_kernel_name(&config).to_string();
     let resolved_s3_dynamics = prepared.resolved_s3_dynamics();
+    let objective_convention = prepared.graph.objective_convention();
+    let best_objective = GraphObjective(best_cut);
+    let best_edge_cut = best_witness_bits
+        .as_deref()
+        .map(|bits| prepared.graph.evaluate_edge_cut_bits(bits))
+        .or_else(|| prepared.graph.cut_value_from_objective(best_objective));
     Ok(SolveBatchReport {
         profile,
         config,
@@ -5126,6 +5185,9 @@ pub fn run_solve_batch_with_ram_policy(
         stop_on_target: effective_stop,
         batch_wall_s,
         mean_trial_wall_s,
+        objective_convention,
+        best_objective,
+        best_edge_cut,
         best_cut,
         best_ising_energy,
         mean_cut,
