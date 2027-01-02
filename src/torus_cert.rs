@@ -92,6 +92,14 @@ impl TorusMatchingRepair {
         self.certified_provenance
     }
 
+    pub fn heap_bytes(&self) -> usize {
+        (self.prefer_cut_h.len()
+            + self.prefer_cut_v.len()
+            + self.repaired_h.len()
+            + self.repaired_v.len())
+            * std::mem::size_of::<u64>()
+    }
+
     pub(crate) fn verify_matches_graph(&self, graph: &Graph) -> Result<(), String> {
         if !self.certified_provenance {
             return Err("repair lacks certified dual-bound provenance".into());

@@ -81,7 +81,7 @@ fn into_unpermuted_old_bits_zero_copy_when_rcm_inactive() {
     let prep_no_rcm =
         PreparedSolver::build_with_rcm(g.clone(), vc.clone(), prof.clone(), KernelKind::S1, None, false)
             .expect("prep without rcm");
-    assert!(prep_no_rcm.new_to_old.is_none());
+    assert!(prep_no_rcm.new_to_old().is_none());
 
     let bits = vec![0xA5A5_5A5A_1234_5678u64, 0xFFFF_FFFF_FFFF_FFFFu64];
     let expected = prep_no_rcm.unpermute_internal_bits_to_old(&bits);
@@ -109,7 +109,7 @@ fn into_unpermuted_old_bits_zero_copy_when_rcm_inactive() {
     let prep_empty =
         PreparedSolver::build_with_rcm(empty_g, empty_vc, empty_prof, KernelKind::S1, None, false)
             .expect("empty prep");
-    assert!(prep_empty.new_to_old.is_none());
+    assert!(prep_empty.new_to_old().is_none());
     assert!(prep_empty.unpermute_internal_bits_to_old(&[]).is_empty());
     assert!(prep_empty.into_unpermuted_old_bits(Vec::new()).is_empty());
 
@@ -121,7 +121,7 @@ fn into_unpermuted_old_bits_zero_copy_when_rcm_inactive() {
     let prep_rcm =
         PreparedSolver::build_with_rcm(tg.clone(), tvc, tprof, KernelKind::S1, None, true)
             .expect("prep with rcm");
-    assert!(prep_rcm.new_to_old.is_some());
+    assert!(prep_rcm.new_to_old().is_some());
 
     let mut tbits = Vec::with_capacity(tg.num_words());
     for i in 0..tg.num_words() {

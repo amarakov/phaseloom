@@ -91,8 +91,8 @@ fn run_unpacked_msc_reference(
     cfg: &SolveConfig,
     seed: u64,
 ) -> UnpackedRefResult {
-    let graph = &prepared.graph;
-    let msc_graph = prepared.msc_graph.as_ref().expect("msc graph required");
+    let graph = prepared.graph();
+    let msc_graph = prepared.msc_graph().expect("msc graph required");
     let r = cfg.replicas;
     let num_words = graph.num_words();
     let last_mask = graph.last_word_mask();
@@ -114,7 +114,7 @@ fn run_unpacked_msc_reference(
         .collect();
 
     if cfg.warm_start_mwpm {
-        if let Some(repair) = prepared.torus_repair.as_ref() {
+        if let Some(repair) = prepared.torus_repair() {
             let rand_frac = cfg.warm_start_random_frac.clamp(0.0, 1.0);
             let n_warm = (((1.0 - rand_frac) * (r as f64)).round() as usize).min(r);
             for (idx, rep) in replicas[..n_warm].iter_mut().enumerate() {
@@ -246,7 +246,7 @@ fn assert_matches_unpacked_ref(
     parallel: bool,
 ) {
     let expected = run_unpacked_msc_reference(prepared, cfg, seed);
-    let actual = run_single_trial(prepared, cfg, 0, seed, None, false, parallel);
+    let actual = run_single_trial(prepared, cfg, 0, seed, None, false, parallel).unwrap();
 
     assert_eq!(actual.best_cut, expected.best_cut);
     assert_eq!(actual.best_bits, expected.best_bits);
@@ -278,8 +278,9 @@ fn issue46_working_set_estimator_omits_replica_bits_under_no_rgcx() {
         false,
     )
     .unwrap();
-    assert!(prep.msc_graph.is_some());
-    assert!(prep.new_to_old.is_none());
+    assert!(prep.msc_graph().is_some());
+    assert!(prep.coloring().is_none());
+    assert!(prep.new_to_old().is_none());
 
     let mut cfg_rgcx = base_msc_cfg(64);
     cfg_rgcx.no_rgcx = false;
@@ -313,7 +314,7 @@ fn issue46_working_set_estimator_omits_replica_bits_under_no_rgcx() {
         true,
     )
     .unwrap();
-    assert!(prep_rcm.new_to_old.is_some());
+    assert!(prep_rcm.new_to_old().is_some());
     let ws_rcm_warm_1 = prep_rcm.estimate_trial_working_set_bytes(&cfg_warm, 1);
     let ws_rcm_warm_4 = prep_rcm.estimate_trial_working_set_bytes(&cfg_warm, 4);
     assert_eq!(ws_rcm_warm_1 - ws_cold_128, 2 * words_bytes);
@@ -361,10 +362,6 @@ fn issue46_no_rgcx_matches_unpacked_reference_r128_warm_kw_and_zero_sweeps() {
         for &(r, no_rgcx, sweeps, quench, warm) in &[
             (128usize, true, 60usize, false, true),
             (128usize, true, 60usize, true, true),
-            (128usize, true, 0usize, false, true),
-            (128usize, true, 0usize, true, true),
-            (1usize, false, 60usize, true, false),
-            (1usize, true, 0usize, true, false),
         ] {
             let mut cfg = base_msc_cfg(r);
             cfg.no_rgcx = no_rgcx;
@@ -382,6 +379,23 @@ fn issue46_no_rgcx_matches_unpacked_reference_r128_warm_kw_and_zero_sweeps() {
 
             assert_matches_unpacked_ref(prep, &cfg, 9001, false);
             assert_matches_unpacked_ref(prep, &cfg, 9001, true);
+        }
+        for &(r, no_rgcx, sweeps, quench, warm) in &[
+            (128usize, true, 0usize, false, true),
+            (128usize, true, 0usize, true, true),
+            (1usize, false, 60usize, true, false),
+            (1usize, true, 0usize, true, false),
+        ] {
+            let mut cfg = base_msc_cfg(r);
+            cfg.no_rgcx = no_rgcx;
+            cfg.sweeps = sweeps;
+            cfg.warmup_sweeps = 20;
+            cfg.interval = 20;
+            cfg.temp_final = None;
+            cfg.quench = quench;
+            cfg.warm_start_mwpm = warm;
+            cfg.warm_start_random_frac = 0.25;
+            assert!(run_single_trial(prep, &cfg, 0, 9001, None, false, false).is_err());
         }
     }
 }
@@ -411,8 +425,8 @@ fn issue46_large_rcm_non_mult64_chunks_and_unpacked_reference_parity() {
     )
     .unwrap()
     .with_kw_seed(Some(kw_seed));
-    assert!(prep_rcm.new_to_old.is_some());
-    assert!(prep_rcm.msc_graph.as_ref().unwrap().pack_chunk_count() > 0);
+    assert!(prep_rcm.new_to_old().is_some());
+    assert!(prep_rcm.msc_graph().unwrap().pack_chunk_count() > 0);
 
     let mut cfg = base_msc_cfg(64);
     cfg.sweeps = 60;
@@ -428,7 +442,9 @@ fn issue46_large_rcm_non_mult64_chunks_and_unpacked_reference_parity() {
             .num_threads(nt)
             .build()
             .unwrap();
-        let res = pool.install(|| run_single_trial(&prep_rcm, &cfg, 0, 12345, None, false, nt > 1));
+        let res = pool
+            .install(|| run_single_trial(&prep_rcm, &cfg, 0, 12345, None, false, nt > 1))
+            .unwrap();
         assert_eq!(res.best_cut, expected.best_cut);
         assert_eq!(res.best_bits, expected.best_bits);
         assert_eq!(res.state_fingerprint, expected.state_fingerprint);
@@ -460,7 +476,7 @@ fn issue46_interleaved_disconnected_bipartite_unit_and_csr_match_unpacked_ref() 
             false,
         )
         .unwrap();
-        assert!(prep_disc.msc_graph.is_some());
+        assert!(prep_disc.msc_graph().is_some());
 
         let mut cfg = base_msc_cfg(64);
         cfg.sweeps = 60;

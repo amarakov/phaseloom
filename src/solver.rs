@@ -206,21 +206,112 @@ pub struct BatchRunOptions {
     pub emit_spins: bool,
 }
 
+enum PreparedBackend {
+    S1 {
+        s1_graph: S1ColorGraph,
+        coloring: Option<VertexColoring>,
+    },
+    S3F32 {
+        s3_graph: S3ColorGraph,
+        coloring: VertexColoring,
+    },
+    S3F64 {
+        s3_graph: S3ColorGraph,
+        coloring: VertexColoring,
+    },
+    Msc64 {
+        msc_graph: MscBipartiteGraph,
+    },
+    Metropolis {
+        metro_graph: GeneralMetropolisGraph,
+        coloring: VertexColoring,
+    },
+}
+
+impl PreparedBackend {
+    #[inline]
+    fn kernel(&self) -> KernelKind {
+        match self {
+            Self::S1 { .. } => KernelKind::S1,
+            Self::S3F32 { .. } | Self::S3F64 { .. } => KernelKind::S3,
+            Self::Msc64 { .. } | Self::Metropolis { .. } => KernelKind::MetropolisMsc,
+        }
+    }
+
+    #[inline]
+    fn variant_name(&self) -> &'static str {
+        match self {
+            Self::S1 { .. } => "s1",
+            Self::S3F32 { .. } => "s3-f32",
+            Self::S3F64 { .. } => "s3-f64",
+            Self::Msc64 { .. } => "msc64",
+            Self::Metropolis { .. } => "metropolis",
+        }
+    }
+
+    #[inline]
+    fn borrows_graph_coloring(&self) -> bool {
+        match self {
+            Self::S1 { s1_graph, .. } => s1_graph.is_borrowed(),
+            Self::S3F32 { s3_graph, .. } | Self::S3F64 { s3_graph, .. } => s3_graph.is_borrowed(),
+            Self::Msc64 { .. } => false,
+            Self::Metropolis { metro_graph, .. } => metro_graph.is_borrowed(),
+        }
+    }
+
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::S1 { s1_graph, coloring } => s1_graph
+                .heap_bytes()
+                .saturating_add(coloring.as_ref().map_or(0, VertexColoring::heap_bytes)),
+            Self::S3F32 { s3_graph, coloring } | Self::S3F64 { s3_graph, coloring } => {
+                s3_graph.heap_bytes().saturating_add(coloring.heap_bytes())
+            }
+            Self::Msc64 { msc_graph } => msc_graph.heap_bytes(),
+            Self::Metropolis {
+                metro_graph,
+                coloring,
+            } => metro_graph
+                .heap_bytes()
+                .saturating_add(coloring.heap_bytes()),
+        }
+    }
+}
+
 pub struct PreparedSolver {
-    pub graph: Graph,
-    pub coloring: VertexColoring,
-    pub profile: GraphProfile,
-    pub new_to_old: Option<Vec<u32>>,
-    pub s1_graph: Option<S1ColorGraph>,
-    pub s3_graph: Option<S3ColorGraph>,
-    pub msc_graph: Option<MscBipartiteGraph>,
-    pub general_metro_graph: Option<GeneralMetropolisGraph>,
-    pub torus_repair: Option<TorusMatchingRepair>,
+    graph: Graph,
+    profile: GraphProfile,
+    new_to_old: Option<Vec<u32>>,
+    backend: PreparedBackend,
+    prepared_config: Option<SolveConfig>,
+    torus_repair: Option<TorusMatchingRepair>,
     kw_seed_bits: Option<Vec<u64>>,
     kw_seed_cut: Option<i64>,
 }
 
 impl PreparedSolver {
+    pub fn prepare(
+        graph: Graph,
+        coloring: VertexColoring,
+        profile: GraphProfile,
+        config: &SolveConfig,
+        torus_repair: Option<TorusMatchingRepair>,
+    ) -> Result<Self, String> {
+        config.validate()?;
+        let s3_use_f32 = config.kernel == KernelKind::S3 && config.replicas % 8 == 0;
+        let mut solver = Self::build_inner(
+            graph,
+            coloring,
+            profile,
+            config.kernel,
+            s3_use_f32,
+            torus_repair,
+            config.enable_rcm_reorder,
+        )?;
+        solver.prepared_config = Some(config.clone());
+        Ok(solver)
+    }
+
     pub fn build(
         graph: Graph,
         coloring: VertexColoring,
@@ -237,6 +328,26 @@ impl PreparedSolver {
         coloring: VertexColoring,
         profile: GraphProfile,
         kernel: KernelKind,
+        torus_repair: Option<TorusMatchingRepair>,
+        enable_rcm_reorder: bool,
+    ) -> Result<Self, String> {
+        Self::build_inner(
+            graph,
+            coloring,
+            profile,
+            kernel,
+            false,
+            torus_repair,
+            enable_rcm_reorder,
+        )
+    }
+
+    fn build_inner(
+        graph: Graph,
+        coloring: VertexColoring,
+        profile: GraphProfile,
+        kernel: KernelKind,
+        s3_use_f32: bool,
         torus_repair: Option<TorusMatchingRepair>,
         enable_rcm_reorder: bool,
     ) -> Result<Self, String> {
@@ -266,26 +377,42 @@ impl PreparedSolver {
         };
         let coloring = coloring.into_compact_if_contiguous();
 
-        let s1_graph = if kernel == KernelKind::S1 {
-            Some(S1ColorGraph::from_graph_ref(&graph, &coloring))
-        } else {
-            None
-        };
-        let s3_graph = if kernel == KernelKind::S3 {
-            Some(S3ColorGraph::from_graph_ref(&graph, &coloring))
-        } else {
-            None
-        };
-        let (msc_graph, general_metro_graph) = if kernel == KernelKind::MetropolisMsc {
-            match MscBipartiteGraph::try_from_graph_with_coloring(&graph, &coloring) {
-                Ok(mg) => (Some(mg), None),
-                Err(_) => (
-                    None,
-                    Some(GeneralMetropolisGraph::from_graph_ref(&graph, &coloring)),
-                ),
+        let backend = match kernel {
+            KernelKind::S1 => {
+                let s1_graph = S1ColorGraph::from_graph_ref(&graph, &coloring);
+                let coloring = if s1_graph.is_borrowed() {
+                    Some(coloring)
+                } else {
+                    drop(coloring);
+                    None
+                };
+                PreparedBackend::S1 { s1_graph, coloring }
             }
-        } else {
-            (None, None)
+            KernelKind::S3 => {
+                let s3_graph = S3ColorGraph::from_graph_ref(&graph, &coloring);
+                debug_assert!(s3_graph.is_borrowed());
+                if s3_use_f32 {
+                    PreparedBackend::S3F32 { s3_graph, coloring }
+                } else {
+                    PreparedBackend::S3F64 { s3_graph, coloring }
+                }
+            }
+            KernelKind::MetropolisMsc => {
+                match MscBipartiteGraph::try_from_graph_with_coloring(&graph, &coloring) {
+                    Ok(msc_graph) => {
+                        drop(coloring);
+                        PreparedBackend::Msc64 { msc_graph }
+                    }
+                    Err(_) => {
+                        let metro_graph = GeneralMetropolisGraph::from_graph_ref(&graph, &coloring);
+                        debug_assert!(metro_graph.is_borrowed());
+                        PreparedBackend::Metropolis {
+                            metro_graph,
+                            coloring,
+                        }
+                    }
+                }
+            }
         };
         let torus_repair = if kernel == KernelKind::S3 {
             None
@@ -294,17 +421,259 @@ impl PreparedSolver {
         };
         Ok(Self {
             graph,
-            coloring,
             profile,
             new_to_old,
-            s1_graph,
-            s3_graph,
-            msc_graph,
-            general_metro_graph,
+            backend,
+            prepared_config: None,
             torus_repair,
             kw_seed_bits: None,
             kw_seed_cut: None,
         })
+    }
+
+    #[inline]
+    pub fn graph(&self) -> &Graph {
+        &self.graph
+    }
+
+    #[inline]
+    pub fn coloring(&self) -> Option<&VertexColoring> {
+        match &self.backend {
+            PreparedBackend::S1 { coloring, .. } => coloring.as_ref(),
+            PreparedBackend::S3F32 { coloring, .. }
+            | PreparedBackend::S3F64 { coloring, .. }
+            | PreparedBackend::Metropolis { coloring, .. } => Some(coloring),
+            PreparedBackend::Msc64 { .. } => None,
+        }
+    }
+
+    #[inline]
+    pub fn profile(&self) -> &GraphProfile {
+        &self.profile
+    }
+
+    #[inline]
+    pub fn new_to_old(&self) -> Option<&[u32]> {
+        self.new_to_old.as_deref()
+    }
+
+    #[inline]
+    pub fn torus_repair(&self) -> Option<&TorusMatchingRepair> {
+        self.torus_repair.as_ref()
+    }
+
+    #[inline]
+    pub fn s1_graph(&self) -> Option<&S1ColorGraph> {
+        match &self.backend {
+            PreparedBackend::S1 { s1_graph, .. } => Some(s1_graph),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn s3_graph(&self) -> Option<&S3ColorGraph> {
+        match &self.backend {
+            PreparedBackend::S3F32 { s3_graph, .. } | PreparedBackend::S3F64 { s3_graph, .. } => {
+                Some(s3_graph)
+            }
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn msc_graph(&self) -> Option<&MscBipartiteGraph> {
+        match &self.backend {
+            PreparedBackend::Msc64 { msc_graph } => Some(msc_graph),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn general_metro_graph(&self) -> Option<&GeneralMetropolisGraph> {
+        match &self.backend {
+            PreparedBackend::Metropolis { metro_graph, .. } => Some(metro_graph),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn kernel(&self) -> KernelKind {
+        self.backend.kernel()
+    }
+
+    #[inline]
+    pub fn backend_kind_name(&self) -> &'static str {
+        self.backend.variant_name()
+    }
+
+    #[inline]
+    pub fn prepared_config(&self) -> Option<&SolveConfig> {
+        self.prepared_config.as_ref()
+    }
+
+    #[inline]
+    pub fn is_s3_f32(&self) -> bool {
+        matches!(self.backend, PreparedBackend::S3F32 { .. })
+    }
+
+    pub fn shared_bytes(&self) -> usize {
+        let graph_bytes = self.graph.heap_bytes();
+        let perm_bytes = self
+            .new_to_old
+            .as_ref()
+            .map_or(0, |v| v.len() * std::mem::size_of::<u32>());
+        let backend_bytes = self.backend.heap_bytes();
+        let repair_bytes = self
+            .torus_repair
+            .as_ref()
+            .map_or(0, TorusMatchingRepair::heap_bytes);
+        let kw_bytes = self
+            .kw_seed_bits
+            .as_ref()
+            .map_or(0, |v| v.len() * std::mem::size_of::<u64>());
+        graph_bytes
+            .saturating_add(perm_bytes)
+            .saturating_add(backend_bytes)
+            .saturating_add(repair_bytes)
+            .saturating_add(kw_bytes)
+    }
+
+    pub fn check_config_compatible(&self, cfg: &SolveConfig) -> Result<(), String> {
+        cfg.validate()?;
+        if cfg.kernel != self.backend.kernel() {
+            return Err(format!(
+                "config kernel '{}' does not match prepared backend '{}'",
+                cfg.kernel.as_str(),
+                self.backend.variant_name()
+            ));
+        }
+        if self.prepared_config.is_some() {
+            match &self.backend {
+                PreparedBackend::S3F32 { .. } if cfg.replicas % 8 != 0 => {
+                    return Err(format!(
+                        "prepared backend 's3-f32' requires replicas % 8 == 0, got {}",
+                        cfg.replicas
+                    ));
+                }
+                PreparedBackend::S3F64 { .. } if cfg.replicas % 8 == 0 => {
+                    return Err(format!(
+                        "prepared backend 's3-f64' does not match f32 replica count {}",
+                        cfg.replicas
+                    ));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    pub fn run_trial(
+        &self,
+        trial_idx: usize,
+        seed: u64,
+        target_cut: Option<i64>,
+        stop_on_target: bool,
+        parallel_inside: bool,
+    ) -> Result<TrialResult, String> {
+        let cfg = self.prepared_config.as_ref().ok_or_else(|| {
+            "PreparedSolver was built without a SolveConfig; use PreparedSolver::prepare or run_single_trial"
+                .to_string()
+        })?;
+        self.dispatch_validated_trial(
+            cfg,
+            trial_idx,
+            seed,
+            target_cut,
+            stop_on_target,
+            parallel_inside,
+        )
+    }
+
+    fn dispatch_validated_trial(
+        &self,
+        cfg: &SolveConfig,
+        trial_idx: usize,
+        seed: u64,
+        target_cut: Option<i64>,
+        stop_on_target: bool,
+        parallel_inside: bool,
+    ) -> Result<TrialResult, String> {
+        let res = match &self.backend {
+            PreparedBackend::S1 { s1_graph, coloring } => run_s1_trial(
+                self,
+                s1_graph,
+                coloring.as_ref(),
+                cfg,
+                trial_idx,
+                seed,
+                target_cut,
+                stop_on_target,
+                parallel_inside,
+            ),
+            PreparedBackend::S3F32 { s3_graph, coloring } => run_s3_f32_w8_trial(
+                self,
+                s3_graph,
+                coloring,
+                cfg,
+                trial_idx,
+                seed,
+                target_cut,
+                stop_on_target,
+                parallel_inside,
+            ),
+            PreparedBackend::S3F64 { s3_graph, coloring } => {
+                if self.prepared_config.is_none() && cfg.replicas > 0 && cfg.replicas % 8 == 0 {
+                    run_s3_f32_w8_trial(
+                        self,
+                        s3_graph,
+                        coloring,
+                        cfg,
+                        trial_idx,
+                        seed,
+                        target_cut,
+                        stop_on_target,
+                        parallel_inside,
+                    )
+                } else {
+                    run_s3_f64_trial(
+                        self,
+                        s3_graph,
+                        coloring,
+                        cfg,
+                        trial_idx,
+                        seed,
+                        target_cut,
+                        stop_on_target,
+                        parallel_inside,
+                    )
+                }
+            }
+            PreparedBackend::Msc64 { msc_graph } => run_msc_trial(
+                self,
+                msc_graph,
+                cfg,
+                trial_idx,
+                seed,
+                target_cut,
+                stop_on_target,
+                parallel_inside,
+            ),
+            PreparedBackend::Metropolis {
+                metro_graph,
+                coloring,
+            } => run_general_metropolis_trial(
+                self,
+                metro_graph,
+                coloring,
+                cfg,
+                trial_idx,
+                seed,
+                target_cut,
+                stop_on_target,
+                parallel_inside,
+            ),
+        };
+        Ok(res)
     }
 
     pub fn warm_start_replicas(&self, cfg: &SolveConfig) -> usize {
@@ -312,15 +681,17 @@ impl PreparedSolver {
         if r == 0 {
             return 0;
         }
-        match cfg.kernel {
-            KernelKind::S3 => {
+        match &self.backend {
+            PreparedBackend::S3F32 { .. } | PreparedBackend::S3F64 { .. } => {
                 if self.kw_seed_bits.is_some() {
                     r.min(2)
                 } else {
                     0
                 }
             }
-            KernelKind::S1 | KernelKind::MetropolisMsc => {
+            PreparedBackend::S1 { .. }
+            | PreparedBackend::Msc64 { .. }
+            | PreparedBackend::Metropolis { .. } => {
                 let n_mwpm = if cfg.warm_start_mwpm && self.torus_repair.is_some() {
                     let rand_frac = cfg.warm_start_random_frac.clamp(0.0, 1.0);
                     (((1.0 - rand_frac) * (r as f64)).round() as usize).min(r)
@@ -334,23 +705,13 @@ impl PreparedSolver {
     }
 
     pub fn borrows_graph_coloring(&self) -> bool {
-        self.s1_graph
-            .as_ref()
-            .is_some_and(S1ColorGraph::is_borrowed)
-            || self
-                .s3_graph
-                .as_ref()
-                .is_some_and(S3ColorGraph::is_borrowed)
-            || self
-                .general_metro_graph
-                .as_ref()
-                .is_some_and(GeneralMetropolisGraph::is_borrowed)
+        self.backend.borrows_graph_coloring()
     }
 
     pub fn max_inside_parallelism(&self, cfg: &SolveConfig) -> usize {
         let r = cfg.replicas.max(1);
-        match cfg.kernel {
-            KernelKind::S1 => {
+        match &self.backend {
+            PreparedBackend::S1 { .. } => {
                 let nb = if r % 16 == 0 {
                     r / 16
                 } else {
@@ -362,21 +723,18 @@ impl PreparedSolver {
                     r
                 }
             }
-            KernelKind::S3 => {
+            PreparedBackend::S3F32 { .. } | PreparedBackend::S3F64 { .. } => {
                 if cfg.no_rgcx || r < 2 {
                     r.max(self.graph.num_nodes().div_ceil(4096)).max(1)
                 } else {
                     r
                 }
             }
-            KernelKind::MetropolisMsc => {
-                if self.msc_graph.is_some() {
-                    let num_batches = r.div_ceil(64).max(1);
-                    r.max(num_batches.saturating_mul(MSC_PAR_CHUNKS))
-                } else {
-                    r
-                }
+            PreparedBackend::Msc64 { .. } => {
+                let num_batches = r.div_ceil(64).max(1);
+                r.max(num_batches.saturating_mul(MSC_PAR_CHUNKS))
             }
+            PreparedBackend::Metropolis { .. } => r,
         }
     }
 
@@ -387,7 +745,12 @@ impl PreparedSolver {
     ) -> usize {
         let num_nodes = self.graph.num_nodes();
         let replicas = cfg.replicas;
-        if cfg.kernel == KernelKind::S3 && replicas > 0 && replicas % 8 == 0 {
+        let is_s3_f32 = matches!(self.backend, PreparedBackend::S3F32 { .. })
+            || (matches!(self.backend, PreparedBackend::S3F64 { .. })
+                && self.prepared_config.is_none()
+                && replicas > 0
+                && replicas % 8 == 0);
+        if is_s3_f32 {
             return estimate_s3_f32_working_set_bytes(
                 num_nodes,
                 self.graph.has_fields(),
@@ -399,8 +762,7 @@ impl PreparedSolver {
         }
         let words = num_nodes.div_ceil(64);
         let workers = workers_per_trial.max(1);
-        let bits_bytes = if cfg.kernel == KernelKind::MetropolisMsc
-            && self.msc_graph.is_some()
+        let bits_bytes = if matches!(self.backend, PreparedBackend::Msc64 { .. })
             && (cfg.no_rgcx || replicas < 2)
         {
             let warm_scratch_vecs = if cfg.warm_start_mwpm && self.torus_repair.is_some() {
@@ -421,8 +783,8 @@ impl PreparedSolver {
                 .saturating_add(1)
                 .saturating_mul(words.saturating_mul(8))
         };
-        let dyn_bytes = match cfg.kernel {
-            KernelKind::S1 => {
+        let dyn_bytes = match &self.backend {
+            PreparedBackend::S1 { .. } => {
                 let batch_bytes = replicas.saturating_mul(num_nodes.saturating_mul(2));
                 let rep_cont_bytes = if cfg.no_rgcx || replicas < 2 {
                     0
@@ -431,7 +793,7 @@ impl PreparedSolver {
                 };
                 batch_bytes.saturating_add(rep_cont_bytes)
             }
-            KernelKind::S3 => {
+            PreparedBackend::S3F32 { .. } | PreparedBackend::S3F64 { .. } => {
                 let batch_bytes = replicas.saturating_mul(num_nodes.saturating_mul(32));
                 let rep_cont_bytes = if cfg.no_rgcx || replicas < 2 {
                     0
@@ -461,15 +823,12 @@ impl PreparedSolver {
                     .saturating_add(rep_cont_bytes)
                     .saturating_add(align_bytes)
             }
-            KernelKind::MetropolisMsc => {
-                if self.msc_graph.is_some() {
-                    replicas
-                        .div_ceil(64)
-                        .saturating_mul(num_nodes.saturating_mul(8))
-                } else {
-                    let h_eff_slots = workers.min(replicas).max(1);
-                    h_eff_slots.saturating_mul(num_nodes.saturating_mul(8))
-                }
+            PreparedBackend::Msc64 { .. } => replicas
+                .div_ceil(64)
+                .saturating_mul(num_nodes.saturating_mul(8)),
+            PreparedBackend::Metropolis { .. } => {
+                let h_eff_slots = workers.min(replicas).max(1);
+                h_eff_slots.saturating_mul(num_nodes.saturating_mul(8))
             }
         };
         let rgcx_ws_bytes = if cfg.no_rgcx || replicas < 2 {
@@ -609,22 +968,232 @@ impl PreparedSolver {
     }
 
     pub fn executed_kernel_name(&self, cfg: &SolveConfig) -> &'static str {
-        match cfg.kernel {
-            KernelKind::S1 => "s1",
-            KernelKind::S3 => "s3",
-            KernelKind::MetropolisMsc => {
-                let sa = cfg.is_sa_cooling();
-                if self.msc_graph.is_some() {
-                    if sa {
-                        "sa-msc-64way"
-                    } else {
-                        "metropolis-msc"
-                    }
-                } else if sa {
+        match &self.backend {
+            PreparedBackend::S1 { .. } => "s1",
+            PreparedBackend::S3F32 { .. } | PreparedBackend::S3F64 { .. } => "s3",
+            PreparedBackend::Msc64 { .. } => {
+                if cfg.is_sa_cooling() {
+                    "sa-msc-64way"
+                } else {
+                    "metropolis-msc"
+                }
+            }
+            PreparedBackend::Metropolis { .. } => {
+                if cfg.is_sa_cooling() {
                     "sa-csr-scalar"
                 } else {
                     "metropolis-csr-scalar"
                 }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResourcePlan {
+    pub shared_bytes: usize,
+    pub retained_output_bytes: usize,
+    pub per_trial_bytes: usize,
+    pub transient_bytes: usize,
+    pub concurrent_trials: usize,
+    pub workers_per_trial: usize,
+}
+
+impl ResourcePlan {
+    #[inline]
+    pub fn peak_bytes(&self) -> usize {
+        self.shared_bytes
+            .saturating_add(self.retained_output_bytes)
+            .saturating_add(self.concurrent_trials.saturating_mul(self.per_trial_bytes))
+            .saturating_add(self.transient_bytes)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn compile(
+        prepared: &PreparedSolver,
+        cfg: &SolveConfig,
+        trials: usize,
+        cores: usize,
+        parallel_mode: ParallelMode,
+        keep_witness_bits: bool,
+        budget_bytes: usize,
+        allow_oversized: bool,
+    ) -> Result<Self, String> {
+        prepared.check_config_compatible(cfg)?;
+        let shared_bytes = prepared.shared_bytes();
+        if trials == 0 {
+            return Ok(Self {
+                shared_bytes,
+                retained_output_bytes: 0,
+                per_trial_bytes: 0,
+                transient_bytes: 0,
+                concurrent_trials: 0,
+                workers_per_trial: 0,
+            });
+        }
+        let num_nodes = prepared.graph.num_nodes();
+        let retained_output_bytes =
+            estimate_batch_retained_output_bytes(num_nodes, trials, keep_witness_bits);
+        let transient_bytes = trials.saturating_mul(std::mem::size_of::<u64>());
+        let fixed_bytes = shared_bytes
+            .saturating_add(retained_output_bytes)
+            .saturating_add(transient_bytes);
+        let requested_cores = cores.max(1);
+        match parallel_mode {
+            ParallelMode::Trials => {
+                let per_trial_bytes = prepared.estimate_trial_working_set_bytes(cfg, 1);
+                let max_concurrent = check_batch_ram_budget(
+                    per_trial_bytes,
+                    fixed_bytes,
+                    budget_bytes,
+                    allow_oversized,
+                )?;
+                let wanted = requested_cores.min(trials).max(1);
+                Ok(Self {
+                    shared_bytes,
+                    retained_output_bytes,
+                    per_trial_bytes,
+                    transient_bytes,
+                    concurrent_trials: wanted.min(max_concurrent).max(1),
+                    workers_per_trial: 1,
+                })
+            }
+            ParallelMode::Inside => {
+                let max_inside = prepared.max_inside_parallelism(cfg);
+                let wanted = requested_cores.min(max_inside).max(1);
+                let mut capped = wanted;
+                while capped > 1
+                    && prepared
+                        .estimate_trial_working_set_bytes(cfg, capped)
+                        .saturating_add(fixed_bytes)
+                        > budget_bytes
+                {
+                    capped -= 1;
+                }
+                let per_trial_bytes = prepared.estimate_trial_working_set_bytes(cfg, capped);
+                check_batch_ram_budget(
+                    per_trial_bytes,
+                    fixed_bytes,
+                    budget_bytes,
+                    allow_oversized,
+                )?;
+                Ok(Self {
+                    shared_bytes,
+                    retained_output_bytes,
+                    per_trial_bytes,
+                    transient_bytes,
+                    concurrent_trials: 1,
+                    workers_per_trial: capped,
+                })
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn compile_s3_f32(
+        num_nodes: usize,
+        has_fields: bool,
+        shared_bytes: usize,
+        replicas: usize,
+        no_rgcx: bool,
+        s3_random_cuts: usize,
+        trials: usize,
+        cores: usize,
+        parallel_mode: ParallelMode,
+        keep_witness_bits: bool,
+        budget_bytes: usize,
+        allow_oversized: bool,
+    ) -> Result<Self, String> {
+        if trials == 0 {
+            return Ok(Self {
+                shared_bytes,
+                retained_output_bytes: 0,
+                per_trial_bytes: 0,
+                transient_bytes: 0,
+                concurrent_trials: 0,
+                workers_per_trial: 0,
+            });
+        }
+        let retained_output_bytes = if keep_witness_bits {
+            num_nodes.div_ceil(64).saturating_mul(8)
+        } else {
+            0
+        };
+        let transient_bytes = trials.saturating_mul(std::mem::size_of::<u64>());
+        let fixed_bytes = shared_bytes
+            .saturating_add(retained_output_bytes)
+            .saturating_add(transient_bytes);
+        let requested_cores = cores.max(1);
+        match parallel_mode {
+            ParallelMode::Trials => {
+                let per_trial_bytes = estimate_s3_f32_working_set_bytes(
+                    num_nodes,
+                    has_fields,
+                    replicas,
+                    no_rgcx,
+                    s3_random_cuts,
+                    1,
+                );
+                let max_concurrent = check_batch_ram_budget(
+                    per_trial_bytes,
+                    fixed_bytes,
+                    budget_bytes,
+                    allow_oversized,
+                )?;
+                let wanted = requested_cores.min(trials).max(1);
+                Ok(Self {
+                    shared_bytes,
+                    retained_output_bytes,
+                    per_trial_bytes,
+                    transient_bytes,
+                    concurrent_trials: wanted.min(max_concurrent).max(1),
+                    workers_per_trial: 1,
+                })
+            }
+            ParallelMode::Inside => {
+                let max_work = if no_rgcx || replicas < 2 {
+                    replicas.max(num_nodes.div_ceil(4096)).max(1)
+                } else {
+                    replicas.max(1)
+                };
+                let wanted = requested_cores.min(max_work).max(1);
+                let mut capped = wanted;
+                while capped > 1
+                    && estimate_s3_f32_working_set_bytes(
+                        num_nodes,
+                        has_fields,
+                        replicas,
+                        no_rgcx,
+                        s3_random_cuts,
+                        capped,
+                    )
+                    .saturating_add(fixed_bytes)
+                        > budget_bytes
+                {
+                    capped -= 1;
+                }
+                let per_trial_bytes = estimate_s3_f32_working_set_bytes(
+                    num_nodes,
+                    has_fields,
+                    replicas,
+                    no_rgcx,
+                    s3_random_cuts,
+                    capped,
+                );
+                check_batch_ram_budget(
+                    per_trial_bytes,
+                    fixed_bytes,
+                    budget_bytes,
+                    allow_oversized,
+                )?;
+                Ok(Self {
+                    shared_bytes,
+                    retained_output_bytes,
+                    per_trial_bytes,
+                    transient_bytes,
+                    concurrent_trials: 1,
+                    workers_per_trial: capped,
+                })
             }
         }
     }
@@ -767,39 +1336,6 @@ pub fn check_trial_ram_budget(
     Ok(max_concurrent)
 }
 
-pub fn estimate_trial_working_set_bytes(
-    kernel: KernelKind,
-    num_nodes: usize,
-    replicas: usize,
-) -> usize {
-    let words = num_nodes.div_ceil(64);
-    let bits_bytes = replicas
-        .saturating_add(1)
-        .saturating_mul(words.saturating_mul(8));
-    let cont_bytes = match kernel {
-        KernelKind::S1 => replicas.saturating_mul(num_nodes.saturating_mul(4)),
-        KernelKind::S3 => {
-            let bytes_per_node = if replicas > 0 && replicas % 8 == 0 {
-                32
-            } else {
-                64
-            };
-            replicas.saturating_mul(num_nodes.saturating_mul(bytes_per_node))
-        }
-        KernelKind::MetropolisMsc => replicas
-            .div_ceil(64)
-            .max(1)
-            .saturating_mul(num_nodes.saturating_mul(8)),
-    };
-    let ws_bytes = num_nodes
-        .saturating_mul(6)
-        .saturating_add(words.saturating_mul(8));
-    bits_bytes
-        .saturating_add(cont_bytes)
-        .saturating_add(ws_bytes)
-        .max(1)
-}
-
 pub fn bits_to_spin_string(bits: &[u64], num_nodes: usize) -> String {
     assert!(
         bits.len() >= num_nodes.div_ceil(64),
@@ -843,36 +1379,16 @@ pub fn run_single_trial(
     target_cut: Option<i64>,
     stop_on_target: bool,
     parallel_inside: bool,
-) -> TrialResult {
-    match cfg.kernel {
-        KernelKind::S1 => run_s1_trial(
-            prepared,
-            cfg,
-            trial_idx,
-            seed,
-            target_cut,
-            stop_on_target,
-            parallel_inside,
-        ),
-        KernelKind::S3 => run_s3_trial(
-            prepared,
-            cfg,
-            trial_idx,
-            seed,
-            target_cut,
-            stop_on_target,
-            parallel_inside,
-        ),
-        KernelKind::MetropolisMsc => run_msc_trial(
-            prepared,
-            cfg,
-            trial_idx,
-            seed,
-            target_cut,
-            stop_on_target,
-            parallel_inside,
-        ),
-    }
+) -> Result<TrialResult, String> {
+    prepared.check_config_compatible(cfg)?;
+    prepared.dispatch_validated_trial(
+        cfg,
+        trial_idx,
+        seed,
+        target_cut,
+        stop_on_target,
+        parallel_inside,
+    )
 }
 
 enum S1Batches {
@@ -998,8 +1514,11 @@ fn pack_s1_batches(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_s1_trial(
     prepared: &PreparedSolver,
+    s1_graph: &S1ColorGraph,
+    coloring: Option<&VertexColoring>,
     cfg: &SolveConfig,
     trial_idx: usize,
     seed: u64,
@@ -1009,8 +1528,6 @@ fn run_s1_trial(
 ) -> TrialResult {
     let t_run = Instant::now();
     let graph = &prepared.graph;
-    let coloring = &prepared.coloring;
-    let s1_graph = prepared.s1_graph.as_ref().expect("s1_graph prepared");
     let n = graph.num_nodes();
     let r = cfg.replicas;
     let alpha_rad = cfg.alpha_deg.to_radians();
@@ -1232,31 +1749,51 @@ fn run_s1_trial(
             match &mut batches {
                 S1Batches::W16(vec) => {
                     if parallel && vec.len() > 1 {
-                        vec.par_iter_mut().for_each(|batch| {
-                            batch.step_sweeps_with_graph(
-                                s1_graph, graph, coloring, step_len, alpha_rad,
-                            );
+                        vec.par_iter_mut().for_each(|batch| match coloring {
+                            Some(c) => {
+                                batch.step_sweeps_with_graph(s1_graph, graph, c, step_len, alpha_rad);
+                            }
+                            None => {
+                                batch.step_sweeps(s1_graph, step_len, alpha_rad);
+                            }
                         });
                     } else {
                         for batch in vec.iter_mut() {
-                            batch.step_sweeps_with_graph(
-                                s1_graph, graph, coloring, step_len, alpha_rad,
-                            );
+                            match coloring {
+                                Some(c) => {
+                                    batch.step_sweeps_with_graph(
+                                        s1_graph, graph, c, step_len, alpha_rad,
+                                    );
+                                }
+                                None => {
+                                    batch.step_sweeps(s1_graph, step_len, alpha_rad);
+                                }
+                            }
                         }
                     }
                 }
                 S1Batches::W8(vec) => {
                     if parallel && vec.len() > 1 {
-                        vec.par_iter_mut().for_each(|batch| {
-                            batch.step_sweeps_with_graph(
-                                s1_graph, graph, coloring, step_len, alpha_rad,
-                            );
+                        vec.par_iter_mut().for_each(|batch| match coloring {
+                            Some(c) => {
+                                batch.step_sweeps_with_graph(s1_graph, graph, c, step_len, alpha_rad);
+                            }
+                            None => {
+                                batch.step_sweeps(s1_graph, step_len, alpha_rad);
+                            }
                         });
                     } else {
                         for batch in vec.iter_mut() {
-                            batch.step_sweeps_with_graph(
-                                s1_graph, graph, coloring, step_len, alpha_rad,
-                            );
+                            match coloring {
+                                Some(c) => {
+                                    batch.step_sweeps_with_graph(
+                                        s1_graph, graph, c, step_len, alpha_rad,
+                                    );
+                                }
+                                None => {
+                                    batch.step_sweeps(s1_graph, step_len, alpha_rad);
+                                }
+                            }
                         }
                     }
                 }
@@ -1646,23 +2183,51 @@ fn run_s1_trial(
         match &mut batches {
             S1Batches::W16(vec) => {
                 if parallel && vec.len() > 1 {
-                    vec.par_iter_mut().for_each(|batch| {
-                        batch.step_sweeps_with_graph(s1_graph, graph, coloring, step_len, alpha_rad);
+                    vec.par_iter_mut().for_each(|batch| match coloring {
+                        Some(c) => {
+                            batch.step_sweeps_with_graph(s1_graph, graph, c, step_len, alpha_rad);
+                        }
+                        None => {
+                            batch.step_sweeps(s1_graph, step_len, alpha_rad);
+                        }
                     });
                 } else {
                     for batch in vec.iter_mut() {
-                        batch.step_sweeps_with_graph(s1_graph, graph, coloring, step_len, alpha_rad);
+                        match coloring {
+                            Some(c) => {
+                                batch.step_sweeps_with_graph(
+                                    s1_graph, graph, c, step_len, alpha_rad,
+                                );
+                            }
+                            None => {
+                                batch.step_sweeps(s1_graph, step_len, alpha_rad);
+                            }
+                        }
                     }
                 }
             }
             S1Batches::W8(vec) => {
                 if parallel && vec.len() > 1 {
-                    vec.par_iter_mut().for_each(|batch| {
-                        batch.step_sweeps_with_graph(s1_graph, graph, coloring, step_len, alpha_rad);
+                    vec.par_iter_mut().for_each(|batch| match coloring {
+                        Some(c) => {
+                            batch.step_sweeps_with_graph(s1_graph, graph, c, step_len, alpha_rad);
+                        }
+                        None => {
+                            batch.step_sweeps(s1_graph, step_len, alpha_rad);
+                        }
                     });
                 } else {
                     for batch in vec.iter_mut() {
-                        batch.step_sweeps_with_graph(s1_graph, graph, coloring, step_len, alpha_rad);
+                        match coloring {
+                            Some(c) => {
+                                batch.step_sweeps_with_graph(
+                                    s1_graph, graph, c, step_len, alpha_rad,
+                                );
+                            }
+                            None => {
+                                batch.step_sweeps(s1_graph, step_len, alpha_rad);
+                            }
+                        }
                     }
                 }
             }
@@ -1891,40 +2456,11 @@ enum S3F64Batches {
     W2(Vec<S3StateF64>),
 }
 
-fn run_s3_trial(
-    prepared: &PreparedSolver,
-    cfg: &SolveConfig,
-    trial_idx: usize,
-    seed: u64,
-    target_cut: Option<i64>,
-    stop_on_target: bool,
-    parallel: bool,
-) -> TrialResult {
-    if cfg.replicas > 0 && cfg.replicas % 8 == 0 {
-        run_s3_f32_w8_trial(
-            prepared,
-            cfg,
-            trial_idx,
-            seed,
-            target_cut,
-            stop_on_target,
-            parallel,
-        )
-    } else {
-        run_s3_f64_trial(
-            prepared,
-            cfg,
-            trial_idx,
-            seed,
-            target_cut,
-            stop_on_target,
-            parallel,
-        )
-    }
-}
-
+#[allow(clippy::too_many_arguments)]
 fn run_s3_f32_w8_trial(
     prepared: &PreparedSolver,
+    s3_graph: &S3ColorGraph,
+    coloring: &VertexColoring,
     cfg: &SolveConfig,
     trial_idx: usize,
     seed: u64,
@@ -1934,8 +2470,6 @@ fn run_s3_f32_w8_trial(
 ) -> TrialResult {
     let t_run = Instant::now();
     let graph = &prepared.graph;
-    let coloring = &prepared.coloring;
-    let s3_graph = prepared.s3_graph.as_ref().expect("s3_graph prepared");
     let n = graph.num_nodes();
     let r = cfg.replicas;
     let num_words = graph.num_words();
@@ -2357,8 +2891,11 @@ fn run_s3_f32_w8_trial(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_s3_f64_trial(
     prepared: &PreparedSolver,
+    s3_graph: &S3ColorGraph,
+    coloring: &VertexColoring,
     cfg: &SolveConfig,
     trial_idx: usize,
     seed: u64,
@@ -2368,8 +2905,6 @@ fn run_s3_f64_trial(
 ) -> TrialResult {
     let t_run = Instant::now();
     let graph = &prepared.graph;
-    let coloring = &prepared.coloring;
-    let s3_graph = prepared.s3_graph.as_ref().expect("s3_graph prepared");
     let n = graph.num_nodes();
     let r = cfg.replicas;
     let num_words = graph.num_words();
@@ -3246,8 +3781,10 @@ fn run_msc_trial_no_rgcx(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_msc_trial(
     prepared: &PreparedSolver,
+    msc_graph: &MscBipartiteGraph,
     cfg: &SolveConfig,
     trial_idx: usize,
     seed: u64,
@@ -3255,17 +3792,6 @@ fn run_msc_trial(
     stop_on_target: bool,
     parallel: bool,
 ) -> TrialResult {
-    let Some(msc_graph) = prepared.msc_graph.as_ref() else {
-        return run_general_metropolis_trial(
-            prepared,
-            cfg,
-            trial_idx,
-            seed,
-            target_cut,
-            stop_on_target,
-            parallel,
-        );
-    };
     if cfg.no_rgcx || cfg.replicas < 2 {
         return run_msc_trial_no_rgcx(
             prepared,
@@ -3579,8 +4105,11 @@ fn run_msc_trial(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_general_metropolis_trial(
     prepared: &PreparedSolver,
+    metro_graph: &GeneralMetropolisGraph,
+    coloring: &VertexColoring,
     cfg: &SolveConfig,
     trial_idx: usize,
     seed: u64,
@@ -3590,11 +4119,6 @@ fn run_general_metropolis_trial(
 ) -> TrialResult {
     let t_run = Instant::now();
     let graph = &prepared.graph;
-    let coloring = &prepared.coloring;
-    let metro_graph = prepared
-        .general_metro_graph
-        .as_ref()
-        .expect("general_metro_graph prepared");
     let n = graph.num_nodes();
     let r = cfg.replicas;
     let num_words = graph.num_words();
@@ -4331,13 +4855,12 @@ pub fn run_solve_batch_with_ram_policy(
     }
 
     let num_nodes = graph.num_nodes();
-    let mut prepared = PreparedSolver::build_with_rcm(
+    let prepared = PreparedSolver::prepare(
         graph,
         coloring,
         profile.clone(),
-        config.kernel,
+        &config,
         repair_opt,
-        config.enable_rcm_reorder,
     )?
     .with_kw_seed_and_cut(kw_seed_opt, kw_seed_cut_opt);
     let warm_start_replicas = prepared.warm_start_replicas(&config);
@@ -4345,82 +4868,66 @@ pub fn run_solve_batch_with_ram_policy(
         cs.warm_start_replicas = warm_start_replicas;
         cs.warm_start_used = warm_start_replicas > 0;
     }
-    if !prepared.borrows_graph_coloring() {
-        let empty = Graph::from_edges(0, Vec::new()).expect("empty graph");
-        prepared.coloring = VertexColoring::compute(&empty);
-    }
 
-    let retained_output_bytes =
-        estimate_batch_retained_output_bytes(num_nodes, opts.trials, opts.emit_spins);
+    let resource_plan = ResourcePlan::compile(
+        &prepared,
+        &config,
+        opts.trials,
+        opts.cores,
+        opts.parallel_mode,
+        opts.emit_spins,
+        TRIAL_RAM_BUDGET_BYTES,
+        allow_oversized_trial,
+    )?;
     let requested_cores = opts.cores.max(1);
     let effective_cores = match opts.parallel_mode {
         ParallelMode::Trials => {
-            let per_trial = prepared.estimate_trial_working_set_bytes(&config, 1);
-            let max_concurrent = check_batch_ram_budget(
-                per_trial,
-                retained_output_bytes,
-                TRIAL_RAM_BUDGET_BYTES,
-                allow_oversized_trial,
-            )?;
-            if per_trial.saturating_add(retained_output_bytes) > TRIAL_RAM_BUDGET_BYTES {
-                eprintln!(
-                    "Warning: single trial (~{:.1} MiB) plus retained output (~{:.1} MiB) exceeds 4.0 GiB RAM guard; proceeding because --allow-oversized-trial is set.",
-                    (per_trial as f64) / (1024.0 * 1024.0),
-                    (retained_output_bytes as f64) / (1024.0 * 1024.0),
-                );
-            }
             let wanted = requested_cores.min(opts.trials).max(1);
-            if wanted > max_concurrent {
+            let peak_single = resource_plan
+                .shared_bytes
+                .saturating_add(resource_plan.retained_output_bytes)
+                .saturating_add(resource_plan.per_trial_bytes)
+                .saturating_add(resource_plan.transient_bytes);
+            if peak_single > TRIAL_RAM_BUDGET_BYTES {
                 eprintln!(
-                    "Note: capping --parallel-mode trials concurrency from {} to {} workers (~{:.1} MiB/trial, ~{:.1} MiB retained, 4.0 GiB RAM guard).",
-                    wanted,
-                    max_concurrent,
-                    (per_trial as f64) / (1024.0 * 1024.0),
-                    (retained_output_bytes as f64) / (1024.0 * 1024.0),
+                    "Warning: single trial ({:.1} MiB peak) exceeds 4.0 GiB RAM guard; proceeding because --allow-oversized-trial is set.",
+                    (peak_single as f64) / (1024.0 * 1024.0),
                 );
-                max_concurrent
-            } else {
-                wanted
             }
+            if wanted > resource_plan.concurrent_trials {
+                eprintln!(
+                    "Note: capping --parallel-mode trials concurrency from {} to {} workers (~{:.1} MiB/trial, ~{:.1} MiB shared, ~{:.1} MiB retained, 4.0 GiB RAM guard).",
+                    wanted,
+                    resource_plan.concurrent_trials,
+                    (resource_plan.per_trial_bytes as f64) / (1024.0 * 1024.0),
+                    (resource_plan.shared_bytes as f64) / (1024.0 * 1024.0),
+                    (resource_plan.retained_output_bytes as f64) / (1024.0 * 1024.0),
+                );
+            }
+            resource_plan.concurrent_trials
         }
         ParallelMode::Inside => {
             let max_inside = prepared.max_inside_parallelism(&config);
             let wanted = requested_cores.min(max_inside).max(1);
-            let mut capped = wanted;
-            while capped > 1
-                && prepared
-                    .estimate_trial_working_set_bytes(&config, capped)
-                    .saturating_add(retained_output_bytes)
-                    > TRIAL_RAM_BUDGET_BYTES
-            {
-                capped -= 1;
-            }
-            let min_ws = prepared.estimate_trial_working_set_bytes(&config, capped);
-            check_batch_ram_budget(
-                min_ws,
-                retained_output_bytes,
-                TRIAL_RAM_BUDGET_BYTES,
-                allow_oversized_trial,
-            )?;
-            if min_ws.saturating_add(retained_output_bytes) > TRIAL_RAM_BUDGET_BYTES {
+            if resource_plan.peak_bytes() > TRIAL_RAM_BUDGET_BYTES {
                 eprintln!(
-                    "Warning: single trial (~{:.1} MiB) plus retained output (~{:.1} MiB) exceeds 4.0 GiB RAM guard; proceeding because --allow-oversized-trial is set.",
-                    (min_ws as f64) / (1024.0 * 1024.0),
-                    (retained_output_bytes as f64) / (1024.0 * 1024.0),
+                    "Warning: single trial ({:.1} MiB peak) exceeds 4.0 GiB RAM guard; proceeding because --allow-oversized-trial is set.",
+                    (resource_plan.peak_bytes() as f64) / (1024.0 * 1024.0),
                 );
             }
-            if capped < wanted {
+            if resource_plan.workers_per_trial < wanted {
                 let per_trial = prepared.estimate_trial_working_set_bytes(&config, wanted);
                 eprintln!(
-                    "Note: capping --parallel-mode inside concurrency from {} to {} workers (~{:.1} MiB at {} workers, ~{:.1} MiB retained, 4.0 GiB RAM guard).",
+                    "Note: capping --parallel-mode inside concurrency from {} to {} workers (~{:.1} MiB at {} workers, ~{:.1} MiB shared, ~{:.1} MiB retained, 4.0 GiB RAM guard).",
                     wanted,
-                    capped,
+                    resource_plan.workers_per_trial,
                     (per_trial as f64) / (1024.0 * 1024.0),
                     wanted,
-                    (retained_output_bytes as f64) / (1024.0 * 1024.0),
+                    (resource_plan.shared_bytes as f64) / (1024.0 * 1024.0),
+                    (resource_plan.retained_output_bytes as f64) / (1024.0 * 1024.0),
                 );
             }
-            capped
+            resource_plan.workers_per_trial
         }
     };
 
@@ -4467,71 +4974,55 @@ pub fn run_solve_batch_with_ram_policy(
         }
     };
 
-    let run_trials = || match opts.parallel_mode {
-        ParallelMode::Inside => {
-            let par_inside = effective_cores > 1;
-            trial_seeds
-                .iter()
-                .enumerate()
-                .map(|(idx, &s)| {
-                    finalize_trial(run_single_trial(
-                        &prepared,
-                        &config,
-                        idx,
-                        s,
-                        effective_stop_target,
-                        effective_stop,
-                        par_inside,
-                    ))
-                })
-                .collect()
-        }
-        ParallelMode::Trials => {
-            if effective_cores > 1 {
-                trial_seeds
-                    .par_iter()
-                    .enumerate()
-                    .map(|(idx, &s)| {
-                        finalize_trial(run_single_trial(
-                            &prepared,
-                            &config,
-                            idx,
-                            s,
-                            effective_stop_target,
-                            effective_stop,
-                            false,
-                        ))
-                    })
-                    .collect()
-            } else {
+    let run_trials = || -> Result<Vec<BatchTrialRecord>, String> {
+        match opts.parallel_mode {
+            ParallelMode::Inside => {
+                let par_inside = effective_cores > 1;
                 trial_seeds
                     .iter()
                     .enumerate()
                     .map(|(idx, &s)| {
-                        finalize_trial(run_single_trial(
-                            &prepared,
-                            &config,
-                            idx,
-                            s,
-                            effective_stop_target,
-                            effective_stop,
-                            false,
-                        ))
+                        prepared
+                            .run_trial(idx, s, effective_stop_target, effective_stop, par_inside)
+                            .map(finalize_trial)
                     })
                     .collect()
+            }
+            ParallelMode::Trials => {
+                if effective_cores > 1 {
+                    trial_seeds
+                        .par_iter()
+                        .enumerate()
+                        .map(|(idx, &s)| {
+                            prepared
+                                .run_trial(idx, s, effective_stop_target, effective_stop, false)
+                                .map(finalize_trial)
+                        })
+                        .collect()
+                } else {
+                    trial_seeds
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, &s)| {
+                            prepared
+                                .run_trial(idx, s, effective_stop_target, effective_stop, false)
+                                .map(finalize_trial)
+                        })
+                        .collect()
+                }
             }
         }
     };
 
     let t_batch = Instant::now();
     let batch_records: Vec<BatchTrialRecord> = if effective_cores <= 1 {
-        run_trials()
+        run_trials()?
     } else {
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(effective_cores)
             .build()
             .map_err(|e| format!("failed to build rayon thread pool: {}", e))?;
-        pool.install(run_trials)
+        pool.install(run_trials)?
     };
     let batch_wall_s = t_batch.elapsed().as_secs_f64();
     let best_witness_bits = best_witness
@@ -4687,8 +5178,8 @@ mod tests {
                 kw_windows: 0,
                 enable_rcm_reorder: false,
             };
-            let seq = run_single_trial(&prep, &cfg, 0, 42, None, false, false);
-            let par = run_single_trial(&prep, &cfg, 0, 42, None, false, true);
+            let seq = run_single_trial(&prep, &cfg, 0, 42, None, false, false).unwrap();
+            let par = run_single_trial(&prep, &cfg, 0, 42, None, false, true).unwrap();
             assert_eq!(seq.best_cut, par.best_cut);
             assert_eq!(seq.state_fingerprint, par.state_fingerprint);
             assert_eq!(seq.best_bits, par.best_bits);
@@ -4779,8 +5270,8 @@ mod tests {
                 kw_windows: 0,
                 enable_rcm_reorder: false,
             };
-            let seq = run_single_trial(&prep, &cfg, 0, 77, None, false, false);
-            let par = run_single_trial(&prep, &cfg, 0, 77, None, false, true);
+            let seq = run_single_trial(&prep, &cfg, 0, 77, None, false, false).unwrap();
+            let par = run_single_trial(&prep, &cfg, 0, 77, None, false, true).unwrap();
             assert_eq!(seq.best_cut, par.best_cut);
             assert_eq!(seq.state_fingerprint, par.state_fingerprint);
             assert_eq!(seq.best_bits, par.best_bits);
@@ -4887,7 +5378,7 @@ mod tests {
                 kw_windows: 0,
                 enable_rcm_reorder: false,
             };
-            let res = run_single_trial(&prep, &cfg, 0, 123, None, false, false);
+            let res = run_single_trial(&prep, &cfg, 0, 123, None, false, false).unwrap();
             assert_eq!(res.best_cut, g.calculate_cut_bits(&res.best_bits));
             assert_eq!(
                 res.best_cut,
@@ -5007,7 +5498,7 @@ mod tests {
             kw_windows: 0,
             enable_rcm_reorder: false,
         };
-        let trial = run_single_trial(&prep, &cfg, 0, 1, None, false, false);
+        let trial = run_single_trial(&prep, &cfg, 0, 1, None, false, false).unwrap();
         let raw_e = eval_raw_ising(sample, &trial.best_bits);
         assert_eq!(g.ising_energy_from_objective(trial.best_cut), raw_e);
 
@@ -5032,7 +5523,7 @@ mod tests {
                 None,
             )
             .unwrap();
-            let tr = run_single_trial(&prepf, &cfgf, 0, 1, None, false, false);
+            let tr = run_single_trial(&prepf, &cfgf, 0, 1, None, false, false).unwrap();
             let expected_raw_e = eval_raw_ising(&text, &tr.best_bits);
             assert_eq!(gf.ising_energy_from_objective(tr.best_cut), expected_raw_e);
             let batch = run_solve_batch(
@@ -5280,8 +5771,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(prep_msc.executed_kernel_name(&cfg_sa_msc), "sa-msc-64way");
-        let seq_msc = run_single_trial(&prep_msc, &cfg_sa_msc, 0, 11, None, false, false);
-        let par_msc = run_single_trial(&prep_msc, &cfg_sa_msc, 0, 11, None, false, true);
+        let seq_msc = run_single_trial(&prep_msc, &cfg_sa_msc, 0, 11, None, false, false).unwrap();
+        let par_msc = run_single_trial(&prep_msc, &cfg_sa_msc, 0, 11, None, false, true).unwrap();
         assert_eq!(seq_msc.best_cut, par_msc.best_cut);
         assert_eq!(seq_msc.best_bits, par_msc.best_bits);
         assert_eq!(seq_msc.state_fingerprint, par_msc.state_fingerprint);
@@ -5362,8 +5853,8 @@ mod tests {
             None,
         )
         .unwrap();
-        let seq_s = run_single_trial(&prep_scalar, &cfg_sa_scalar, 0, 23, None, false, false);
-        let par_s = run_single_trial(&prep_scalar, &cfg_sa_scalar, 0, 23, None, false, true);
+        let seq_s = run_single_trial(&prep_scalar, &cfg_sa_scalar, 0, 23, None, false, false).unwrap();
+        let par_s = run_single_trial(&prep_scalar, &cfg_sa_scalar, 0, 23, None, false, true).unwrap();
         assert_eq!(seq_s.best_cut, par_s.best_cut);
         assert_eq!(seq_s.best_bits, par_s.best_bits);
         assert_eq!(seq_s.state_fingerprint, par_s.state_fingerprint);
@@ -5421,7 +5912,7 @@ mod tests {
             kw_windows: 0,
             enable_rcm_reorder: false,
         };
-        let res = run_single_trial(&prep, &cfg, 0, 99, None, false, false);
+        let res = run_single_trial(&prep, &cfg, 0, 99, None, false, false).unwrap();
         assert_eq!(res.checkpoints.len(), 1);
         assert_eq!(res.checkpoints[0].best_cut_post_dynamics, seed_cut);
         assert_eq!(res.best_cut, seed_cut);
@@ -5584,8 +6075,8 @@ mod tests {
             )
             .unwrap()
             .with_kw_seed(Some(kw_bits_even.clone()));
-            let seq = run_single_trial(&prep, &cfg, 0, seed_even, None, false, false);
-            let par = run_single_trial(&prep, &cfg, 0, seed_even, None, false, true);
+            let seq = run_single_trial(&prep, &cfg, 0, seed_even, None, false, false).unwrap();
+            let par = run_single_trial(&prep, &cfg, 0, seed_even, None, false, true).unwrap();
             assert_eq!(seq.best_cut, par.best_cut);
             assert_eq!(seq.best_bits, par.best_bits);
             assert_eq!(seq.state_fingerprint, par.state_fingerprint);
@@ -5645,8 +6136,8 @@ mod tests {
         )
         .unwrap()
         .with_kw_seed(Some(kw_bits_odd));
-        let seq_sa = run_single_trial(&prep_sa, &cfg_sa, 0, seed_odd, None, false, false);
-        let par_sa = run_single_trial(&prep_sa, &cfg_sa, 0, seed_odd, None, false, true);
+        let seq_sa = run_single_trial(&prep_sa, &cfg_sa, 0, seed_odd, None, false, false).unwrap();
+        let par_sa = run_single_trial(&prep_sa, &cfg_sa, 0, seed_odd, None, false, true).unwrap();
         assert_eq!(seq_sa.best_cut, par_sa.best_cut);
         assert_eq!(seq_sa.best_bits, par_sa.best_bits);
         assert_eq!(seq_sa.state_fingerprint, par_sa.state_fingerprint);
@@ -5699,8 +6190,8 @@ mod tests {
             let mut quench_cfg = base_cfg.clone();
             quench_cfg.quench = true;
 
-            let r_no_q = run_single_trial(&prep, &base_cfg, 0, 19, None, false, false);
-            let r_q = run_single_trial(&prep, &quench_cfg, 0, 19, None, false, false);
+            let r_no_q = run_single_trial(&prep, &base_cfg, 0, 19, None, false, false).unwrap();
+            let r_q = run_single_trial(&prep, &quench_cfg, 0, 19, None, false, false).unwrap();
             assert_eq!(r_no_q.checkpoints.len(), 4);
             assert_eq!(r_q.checkpoints.len(), 4);
             for c in 0..3 {
@@ -5758,8 +6249,8 @@ mod tests {
                 false,
             )
             .unwrap();
-            let seq = run_single_trial(&prep, &cfg, 0, 13, None, false, false);
-            let par = run_single_trial(&prep, &cfg, 0, 13, None, false, true);
+            let seq = run_single_trial(&prep, &cfg, 0, 13, None, false, false).unwrap();
+            let par = run_single_trial(&prep, &cfg, 0, 13, None, false, true).unwrap();
             assert_eq!(seq.best_cut, par.best_cut);
             assert_eq!(seq.best_bits, par.best_bits);
             assert_eq!(seq.state_fingerprint, par.state_fingerprint);
@@ -5774,7 +6265,7 @@ mod tests {
             let mut cfg_no_rgcx = cfg.clone();
             cfg_no_rgcx.no_rgcx = true;
             cfg_no_rgcx.sweeps = 32;
-            let trial_proj = run_single_trial(&prep, &cfg_no_rgcx, 0, 13, None, false, false);
+            let trial_proj = run_single_trial(&prep, &cfg_no_rgcx, 0, 13, None, false, false).unwrap();
             let direct_proj = crate::s3::solve_s3_f32_w8(
                 &g,
                 &vc,
@@ -5817,7 +6308,7 @@ mod tests {
 
             let mut cfg_r4 = cfg;
             cfg_r4.replicas = 4;
-            let res_r4 = run_single_trial(&prep, &cfg_r4, 0, 13, None, false, false);
+            let res_r4 = run_single_trial(&prep, &cfg_r4, 0, 13, None, false, false).unwrap();
             assert_eq!(res_r4.best_cut, g.calculate_cut_bits(&res_r4.best_bits));
             assert!(res_r4.best_cut > zero_cut);
         }
@@ -5983,8 +6474,8 @@ mod tests {
                              seed: u64|
          -> (i64, Vec<u64>, String) {
             let graph = &prepared.graph;
-            let coloring = &prepared.coloring;
-            let metro_graph = prepared.general_metro_graph.as_ref().unwrap();
+            let coloring = prepared.coloring().unwrap();
+            let metro_graph = prepared.general_metro_graph().unwrap();
             let n = graph.num_nodes();
             let r = cfg.replicas;
             let num_words = graph.num_words();
@@ -6114,8 +6605,8 @@ mod tests {
         .unwrap();
 
         for prep in [&prep_no_cut, &prep_with_cut, &prep_warm_no_kw, &prep_cold] {
-            assert!(prep.general_metro_graph.is_some());
-            assert!(prep.msc_graph.is_none());
+            assert!(prep.general_metro_graph().is_some());
+            assert!(prep.msc_graph().is_none());
         }
         assert_eq!(prep_no_cut.kw_seed_cut(), Some(kw_cut));
         assert_eq!(prep_with_cut.kw_seed_cut(), Some(kw_cut));
@@ -6124,7 +6615,7 @@ mod tests {
 
         let mut base_cfg = SolveConfig::auto_for(&prof, false);
         base_cfg.kernel = KernelKind::MetropolisMsc;
-        base_cfg.replicas = 8;
+        base_cfg.replicas = 64;
         base_cfg.sweeps = 16;
         base_cfg.interval = 4;
         base_cfg.warmup_sweeps = 4;
@@ -6137,10 +6628,10 @@ mod tests {
             cfg.warm_start_random_frac = rand_frac;
 
             let (ref_kw_cut, ref_kw_bits, ref_kw_fp) = run_ref_trial(&prep_no_cut, &cfg, 99);
-            let r_no_cut_seq = run_single_trial(&prep_no_cut, &cfg, 0, 99, None, false, false);
-            let r_no_cut_par = run_single_trial(&prep_no_cut, &cfg, 0, 99, None, false, true);
-            let r_with_cut_seq = run_single_trial(&prep_with_cut, &cfg, 0, 99, None, false, false);
-            let r_with_cut_par = run_single_trial(&prep_with_cut, &cfg, 0, 99, None, false, true);
+            let r_no_cut_seq = run_single_trial(&prep_no_cut, &cfg, 0, 99, None, false, false).unwrap();
+            let r_no_cut_par = run_single_trial(&prep_no_cut, &cfg, 0, 99, None, false, true).unwrap();
+            let r_with_cut_seq = run_single_trial(&prep_with_cut, &cfg, 0, 99, None, false, false).unwrap();
+            let r_with_cut_par = run_single_trial(&prep_with_cut, &cfg, 0, 99, None, false, true).unwrap();
             for res in [&r_no_cut_seq, &r_no_cut_par, &r_with_cut_seq, &r_with_cut_par] {
                 assert_eq!(res.best_cut, ref_kw_cut);
                 assert_eq!(res.best_bits, ref_kw_bits);
@@ -6151,8 +6642,8 @@ mod tests {
             }
 
             let (ref_w_cut, ref_w_bits, ref_w_fp) = run_ref_trial(&prep_warm_no_kw, &cfg, 99);
-            let r_w_seq = run_single_trial(&prep_warm_no_kw, &cfg, 0, 99, None, false, false);
-            let r_w_par = run_single_trial(&prep_warm_no_kw, &cfg, 0, 99, None, false, true);
+            let r_w_seq = run_single_trial(&prep_warm_no_kw, &cfg, 0, 99, None, false, false).unwrap();
+            let r_w_par = run_single_trial(&prep_warm_no_kw, &cfg, 0, 99, None, false, true).unwrap();
             for res in [&r_w_seq, &r_w_par] {
                 assert_eq!(res.best_cut, ref_w_cut);
                 assert_eq!(res.best_bits, ref_w_bits);
@@ -6164,8 +6655,8 @@ mod tests {
         let mut cfg_cold = base_cfg;
         cfg_cold.warm_start_mwpm = false;
         let (ref_c_cut, ref_c_bits, ref_c_fp) = run_ref_trial(&prep_cold, &cfg_cold, 99);
-        let r_cold_seq = run_single_trial(&prep_cold, &cfg_cold, 0, 99, None, false, false);
-        let r_cold_par = run_single_trial(&prep_cold, &cfg_cold, 0, 99, None, false, true);
+        let r_cold_seq = run_single_trial(&prep_cold, &cfg_cold, 0, 99, None, false, false).unwrap();
+        let r_cold_par = run_single_trial(&prep_cold, &cfg_cold, 0, 99, None, false, true).unwrap();
         for res in [&r_cold_seq, &r_cold_par] {
             assert_eq!(res.best_cut, ref_c_cut);
             assert_eq!(res.best_bits, ref_c_bits);

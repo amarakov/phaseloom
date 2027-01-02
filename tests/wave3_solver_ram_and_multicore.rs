@@ -16,8 +16,8 @@ use phaseloom::s3::{
     S3FastConfig, S3RetractionMode, S3StateF32W8, S3StateF64, S3StateF64W4,
 };
 use phaseloom::solver::{
-    estimate_s3_f32_working_set_bytes, estimate_trial_working_set_bytes, run_single_trial,
-    run_solve_batch, BatchRunOptions, PreparedSolver, TRIAL_RAM_BUDGET_BYTES,
+    estimate_s3_f32_working_set_bytes, run_single_trial, run_solve_batch, BatchRunOptions,
+    PreparedSolver, ResourcePlan, TRIAL_RAM_BUDGET_BYTES,
 };
 use phaseloom::torus_cert::{
     certify_torus_graph, project_mwpm_seam_spins, warm_start_seam_coords,
@@ -120,8 +120,9 @@ fn issue20_general_metropolis_ram_estimate_and_pooled_vs_persistent_h_eff_parity
         false,
     )
     .unwrap();
-    assert!(prep_msc.msc_graph.is_some());
-    assert!(prep_msc.general_metro_graph.is_none());
+    assert!(prep_msc.msc_graph().is_some());
+    assert!(prep_msc.coloring().is_none());
+    assert!(prep_msc.general_metro_graph().is_none());
 
     let (n_odd, e_odd) = generate_torus_edges(TorusDim::D2, 7, 13).unwrap();
     let g_odd_deg4 = Graph::from_edges(n_odd, e_odd).unwrap();
@@ -136,8 +137,8 @@ fn issue20_general_metropolis_ram_estimate_and_pooled_vs_persistent_h_eff_parity
         false,
     )
     .unwrap();
-    assert!(prep_odd.msc_graph.is_none());
-    assert!(prep_odd.general_metro_graph.is_some());
+    assert!(prep_odd.msc_graph().is_none());
+    assert!(prep_odd.general_metro_graph().is_some());
 
     let g_csr = build_sparse_csr_graph(128, 420, 30, 45, 29);
     let vc_csr = VertexColoring::compute(&g_csr);
@@ -151,8 +152,8 @@ fn issue20_general_metropolis_ram_estimate_and_pooled_vs_persistent_h_eff_parity
         false,
     )
     .unwrap();
-    assert!(prep_csr.msc_graph.is_none());
-    assert!(prep_csr.general_metro_graph.is_some());
+    assert!(prep_csr.msc_graph().is_none());
+    assert!(prep_csr.general_metro_graph().is_some());
 
     let mut cfg = SolveConfig {
         kernel: KernelKind::MetropolisMsc,
@@ -193,33 +194,66 @@ fn issue20_general_metropolis_ram_estimate_and_pooled_vs_persistent_h_eff_parity
     let ws_msc_8 = prep_msc.estimate_trial_working_set_bytes(&cfg_no_rgcx, 8);
     assert_eq!(ws_msc_1, ws_msc_8);
 
-    let est_s3_f32 = estimate_trial_working_set_bytes(KernelKind::S3, 1000, 16);
-    let est_s3_f64 = estimate_trial_working_set_bytes(KernelKind::S3, 1000, 12);
-    assert!(est_s3_f32 < est_s3_f64);
+    let (ns3, es3) = generate_torus_edges(TorusDim::D2, 8, 99).unwrap();
+    let gs3 = Graph::from_edges(ns3, es3).unwrap();
+    let vcs3 = VertexColoring::compute(&gs3);
+    let ps3 = GraphProfile::analyze(&gs3, &vcs3);
+    let mut cfg_s3_f32 = cfg.clone();
+    cfg_s3_f32.kernel = KernelKind::S3;
+    cfg_s3_f32.replicas = 16;
+    let mut cfg_s3_f64 = cfg.clone();
+    cfg_s3_f64.kernel = KernelKind::S3;
+    cfg_s3_f64.replicas = 12;
+    let prep_s3_f32 =
+        PreparedSolver::prepare(gs3.clone(), vcs3.clone(), ps3.clone(), &cfg_s3_f32, None).unwrap();
+    let prep_s3_f64 = PreparedSolver::prepare(gs3, vcs3, ps3, &cfg_s3_f64, None).unwrap();
+    let plan_s3_f32 = ResourcePlan::compile(
+        &prep_s3_f32,
+        &cfg_s3_f32,
+        1,
+        1,
+        ParallelMode::Inside,
+        false,
+        TRIAL_RAM_BUDGET_BYTES,
+        false,
+    )
+    .unwrap();
+    let plan_s3_f64 = ResourcePlan::compile(
+        &prep_s3_f64,
+        &cfg_s3_f64,
+        1,
+        1,
+        ParallelMode::Inside,
+        false,
+        TRIAL_RAM_BUDGET_BYTES,
+        false,
+    )
+    .unwrap();
+    assert!(plan_s3_f32.per_trial_bytes < plan_s3_f64.per_trial_bytes);
 
     for (prep, g) in [(&prep_csr, &g_csr), (&prep_odd, &g_odd_deg4)] {
         for &no_rgcx in &[false, true] {
             for &(sa_cooling, quench) in &[(false, false), (true, true)] {
-                cfg.replicas = 8;
+                cfg.replicas = 64;
                 cfg.no_rgcx = no_rgcx;
                 cfg.temp_final = if sa_cooling { Some(0.2) } else { None };
                 cfg.quench = quench;
 
-                let res_seq = run_single_trial(prep, &cfg, 0, 77, None, false, false);
+                let res_seq = run_single_trial(prep, &cfg, 0, 77, None, false, false).unwrap();
 
                 let pool2 = rayon::ThreadPoolBuilder::new()
                     .num_threads(2)
                     .build()
                     .unwrap();
                 let res_pooled =
-                    pool2.install(|| run_single_trial(prep, &cfg, 0, 77, None, false, true));
+                    pool2.install(|| run_single_trial(prep, &cfg, 0, 77, None, false, true)).unwrap();
 
                 let pool8 = rayon::ThreadPoolBuilder::new()
                     .num_threads(8)
                     .build()
                     .unwrap();
                 let res_persistent =
-                    pool8.install(|| run_single_trial(prep, &cfg, 0, 77, None, false, true));
+                    pool8.install(|| run_single_trial(prep, &cfg, 0, 77, None, false, true)).unwrap();
 
                 assert_eq!(res_seq.best_cut, res_pooled.best_cut);
                 assert_eq!(res_seq.best_bits, res_pooled.best_bits);
@@ -254,7 +288,7 @@ fn issue20_general_metropolis_ram_estimate_and_pooled_vs_persistent_h_eff_parity
     .unwrap();
     let cfg_ferro = SolveConfig {
         kernel: KernelKind::MetropolisMsc,
-        replicas: 4,
+        replicas: 64,
         sweeps: 64,
         warmup_sweeps: 16,
         interval: 16,
@@ -273,12 +307,12 @@ fn issue20_general_metropolis_ram_estimate_and_pooled_vs_persistent_h_eff_parity
         kw_windows: 0,
         enable_rcm_reorder: false,
     };
-    let f_seq = run_single_trial(&prep_ferro, &cfg_ferro, 0, 123, None, false, false);
+    let f_seq = run_single_trial(&prep_ferro, &cfg_ferro, 0, 123, None, false, false).unwrap();
     let pool4 = rayon::ThreadPoolBuilder::new()
         .num_threads(4)
         .build()
         .unwrap();
-    let f_pers = pool4.install(|| run_single_trial(&prep_ferro, &cfg_ferro, 0, 123, None, false, true));
+    let f_pers = pool4.install(|| run_single_trial(&prep_ferro, &cfg_ferro, 0, 123, None, false, true)).unwrap();
     assert_eq!(f_seq.best_cut, f_pers.best_cut);
     assert_eq!(f_seq.best_bits, f_pers.best_bits);
     assert_eq!(f_seq.state_fingerprint, f_pers.state_fingerprint);
@@ -493,7 +527,7 @@ fn issue23_zero_csr_clones_in_prepared_solver_and_exact_bit_parity() {
     )
     .unwrap();
     assert!(prep_s1.borrows_graph_coloring());
-    assert_eq!(prep_s1.s1_graph.as_ref().unwrap().heap_bytes(), 0);
+    assert_eq!(prep_s1.s1_graph().unwrap().heap_bytes(), 0);
 
     let prep_s3 = PreparedSolver::build_with_rcm(
         g_field.clone(),
@@ -505,7 +539,7 @@ fn issue23_zero_csr_clones_in_prepared_solver_and_exact_bit_parity() {
     )
     .unwrap();
     assert!(prep_s3.borrows_graph_coloring());
-    assert_eq!(prep_s3.s3_graph.as_ref().unwrap().heap_bytes(), 0);
+    assert_eq!(prep_s3.s3_graph().unwrap().heap_bytes(), 0);
 
     let prep_metro = PreparedSolver::build_with_rcm(
         g_field,
@@ -518,7 +552,7 @@ fn issue23_zero_csr_clones_in_prepared_solver_and_exact_bit_parity() {
     .unwrap();
     assert!(prep_metro.borrows_graph_coloring());
     assert_eq!(
-        prep_metro.general_metro_graph.as_ref().unwrap().heap_bytes(),
+        prep_metro.general_metro_graph().unwrap().heap_bytes(),
         0
     );
 }
@@ -582,7 +616,7 @@ fn issue24_msc_multicore_sublattice_and_pack_unpack_par_determinism() {
         false,
     )
     .unwrap();
-    assert!(prep_med.msc_graph.is_some());
+    assert!(prep_med.msc_graph().is_some());
 
     for &replicas in &[64usize, 128] {
         for &(sa_cooling, quench, no_rgcx) in &[
@@ -611,14 +645,14 @@ fn issue24_msc_multicore_sublattice_and_pack_unpack_par_determinism() {
                 kw_windows: 0,
                 enable_rcm_reorder: false,
             };
-            let seq = run_single_trial(&prep_med, &cfg, 0, 17, None, false, false);
+            let seq = run_single_trial(&prep_med, &cfg, 0, 17, None, false, false).unwrap();
             for &threads in &[4usize, 8] {
                 let pool = rayon::ThreadPoolBuilder::new()
                     .num_threads(threads)
                     .build()
                     .unwrap();
                 let par =
-                    pool.install(|| run_single_trial(&prep_med, &cfg, 0, 17, None, false, true));
+                    pool.install(|| run_single_trial(&prep_med, &cfg, 0, 17, None, false, true)).unwrap();
                 assert_eq!(seq.best_cut, par.best_cut);
                 assert_eq!(seq.best_bits, par.best_bits);
                 assert_eq!(seq.state_fingerprint, par.state_fingerprint);
@@ -664,14 +698,14 @@ fn issue24_msc_multicore_sublattice_and_pack_unpack_par_determinism() {
                 kw_windows: 0,
                 enable_rcm_reorder: false,
             };
-            let seq = run_single_trial(&prep_s3, &cfg, 0, 91, None, false, false);
+            let seq = run_single_trial(&prep_s3, &cfg, 0, 91, None, false, false).unwrap();
             for &threads in &[3usize, 5, 7] {
                 let pool = rayon::ThreadPoolBuilder::new()
                     .num_threads(threads)
                     .build()
                     .unwrap();
                 let par =
-                    pool.install(|| run_single_trial(&prep_s3, &cfg, 0, 91, None, false, true));
+                    pool.install(|| run_single_trial(&prep_s3, &cfg, 0, 91, None, false, true)).unwrap();
                 assert_eq!(seq.best_cut, par.best_cut);
                 assert_eq!(seq.best_bits, par.best_bits);
                 assert_eq!(seq.state_fingerprint, par.state_fingerprint);
@@ -725,8 +759,8 @@ fn issue25_and_17_s3_f32_no_rgcx_kw_seed_and_early_stop_skips_rgcx() {
             kw_windows: 0,
             enable_rcm_reorder: false,
         };
-        let seq = run_single_trial(&prep_kw, &cfg, 0, 55, None, false, false);
-        let par = run_single_trial(&prep_kw, &cfg, 0, 55, None, false, true);
+        let seq = run_single_trial(&prep_kw, &cfg, 0, 55, None, false, false).unwrap();
+        let par = run_single_trial(&prep_kw, &cfg, 0, 55, None, false, true).unwrap();
         assert_eq!(seq.best_cut, par.best_cut);
         assert_eq!(seq.best_bits, par.best_bits);
         assert_eq!(seq.state_fingerprint, par.state_fingerprint);
@@ -769,7 +803,7 @@ fn issue25_and_17_s3_f32_no_rgcx_kw_seed_and_early_stop_skips_rgcx() {
         kw_windows: 0,
         enable_rcm_reorder: false,
     };
-    let res_early = run_single_trial(&prep_plain, &cfg_early, 0, 55, Some(-1_000_000), true, false);
+    let res_early = run_single_trial(&prep_plain, &cfg_early, 0, 55, Some(-1_000_000), true, false).unwrap();
     assert_eq!(res_early.sweeps_executed, 16);
     assert_eq!(res_early.rgcx_calls, 0);
 
@@ -856,8 +890,8 @@ fn issue28_s1_warm_start_clean_batch_skip_preserves_exact_determinism() {
             kw_windows: 0,
             enable_rcm_reorder: false,
         };
-        let seq = run_single_trial(&prep, &cfg, 0, 88, None, false, false);
-        let par = run_single_trial(&prep, &cfg, 0, 88, None, false, true);
+        let seq = run_single_trial(&prep, &cfg, 0, 88, None, false, false).unwrap();
+        let par = run_single_trial(&prep, &cfg, 0, 88, None, false, true).unwrap();
         assert_eq!(seq.best_cut, par.best_cut);
         assert_eq!(seq.best_bits, par.best_bits);
         assert_eq!(seq.state_fingerprint, par.state_fingerprint);
@@ -1324,13 +1358,13 @@ fn review_item6_general_metropolis_zero_field_global_flip_and_odd_tori_parity() 
             false,
         )
         .unwrap();
-        assert!(prep.general_metro_graph.is_some());
+        assert!(prep.general_metro_graph().is_some());
 
         for schedule in [PairSchedule::Butterfly2, PairSchedule::All] {
             for &quench in &[false, true] {
                 let cfg = SolveConfig {
                     kernel: KernelKind::MetropolisMsc,
-                    replicas: 4,
+                    replicas: 64,
                     sweeps: 64,
                     warmup_sweeps: 16,
                     interval: 16,
@@ -1349,19 +1383,19 @@ fn review_item6_general_metropolis_zero_field_global_flip_and_odd_tori_parity() 
                     kw_windows: 0,
                     enable_rcm_reorder: false,
                 };
-                let r_seq = run_single_trial(&prep, &cfg, 0, 313, None, false, false);
+                let r_seq = run_single_trial(&prep, &cfg, 0, 313, None, false, false).unwrap();
                 let pool2 = rayon::ThreadPoolBuilder::new()
                     .num_threads(2)
                     .build()
                     .unwrap();
                 let r_pool2 =
-                    pool2.install(|| run_single_trial(&prep, &cfg, 0, 313, None, false, true));
+                    pool2.install(|| run_single_trial(&prep, &cfg, 0, 313, None, false, true)).unwrap();
                 let pool4 = rayon::ThreadPoolBuilder::new()
                     .num_threads(4)
                     .build()
                     .unwrap();
                 let r_pers4 =
-                    pool4.install(|| run_single_trial(&prep, &cfg, 0, 313, None, false, true));
+                    pool4.install(|| run_single_trial(&prep, &cfg, 0, 313, None, false, true)).unwrap();
 
                 assert_eq!(r_seq.best_cut, r_pool2.best_cut);
                 assert_eq!(r_seq.best_bits, r_pool2.best_bits);
@@ -1674,12 +1708,12 @@ fn review_item4_and_6_msc_pack_unpack_par_non_multiple_of_64_and_large_par_sub()
         kw_windows: 0,
         enable_rcm_reorder: false,
     };
-    let seq_sq = run_single_trial(&prep_sq, &cfg_sq, 0, 21, None, false, false);
+    let seq_sq = run_single_trial(&prep_sq, &cfg_sq, 0, 21, None, false, false).unwrap();
     let pool4 = rayon::ThreadPoolBuilder::new()
         .num_threads(4)
         .build()
         .unwrap();
-    let par_sq = pool4.install(|| run_single_trial(&prep_sq, &cfg_sq, 0, 21, None, false, true));
+    let par_sq = pool4.install(|| run_single_trial(&prep_sq, &cfg_sq, 0, 21, None, false, true)).unwrap();
     assert_eq!(seq_sq.best_cut, par_sq.best_cut);
     assert_eq!(seq_sq.best_bits, par_sq.best_bits);
     assert_eq!(seq_sq.state_fingerprint, par_sq.state_fingerprint);
@@ -1726,8 +1760,8 @@ fn review_item3_5_6_7_9_s3_batch_ro_over_4096_s1_partial_warm_start_and_ram_guar
                 kw_windows: 0,
                 enable_rcm_reorder: false,
             };
-            let s1 = run_single_trial(&prep, &cfg, 0, 77, None, false, false);
-            let s4 = run_single_trial(&prep, &cfg, 0, 77, None, false, true);
+            let s1 = run_single_trial(&prep, &cfg, 0, 77, None, false, false).unwrap();
+            let s4 = run_single_trial(&prep, &cfg, 0, 77, None, false, true).unwrap();
             assert_eq!(s1.best_cut, s4.best_cut);
             assert_eq!(s1.best_bits, s4.best_bits);
             assert_eq!(s1.state_fingerprint, s4.state_fingerprint);
@@ -1873,7 +1907,7 @@ fn review_item3_5_6_7_9_s3_batch_ro_over_4096_s1_partial_warm_start_and_ram_guar
             enable_rcm_reorder: false,
         };
         let trial_seed = 4242u64;
-        let res_actual = run_single_trial(&prep_ws, &cfg_ws, 0, trial_seed, None, false, false);
+        let res_actual = run_single_trial(&prep_ws, &cfg_ws, 0, trial_seed, None, false, false).unwrap();
 
         let mut all_phases: Vec<Vec<u16>> = Vec::with_capacity(replicas);
         if width == 16 {
@@ -2073,6 +2107,14 @@ fn soundness_guards_c1_c3_s5_s7_s12() {
         let mut c = cfg_zero.clone();
         c.kernel = kernel;
         c.replicas = kernel.lane_width().max(16);
+        assert!(PreparedSolver::prepare(
+            g4_pos.clone(),
+            vc_pos.clone(),
+            prof_pos.clone(),
+            &c,
+            None,
+        )
+        .is_err());
         let prep = PreparedSolver::build_with_rcm(
             g4_pos.clone(),
             vc_pos.clone(),
@@ -2082,9 +2124,7 @@ fn soundness_guards_c1_c3_s5_s7_s12() {
             false,
         )
         .unwrap();
-        let res = run_single_trial(&prep, &c, 0, 1, None, false, false);
-        assert_ne!(res.best_cut, i64::MIN);
-        let _ = g4_pos.ising_energy_from_objective(res.best_cut);
+        assert!(run_single_trial(&prep, &c, 0, 1, None, false, false).is_err());
     }
 
     let vc_a = VertexColoring::compute(&g4_a);
