@@ -2166,9 +2166,9 @@ pub(crate) fn align_and_binarize_s3_f32_batch_ro(
                 let base = w << 6;
                 let end = (base + 64).min(chunk_nodes);
                 let mut words = [0u64; 8];
-                for local_i in base..end {
+                for (local_i, node) in task.phases.iter().enumerate().take(end).skip(base) {
                     let mut a0 = [0.0_f32; 8];
-                    task.phases[local_i][0].store_array(&mut a0);
+                    node[0].store_array(&mut a0);
                     let bit_pos = local_i - base;
                     for (l, word) in words.iter_mut().take(count).enumerate() {
                         *word |= u64::from(a0[l] >= 0.0_f32) << bit_pos;
@@ -2586,8 +2586,7 @@ pub(crate) fn align_and_binarize_s3_f32_batch_ro(
                 let base = w << 6;
                 let end = (base + 64).min(chunk_nodes);
                 let mut words = [0u64; 8];
-                for local_i in base..end {
-                    let node = &task.phases[local_i];
+                for (local_i, node) in task.phases.iter().enumerate().take(end).skip(base) {
                     let mut a0 = [0.0_f32; 8];
                     let mut a1 = [0.0_f32; 8];
                     let mut a2 = [0.0_f32; 8];
@@ -2804,8 +2803,7 @@ pub(crate) fn align_and_binarize_s3_f32_batch_ro(
                 let base = w << 6;
                 let end = (base + 64).min(chunk_nodes);
                 let mut words = [0u64; 8];
-                for local_i in base..end {
-                    let node = &task.phases[local_i];
+                for (local_i, node) in task.phases.iter().enumerate().take(end).skip(base) {
                     let mut a0 = [0.0_f32; 8];
                     let mut a1 = [0.0_f32; 8];
                     let mut a2 = [0.0_f32; 8];

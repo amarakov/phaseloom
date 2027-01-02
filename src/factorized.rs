@@ -5397,11 +5397,9 @@ pub fn solve_factorized(
         let f64_scratch_max_slots = |elem_bytes: usize| -> usize {
             let max_par = effective_cores.min(num_batches).max(1);
             let buf_bytes = model.num_meas.saturating_mul(elem_bytes);
-            if buf_bytes == 0 {
-                max_par
-            } else {
-                (F64_SCRATCH_RAM_BUDGET_BYTES / buf_bytes).clamp(1, max_par)
-            }
+            F64_SCRATCH_RAM_BUDGET_BYTES
+                .checked_div(buf_bytes)
+                .map_or(max_par, |slots| slots.clamp(1, max_par))
         };
         let s1_f64_scratch: BoundedScratchPool<Vec<[[f64; 8]; 2]>> =
             BoundedScratchPool::new(f64_scratch_max_slots(std::mem::size_of::<[[f64; 8]; 2]>()));
