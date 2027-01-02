@@ -537,8 +537,7 @@ pub fn estimate_s3_f32_working_set_bytes(
     let bits_bytes = replicas
         .saturating_add(1)
         .saturating_mul(words.saturating_mul(8));
-    let padded_lanes = replicas.div_ceil(8).saturating_mul(8);
-    let batch_bytes = padded_lanes.saturating_mul(num_nodes.saturating_mul(16));
+    let batch_bytes = replicas.saturating_mul(num_nodes.saturating_mul(16));
     let rep_cont_bytes = if no_rgcx || replicas < 2 {
         0
     } else {
@@ -546,7 +545,7 @@ pub fn estimate_s3_f32_working_set_bytes(
     };
     let scratch_node_bytes = if s3_random_cuts <= 7 { 2 } else { 9 };
     let align_workers = if no_rgcx || replicas < 2 {
-        replicas.min(8)
+        crate::s3::s3_f32_max_batch_width(replicas)
     } else {
         workers.min(replicas).max(1)
     };

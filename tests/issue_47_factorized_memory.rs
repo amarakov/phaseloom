@@ -156,7 +156,8 @@ fn working_set_estimator_and_ram_admission_guard() {
         false,
         1,
     );
-    assert!(ws_lanes_4 > ws_lanes_8);
+    assert!(ws_lanes_4 < ws_lanes_8);
+    assert_eq!(ws_lanes_8 - ws_lanes_4, 10_000 * 64 - 10_000 * 4);
 
     let model = build_model(32, 24, Vec::new());
     assert!(!model.f32_shadows_initialized());
