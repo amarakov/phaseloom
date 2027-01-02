@@ -2689,6 +2689,13 @@ impl S1StateW8 {
         }
     }
 
+    pub fn fill_lane(&mut self, lane: usize, mut f: impl FnMut(usize) -> u16) {
+        assert!(lane < 8);
+        for (i, node) in self.phases.iter_mut().enumerate() {
+            node.0[lane] = f(i);
+        }
+    }
+
     pub fn align_and_binarize_bisector64(
         &self,
         graph: &Graph,
@@ -2722,6 +2729,37 @@ impl S1StateW8 {
         }
     }
 
+    pub fn align_and_binarize_bisector64_bits_only(
+        &self,
+        graph: &Graph,
+        dst_bits: &mut [&mut [u64]; 8],
+    ) -> [i64; 8] {
+        assert!(!graph.has_fields());
+        let n = self.phases.len();
+        assert_eq!(n, graph.num_nodes());
+        let num_words = n.div_ceil(64);
+        for bits in dst_bits.iter() {
+            assert!(bits.len() >= num_words);
+        }
+        let edges = graph.edges();
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        {
+            let (best_cuts, best_thetas) = if graph.weights_fit_i8() {
+                bisector64_best_w8_neon(&self.phases, edges)
+            } else {
+                bisector64_best_w8_portable(&self.phases, edges)
+            };
+            rotate_binarize_w8_neon(&self.phases, best_thetas, dst_bits);
+            best_cuts
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+        {
+            let (best_cuts, best_thetas) = bisector64_best_w8_portable(&self.phases, edges);
+            rotate_binarize_w8_portable(&self.phases, best_thetas, dst_bits);
+            best_cuts
+        }
+    }
+
     pub fn unpack_and_binarize_pinned_axis(
         &self,
         graph: &Graph,
@@ -2743,6 +2781,29 @@ impl S1StateW8 {
         #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
         {
             unpack_binarize_pinned_w8_portable(&self.phases, dst_phases, dst_bits);
+            pinned_axis_obj_w8_portable(&self.phases, graph)
+        }
+    }
+
+    pub fn binarize_pinned_axis_bits_only(
+        &self,
+        graph: &Graph,
+        dst_bits: &mut [&mut [u64]; 8],
+    ) -> [i64; 8] {
+        let n = self.phases.len();
+        assert_eq!(n, graph.num_nodes());
+        let num_words = graph.num_words();
+        for bits in dst_bits.iter() {
+            assert!(bits.len() >= num_words);
+        }
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        {
+            binarize_pinned_w8_neon(&self.phases, dst_bits);
+            pinned_axis_obj_w8_neon(&self.phases, graph)
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+        {
+            binarize_pinned_w8_portable(&self.phases, dst_bits);
             pinned_axis_obj_w8_portable(&self.phases, graph)
         }
     }
@@ -3119,6 +3180,13 @@ impl S1StateW16 {
         }
     }
 
+    pub fn fill_lane(&mut self, lane: usize, mut f: impl FnMut(usize) -> u16) {
+        assert!(lane < 16);
+        for (i, node) in self.phases.iter_mut().enumerate() {
+            node.0[lane] = f(i);
+        }
+    }
+
     pub fn align_and_binarize_bisector64(
         &self,
         graph: &Graph,
@@ -3152,6 +3220,37 @@ impl S1StateW16 {
         }
     }
 
+    pub fn align_and_binarize_bisector64_bits_only(
+        &self,
+        graph: &Graph,
+        dst_bits: &mut [&mut [u64]; 16],
+    ) -> [i64; 16] {
+        assert!(!graph.has_fields());
+        let n = self.phases.len();
+        assert_eq!(n, graph.num_nodes());
+        let num_words = n.div_ceil(64);
+        for bits in dst_bits.iter() {
+            assert!(bits.len() >= num_words);
+        }
+        let edges = graph.edges();
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        {
+            let (best_cuts, best_thetas) = if graph.weights_fit_i8() {
+                bisector64_best_w16_neon(&self.phases, edges)
+            } else {
+                bisector64_best_w16_portable(&self.phases, edges)
+            };
+            rotate_binarize_w16_neon(&self.phases, best_thetas, dst_bits);
+            best_cuts
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+        {
+            let (best_cuts, best_thetas) = bisector64_best_w16_portable(&self.phases, edges);
+            rotate_binarize_w16_portable(&self.phases, best_thetas, dst_bits);
+            best_cuts
+        }
+    }
+
     pub fn unpack_and_binarize_pinned_axis(
         &self,
         graph: &Graph,
@@ -3173,6 +3272,29 @@ impl S1StateW16 {
         #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
         {
             unpack_binarize_pinned_w16_portable(&self.phases, dst_phases, dst_bits);
+            pinned_axis_obj_w16_portable(&self.phases, graph)
+        }
+    }
+
+    pub fn binarize_pinned_axis_bits_only(
+        &self,
+        graph: &Graph,
+        dst_bits: &mut [&mut [u64]; 16],
+    ) -> [i64; 16] {
+        let n = self.phases.len();
+        assert_eq!(n, graph.num_nodes());
+        let num_words = graph.num_words();
+        for bits in dst_bits.iter() {
+            assert!(bits.len() >= num_words);
+        }
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        {
+            binarize_pinned_w16_neon(&self.phases, dst_bits);
+            pinned_axis_obj_w16_neon(&self.phases, graph)
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+        {
+            binarize_pinned_w16_portable(&self.phases, dst_bits);
             pinned_axis_obj_w16_portable(&self.phases, graph)
         }
     }
@@ -3329,11 +3451,33 @@ fn rotate_unpack_binarize_w8_neon(
     dst_phases: &mut [&mut [u16]; 8],
     dst_bits: &mut [&mut [u64]; 8],
 ) {
+    rotate_unpack_binarize_w8_neon_inner::<true>(phases, best_thetas, dst_phases, dst_bits);
+}
+
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+fn rotate_binarize_w8_neon(
+    phases: &[Lane8],
+    best_thetas: [u16; 8],
+    dst_bits: &mut [&mut [u64]; 8],
+) {
+    let mut empty: [&mut [u16]; 8] = Default::default();
+    rotate_unpack_binarize_w8_neon_inner::<false>(phases, best_thetas, &mut empty, dst_bits);
+}
+
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+fn rotate_unpack_binarize_w8_neon_inner<const WRITE_PHASES: bool>(
+    phases: &[Lane8],
+    best_thetas: [u16; 8],
+    dst_phases: &mut [&mut [u16]; 8],
+    dst_bits: &mut [&mut [u64]; 8],
+) {
     use std::arch::aarch64::*;
     let n = phases.len();
     let full_words = n / 64;
     assert!(full_words * 64 <= n);
-    assert!(dst_phases.iter().all(|p| p.len() == n));
+    if WRITE_PHASES {
+        assert!(dst_phases.iter().all(|p| p.len() == n));
+    }
     assert!(dst_bits.iter().all(|b| b.len() >= n.div_ceil(64)));
 
     unsafe {
@@ -3360,7 +3504,9 @@ fn rotate_unpack_binarize_w8_neon(
                     vsubq_u16(vld1q_u16(p_ptr.add(56)), v_theta),
                 ]);
                 for (lane, &col) in cols.iter().enumerate() {
-                    vst1q_u16(dst_phases[lane].as_mut_ptr().add(base), col);
+                    if WRITE_PHASES {
+                        vst1q_u16(dst_phases[lane].as_mut_ptr().add(base), col);
+                    }
                     let mask = vcgezq_s16(vreinterpretq_s16_u16(col));
                     let byte = vaddvq_u16(vandq_u16(mask, v_bit_weights)) as u64;
                     words[lane] |= byte << shift;
@@ -3382,11 +3528,13 @@ fn rotate_unpack_binarize_w8_neon(
         for (i, lane_vec) in phases.iter().enumerate().skip(tail_start) {
             let word_idx = i >> 6;
             let bit_mask = 1u64 << (i & 63);
-            for lane in 0..8 {
+            for (lane, bits) in dst_bits.iter_mut().enumerate() {
                 let p = lane_vec.0[lane].wrapping_sub(best_thetas[lane]);
-                dst_phases[lane][i] = p;
+                if WRITE_PHASES {
+                    dst_phases[lane][i] = p;
+                }
                 if p < U16_HALF_TURN {
-                    dst_bits[lane][word_idx] |= bit_mask;
+                    bits[word_idx] |= bit_mask;
                 }
             }
         }
@@ -3431,17 +3579,39 @@ fn rotate_unpack_binarize_w8_portable(
     dst_phases: &mut [&mut [u16]; 8],
     dst_bits: &mut [&mut [u64]; 8],
 ) {
+    rotate_unpack_binarize_w8_portable_inner::<true>(phases, best_thetas, dst_phases, dst_bits);
+}
+
+#[cfg(any(test, not(all(target_arch = "aarch64", target_endian = "little"))))]
+fn rotate_binarize_w8_portable(
+    phases: &[Lane8],
+    best_thetas: [u16; 8],
+    dst_bits: &mut [&mut [u64]; 8],
+) {
+    let mut empty: [&mut [u16]; 8] = Default::default();
+    rotate_unpack_binarize_w8_portable_inner::<false>(phases, best_thetas, &mut empty, dst_bits);
+}
+
+#[cfg(any(test, not(all(target_arch = "aarch64", target_endian = "little"))))]
+fn rotate_unpack_binarize_w8_portable_inner<const WRITE_PHASES: bool>(
+    phases: &[Lane8],
+    best_thetas: [u16; 8],
+    dst_phases: &mut [&mut [u16]; 8],
+    dst_bits: &mut [&mut [u64]; 8],
+) {
     for bits in dst_bits.iter_mut() {
         bits.fill(0);
     }
     for (i, lane_vec) in phases.iter().enumerate() {
         let word_idx = i >> 6;
         let bit_mask = 1u64 << (i & 63);
-        for lane in 0..8 {
+        for (lane, bits) in dst_bits.iter_mut().enumerate() {
             let p = lane_vec.0[lane].wrapping_sub(best_thetas[lane]);
-            dst_phases[lane][i] = p;
+            if WRITE_PHASES {
+                dst_phases[lane][i] = p;
+            }
             if p < U16_HALF_TURN {
-                dst_bits[lane][word_idx] |= bit_mask;
+                bits[word_idx] |= bit_mask;
             }
         }
     }
@@ -3646,11 +3816,33 @@ fn rotate_unpack_binarize_w16_neon(
     dst_phases: &mut [&mut [u16]; 16],
     dst_bits: &mut [&mut [u64]; 16],
 ) {
+    rotate_unpack_binarize_w16_neon_inner::<true>(phases, best_thetas, dst_phases, dst_bits);
+}
+
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+fn rotate_binarize_w16_neon(
+    phases: &[Lane16],
+    best_thetas: [u16; 16],
+    dst_bits: &mut [&mut [u64]; 16],
+) {
+    let mut empty: [&mut [u16]; 16] = Default::default();
+    rotate_unpack_binarize_w16_neon_inner::<false>(phases, best_thetas, &mut empty, dst_bits);
+}
+
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+fn rotate_unpack_binarize_w16_neon_inner<const WRITE_PHASES: bool>(
+    phases: &[Lane16],
+    best_thetas: [u16; 16],
+    dst_phases: &mut [&mut [u16]; 16],
+    dst_bits: &mut [&mut [u64]; 16],
+) {
     use std::arch::aarch64::*;
     let n = phases.len();
     let full_words = n / 64;
     assert!(full_words * 64 <= n);
-    assert!(dst_phases.iter().all(|p| p.len() == n));
+    if WRITE_PHASES {
+        assert!(dst_phases.iter().all(|p| p.len() == n));
+    }
     assert!(dst_bits.iter().all(|b| b.len() >= n.div_ceil(64)));
 
     unsafe {
@@ -3678,7 +3870,9 @@ fn rotate_unpack_binarize_w16_neon(
                     vsubq_u16(vld1q_u16(p_ptr.add(112)), v_theta_lo),
                 ]);
                 for (lane, &col) in cols_lo.iter().enumerate() {
-                    vst1q_u16(dst_phases[lane].as_mut_ptr().add(base), col);
+                    if WRITE_PHASES {
+                        vst1q_u16(dst_phases[lane].as_mut_ptr().add(base), col);
+                    }
                     let mask = vcgezq_s16(vreinterpretq_s16_u16(col));
                     let byte = vaddvq_u16(vandq_u16(mask, v_bit_weights)) as u64;
                     words[lane] |= byte << shift;
@@ -3694,7 +3888,9 @@ fn rotate_unpack_binarize_w16_neon(
                     vsubq_u16(vld1q_u16(p_ptr.add(120)), v_theta_hi),
                 ]);
                 for (lane, &col) in cols_hi.iter().enumerate() {
-                    vst1q_u16(dst_phases[lane + 8].as_mut_ptr().add(base), col);
+                    if WRITE_PHASES {
+                        vst1q_u16(dst_phases[lane + 8].as_mut_ptr().add(base), col);
+                    }
                     let mask = vcgezq_s16(vreinterpretq_s16_u16(col));
                     let byte = vaddvq_u16(vandq_u16(mask, v_bit_weights)) as u64;
                     words[lane + 8] |= byte << shift;
@@ -3716,11 +3912,13 @@ fn rotate_unpack_binarize_w16_neon(
         for (i, lane_vec) in phases.iter().enumerate().skip(tail_start) {
             let word_idx = i >> 6;
             let bit_mask = 1u64 << (i & 63);
-            for lane in 0..16 {
+            for (lane, bits) in dst_bits.iter_mut().enumerate() {
                 let p = lane_vec.0[lane].wrapping_sub(best_thetas[lane]);
-                dst_phases[lane][i] = p;
+                if WRITE_PHASES {
+                    dst_phases[lane][i] = p;
+                }
                 if p < U16_HALF_TURN {
-                    dst_bits[lane][word_idx] |= bit_mask;
+                    bits[word_idx] |= bit_mask;
                 }
             }
         }
@@ -3768,17 +3966,39 @@ fn rotate_unpack_binarize_w16_portable(
     dst_phases: &mut [&mut [u16]; 16],
     dst_bits: &mut [&mut [u64]; 16],
 ) {
+    rotate_unpack_binarize_w16_portable_inner::<true>(phases, best_thetas, dst_phases, dst_bits);
+}
+
+#[cfg(any(test, not(all(target_arch = "aarch64", target_endian = "little"))))]
+fn rotate_binarize_w16_portable(
+    phases: &[Lane16],
+    best_thetas: [u16; 16],
+    dst_bits: &mut [&mut [u64]; 16],
+) {
+    let mut empty: [&mut [u16]; 16] = Default::default();
+    rotate_unpack_binarize_w16_portable_inner::<false>(phases, best_thetas, &mut empty, dst_bits);
+}
+
+#[cfg(any(test, not(all(target_arch = "aarch64", target_endian = "little"))))]
+fn rotate_unpack_binarize_w16_portable_inner<const WRITE_PHASES: bool>(
+    phases: &[Lane16],
+    best_thetas: [u16; 16],
+    dst_phases: &mut [&mut [u16]; 16],
+    dst_bits: &mut [&mut [u64]; 16],
+) {
     for bits in dst_bits.iter_mut() {
         bits.fill(0);
     }
     for (i, lane_vec) in phases.iter().enumerate() {
         let word_idx = i >> 6;
         let bit_mask = 1u64 << (i & 63);
-        for lane in 0..16 {
+        for (lane, bits) in dst_bits.iter_mut().enumerate() {
             let p = lane_vec.0[lane].wrapping_sub(best_thetas[lane]);
-            dst_phases[lane][i] = p;
+            if WRITE_PHASES {
+                dst_phases[lane][i] = p;
+            }
             if p < U16_HALF_TURN {
-                dst_bits[lane][word_idx] |= bit_mask;
+                bits[word_idx] |= bit_mask;
             }
         }
     }
@@ -3790,11 +4010,28 @@ fn unpack_binarize_pinned_w8_neon(
     dst_phases: &mut [&mut [u16]; 8],
     dst_bits: &mut [&mut [u64]; 8],
 ) {
+    unpack_binarize_pinned_w8_neon_inner::<true>(phases, dst_phases, dst_bits);
+}
+
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+fn binarize_pinned_w8_neon(phases: &[Lane8], dst_bits: &mut [&mut [u64]; 8]) {
+    let mut empty: [&mut [u16]; 8] = Default::default();
+    unpack_binarize_pinned_w8_neon_inner::<false>(phases, &mut empty, dst_bits);
+}
+
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+fn unpack_binarize_pinned_w8_neon_inner<const WRITE_PHASES: bool>(
+    phases: &[Lane8],
+    dst_phases: &mut [&mut [u16]; 8],
+    dst_bits: &mut [&mut [u64]; 8],
+) {
     use std::arch::aarch64::*;
     let n = phases.len();
     let full_words = n / 64;
     assert!(full_words * 64 <= n);
-    assert!(dst_phases.iter().all(|p| p.len() == n));
+    if WRITE_PHASES {
+        assert!(dst_phases.iter().all(|p| p.len() == n));
+    }
     assert!(dst_bits.iter().all(|b| b.len() >= n.div_ceil(64)));
 
     unsafe {
@@ -3821,7 +4058,9 @@ fn unpack_binarize_pinned_w8_neon(
                     vld1q_u16(p_ptr.add(56)),
                 ]);
                 for (lane, &col) in cols.iter().enumerate() {
-                    vst1q_u16(dst_phases[lane].as_mut_ptr().add(base), col);
+                    if WRITE_PHASES {
+                        vst1q_u16(dst_phases[lane].as_mut_ptr().add(base), col);
+                    }
                     let shifted = vaddq_u16(col, v_qturn);
                     let mask = vcgezq_s16(vreinterpretq_s16_u16(shifted));
                     let byte = vaddvq_u16(vandq_u16(mask, v_bit_weights)) as u64;
@@ -3844,11 +4083,13 @@ fn unpack_binarize_pinned_w8_neon(
         for (i, lane_vec) in phases.iter().enumerate().skip(tail_start) {
             let word_idx = i >> 6;
             let bit_mask = 1u64 << (i & 63);
-            for lane in 0..8 {
+            for (lane, bits) in dst_bits.iter_mut().enumerate() {
                 let p = lane_vec.0[lane];
-                dst_phases[lane][i] = p;
+                if WRITE_PHASES {
+                    dst_phases[lane][i] = p;
+                }
                 if s1_pinned_bit_is_pos(p) {
-                    dst_bits[lane][word_idx] |= bit_mask;
+                    bits[word_idx] |= bit_mask;
                 }
             }
         }
@@ -3861,11 +4102,28 @@ fn unpack_binarize_pinned_w16_neon(
     dst_phases: &mut [&mut [u16]; 16],
     dst_bits: &mut [&mut [u64]; 16],
 ) {
+    unpack_binarize_pinned_w16_neon_inner::<true>(phases, dst_phases, dst_bits);
+}
+
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+fn binarize_pinned_w16_neon(phases: &[Lane16], dst_bits: &mut [&mut [u64]; 16]) {
+    let mut empty: [&mut [u16]; 16] = Default::default();
+    unpack_binarize_pinned_w16_neon_inner::<false>(phases, &mut empty, dst_bits);
+}
+
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+fn unpack_binarize_pinned_w16_neon_inner<const WRITE_PHASES: bool>(
+    phases: &[Lane16],
+    dst_phases: &mut [&mut [u16]; 16],
+    dst_bits: &mut [&mut [u64]; 16],
+) {
     use std::arch::aarch64::*;
     let n = phases.len();
     let full_words = n / 64;
     assert!(full_words * 64 <= n);
-    assert!(dst_phases.iter().all(|p| p.len() == n));
+    if WRITE_PHASES {
+        assert!(dst_phases.iter().all(|p| p.len() == n));
+    }
     assert!(dst_bits.iter().all(|b| b.len() >= n.div_ceil(64)));
 
     unsafe {
@@ -3892,7 +4150,9 @@ fn unpack_binarize_pinned_w16_neon(
                     vld1q_u16(p_ptr.add(112)),
                 ]);
                 for (lane, &col) in cols_lo.iter().enumerate() {
-                    vst1q_u16(dst_phases[lane].as_mut_ptr().add(base), col);
+                    if WRITE_PHASES {
+                        vst1q_u16(dst_phases[lane].as_mut_ptr().add(base), col);
+                    }
                     let shifted = vaddq_u16(col, v_qturn);
                     let mask = vcgezq_s16(vreinterpretq_s16_u16(shifted));
                     let byte = vaddvq_u16(vandq_u16(mask, v_bit_weights)) as u64;
@@ -3909,7 +4169,9 @@ fn unpack_binarize_pinned_w16_neon(
                     vld1q_u16(p_ptr.add(120)),
                 ]);
                 for (lane, &col) in cols_hi.iter().enumerate() {
-                    vst1q_u16(dst_phases[lane + 8].as_mut_ptr().add(base), col);
+                    if WRITE_PHASES {
+                        vst1q_u16(dst_phases[lane + 8].as_mut_ptr().add(base), col);
+                    }
                     let shifted = vaddq_u16(col, v_qturn);
                     let mask = vcgezq_s16(vreinterpretq_s16_u16(shifted));
                     let byte = vaddvq_u16(vandq_u16(mask, v_bit_weights)) as u64;
@@ -3932,11 +4194,13 @@ fn unpack_binarize_pinned_w16_neon(
         for (i, lane_vec) in phases.iter().enumerate().skip(tail_start) {
             let word_idx = i >> 6;
             let bit_mask = 1u64 << (i & 63);
-            for lane in 0..16 {
+            for (lane, bits) in dst_bits.iter_mut().enumerate() {
                 let p = lane_vec.0[lane];
-                dst_phases[lane][i] = p;
+                if WRITE_PHASES {
+                    dst_phases[lane][i] = p;
+                }
                 if s1_pinned_bit_is_pos(p) {
-                    dst_bits[lane][word_idx] |= bit_mask;
+                    bits[word_idx] |= bit_mask;
                 }
             }
         }
@@ -4301,17 +4565,34 @@ fn unpack_binarize_pinned_w8_portable(
     dst_phases: &mut [&mut [u16]; 8],
     dst_bits: &mut [&mut [u64]; 8],
 ) {
+    unpack_binarize_pinned_w8_portable_inner::<true>(phases, dst_phases, dst_bits);
+}
+
+#[cfg(any(test, not(all(target_arch = "aarch64", target_endian = "little"))))]
+fn binarize_pinned_w8_portable(phases: &[Lane8], dst_bits: &mut [&mut [u64]; 8]) {
+    let mut empty: [&mut [u16]; 8] = Default::default();
+    unpack_binarize_pinned_w8_portable_inner::<false>(phases, &mut empty, dst_bits);
+}
+
+#[cfg(any(test, not(all(target_arch = "aarch64", target_endian = "little"))))]
+fn unpack_binarize_pinned_w8_portable_inner<const WRITE_PHASES: bool>(
+    phases: &[Lane8],
+    dst_phases: &mut [&mut [u16]; 8],
+    dst_bits: &mut [&mut [u64]; 8],
+) {
     for bits in dst_bits.iter_mut() {
         bits.fill(0);
     }
     for (i, lane_vec) in phases.iter().enumerate() {
         let word_idx = i >> 6;
         let bit_mask = 1u64 << (i & 63);
-        for lane in 0..8 {
+        for (lane, bits) in dst_bits.iter_mut().enumerate() {
             let p = lane_vec.0[lane];
-            dst_phases[lane][i] = p;
+            if WRITE_PHASES {
+                dst_phases[lane][i] = p;
+            }
             if s1_pinned_bit_is_pos(p) {
-                dst_bits[lane][word_idx] |= bit_mask;
+                bits[word_idx] |= bit_mask;
             }
         }
     }
@@ -4323,17 +4604,34 @@ fn unpack_binarize_pinned_w16_portable(
     dst_phases: &mut [&mut [u16]; 16],
     dst_bits: &mut [&mut [u64]; 16],
 ) {
+    unpack_binarize_pinned_w16_portable_inner::<true>(phases, dst_phases, dst_bits);
+}
+
+#[cfg(any(test, not(all(target_arch = "aarch64", target_endian = "little"))))]
+fn binarize_pinned_w16_portable(phases: &[Lane16], dst_bits: &mut [&mut [u64]; 16]) {
+    let mut empty: [&mut [u16]; 16] = Default::default();
+    unpack_binarize_pinned_w16_portable_inner::<false>(phases, &mut empty, dst_bits);
+}
+
+#[cfg(any(test, not(all(target_arch = "aarch64", target_endian = "little"))))]
+fn unpack_binarize_pinned_w16_portable_inner<const WRITE_PHASES: bool>(
+    phases: &[Lane16],
+    dst_phases: &mut [&mut [u16]; 16],
+    dst_bits: &mut [&mut [u64]; 16],
+) {
     for bits in dst_bits.iter_mut() {
         bits.fill(0);
     }
     for (i, lane_vec) in phases.iter().enumerate() {
         let word_idx = i >> 6;
         let bit_mask = 1u64 << (i & 63);
-        for lane in 0..16 {
+        for (lane, bits) in dst_bits.iter_mut().enumerate() {
             let p = lane_vec.0[lane];
-            dst_phases[lane][i] = p;
+            if WRITE_PHASES {
+                dst_phases[lane][i] = p;
+            }
             if s1_pinned_bit_is_pos(p) {
-                dst_bits[lane][word_idx] |= bit_mask;
+                bits[word_idx] |= bit_mask;
             }
         }
     }
@@ -5063,5 +5361,255 @@ mod tests {
             assert_eq!(f16_fast.phases[i].0, f16_ref.phases[i].0);
             assert_eq!(f8_fast.phases[i].0, f16_fast.phases[i].0[..8]);
         }
+    }
+
+    #[test]
+    fn bits_only_alignment_and_fill_lane_match_full_unpack_w8_and_w16() {
+        let (n, raw_edges) = generate_torus_edges(TorusDim::D2, 9, 41).unwrap();
+        assert_ne!(n % 64, 0);
+        let g = Graph::from_edges(n, raw_edges.clone()).unwrap();
+        let vc = VertexColoring::compute(&g);
+        let s1g = S1ColorGraph::from_graph(&g, &vc);
+
+        let fields: Vec<i32> = (0..n).map(|i| ((i % 7) as i32) - 3).collect();
+        let gf = Graph::from_edges_and_fields(n, raw_edges, fields).unwrap();
+
+        let seeds8: [u64; 8] = std::array::from_fn(|k| 1200 + k as u64);
+        let mut st8 = S1StateW8::new(n, &seeds8);
+        let mut st8_ref = S1StateW8::new(n, &seeds8);
+        let lane_vals: Vec<u16> = (0..n).map(|i| ((i * 257) & 0xFFFF) as u16).collect();
+        st8.fill_lane(3, |i| lane_vals[i]);
+        let mut tmp8: Vec<Vec<u16>> = (0..8).map(|_| vec![0u16; n]).collect();
+        {
+            let mut dst: Vec<&mut [u16]> = tmp8.iter_mut().map(|v| v.as_mut_slice()).collect();
+            st8_ref.unpack_into(&mut dst);
+        }
+        tmp8[3].copy_from_slice(&lane_vals);
+        let refs8: Vec<&[u16]> = tmp8.iter().map(|v| v.as_slice()).collect();
+        st8_ref.pack_from(&refs8);
+        for i in 0..n {
+            assert_eq!(st8.phases[i].0, st8_ref.phases[i].0);
+        }
+
+        st8.step_sweeps(&s1g, 10, 2.5_f64.to_radians());
+
+        let mut p8: Vec<Vec<u16>> = (0..8).map(|_| vec![0u16; n]).collect();
+        let mut b8_full: Vec<Vec<u64>> = (0..8).map(|_| vec![0u64; g.num_words()]).collect();
+        let mut b8_ro: Vec<Vec<u64>> = (0..8).map(|_| vec![0u64; g.num_words()]).collect();
+        let mut b8_port: Vec<Vec<u64>> = (0..8).map(|_| vec![0u64; g.num_words()]).collect();
+        let mut p8_arr: [&mut [u16]; 8] = p8
+            .iter_mut()
+            .map(|v| v.as_mut_slice())
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+        let mut b8f_arr: [&mut [u64]; 8] = b8_full
+            .iter_mut()
+            .map(|v| v.as_mut_slice())
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+        let mut b8r_arr: [&mut [u64]; 8] = b8_ro
+            .iter_mut()
+            .map(|v| v.as_mut_slice())
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+        let mut b8p_arr: [&mut [u64]; 8] = b8_port
+            .iter_mut()
+            .map(|v| v.as_mut_slice())
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+
+        let cuts8_full = st8.align_and_binarize_bisector64(&g, &mut p8_arr, &mut b8f_arr);
+        for bits in b8r_arr.iter_mut() {
+            bits.fill(u64::MAX);
+        }
+        for bits in b8p_arr.iter_mut() {
+            bits.fill(u64::MAX);
+        }
+        let cuts8_ro = st8.align_and_binarize_bisector64_bits_only(&g, &mut b8r_arr);
+        let (cuts8_port, thetas8_port) = bisector64_best_w8_portable(&st8.phases, g.edges());
+        rotate_binarize_w8_portable(&st8.phases, thetas8_port, &mut b8p_arr);
+        assert_eq!(cuts8_full, cuts8_ro);
+        assert_eq!(cuts8_full, cuts8_port);
+        assert_eq!(b8f_arr, b8r_arr);
+        assert_eq!(b8f_arr, b8p_arr);
+
+        let obj8_full = st8.unpack_and_binarize_pinned_axis(&gf, &mut p8_arr, &mut b8f_arr);
+        for bits in b8r_arr.iter_mut() {
+            bits.fill(u64::MAX);
+        }
+        for bits in b8p_arr.iter_mut() {
+            bits.fill(u64::MAX);
+        }
+        let obj8_ro = st8.binarize_pinned_axis_bits_only(&gf, &mut b8r_arr);
+        binarize_pinned_w8_portable(&st8.phases, &mut b8p_arr);
+        let obj8_port = pinned_axis_obj_w8_portable(&st8.phases, &gf);
+        assert_eq!(obj8_full, obj8_ro);
+        assert_eq!(obj8_full, obj8_port);
+        assert_eq!(b8_full, b8_ro);
+        assert_eq!(b8_full, b8_port);
+
+        let seeds16: [u64; 16] = std::array::from_fn(|k| 1400 + k as u64);
+        let mut st16 = S1StateW16::new(n, &seeds16);
+        let mut st16_ref = S1StateW16::new(n, &seeds16);
+        st16.fill_lane(11, |i| lane_vals[i]);
+        let mut tmp16: Vec<Vec<u16>> = (0..16).map(|_| vec![0u16; n]).collect();
+        {
+            let mut dst: Vec<&mut [u16]> = tmp16.iter_mut().map(|v| v.as_mut_slice()).collect();
+            st16_ref.unpack_into(&mut dst);
+        }
+        tmp16[11].copy_from_slice(&lane_vals);
+        let refs16: Vec<&[u16]> = tmp16.iter().map(|v| v.as_slice()).collect();
+        st16_ref.pack_from(&refs16);
+        for i in 0..n {
+            assert_eq!(st16.phases[i].0, st16_ref.phases[i].0);
+        }
+
+        st16.step_sweeps(&s1g, 10, 2.5_f64.to_radians());
+
+        let mut p16: Vec<Vec<u16>> = (0..16).map(|_| vec![0u16; n]).collect();
+        let mut b16_full: Vec<Vec<u64>> = (0..16).map(|_| vec![0u64; g.num_words()]).collect();
+        let mut b16_ro: Vec<Vec<u64>> = (0..16).map(|_| vec![0u64; g.num_words()]).collect();
+        let mut b16_port: Vec<Vec<u64>> = (0..16).map(|_| vec![0u64; g.num_words()]).collect();
+        let mut p16_arr: [&mut [u16]; 16] = p16
+            .iter_mut()
+            .map(|v| v.as_mut_slice())
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+        let mut b16f_arr: [&mut [u64]; 16] = b16_full
+            .iter_mut()
+            .map(|v| v.as_mut_slice())
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+        let mut b16r_arr: [&mut [u64]; 16] = b16_ro
+            .iter_mut()
+            .map(|v| v.as_mut_slice())
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+        let mut b16p_arr: [&mut [u64]; 16] = b16_port
+            .iter_mut()
+            .map(|v| v.as_mut_slice())
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+
+        let cuts16_full = st16.align_and_binarize_bisector64(&g, &mut p16_arr, &mut b16f_arr);
+        for bits in b16r_arr.iter_mut() {
+            bits.fill(u64::MAX);
+        }
+        for bits in b16p_arr.iter_mut() {
+            bits.fill(u64::MAX);
+        }
+        let cuts16_ro = st16.align_and_binarize_bisector64_bits_only(&g, &mut b16r_arr);
+        let (cuts16_port, thetas16_port) = bisector64_best_w16_portable(&st16.phases, g.edges());
+        rotate_binarize_w16_portable(&st16.phases, thetas16_port, &mut b16p_arr);
+        assert_eq!(cuts16_full, cuts16_ro);
+        assert_eq!(cuts16_full, cuts16_port);
+        assert_eq!(b16f_arr, b16r_arr);
+        assert_eq!(b16f_arr, b16p_arr);
+
+        let obj16_full = st16.unpack_and_binarize_pinned_axis(&gf, &mut p16_arr, &mut b16f_arr);
+        for bits in b16r_arr.iter_mut() {
+            bits.fill(u64::MAX);
+        }
+        for bits in b16p_arr.iter_mut() {
+            bits.fill(u64::MAX);
+        }
+        let obj16_ro = st16.binarize_pinned_axis_bits_only(&gf, &mut b16r_arr);
+        binarize_pinned_w16_portable(&st16.phases, &mut b16p_arr);
+        let obj16_port = pinned_axis_obj_w16_portable(&st16.phases, &gf);
+        assert_eq!(obj16_full, obj16_ro);
+        assert_eq!(obj16_full, obj16_port);
+        assert_eq!(b16_full, b16_ro);
+        assert_eq!(b16_full, b16_port);
+
+        let n_small = 33usize;
+        let e_small: Vec<(u32, u32, i32)> = (0..n_small)
+            .map(|i| (i as u32, ((i + 1) % n_small) as u32, if i % 2 == 0 { 1 } else { -1 }))
+            .collect();
+        let g_small = Graph::from_edges_csr(n_small, e_small.clone()).unwrap();
+        let gf_small = Graph::from_edges_and_fields(
+            n_small,
+            e_small,
+            (0..n_small).map(|i| (i % 3) as i32 - 1).collect(),
+        )
+        .unwrap();
+        let st8_sm = S1StateW8::new(n_small, &seeds8);
+        let mut ps8: Vec<Vec<u16>> = (0..8).map(|_| vec![0u16; n_small]).collect();
+        let mut bs8f: Vec<Vec<u64>> = (0..8).map(|_| vec![0u64; 1]).collect();
+        let mut bs8r: Vec<Vec<u64>> = (0..8).map(|_| vec![u64::MAX; 1]).collect();
+        let mut ps8_arr: [&mut [u16]; 8] = ps8
+            .iter_mut()
+            .map(|v| v.as_mut_slice())
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+        let mut bs8f_arr: [&mut [u64]; 8] = bs8f
+            .iter_mut()
+            .map(|v| v.as_mut_slice())
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+        let mut bs8r_arr: [&mut [u64]; 8] = bs8r
+            .iter_mut()
+            .map(|v| v.as_mut_slice())
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+        assert_eq!(
+            st8_sm.align_and_binarize_bisector64(&g_small, &mut ps8_arr, &mut bs8f_arr),
+            st8_sm.align_and_binarize_bisector64_bits_only(&g_small, &mut bs8r_arr)
+        );
+        assert_eq!(bs8f_arr, bs8r_arr);
+        for bits in bs8r_arr.iter_mut() {
+            bits.fill(u64::MAX);
+        }
+        assert_eq!(
+            st8_sm.unpack_and_binarize_pinned_axis(&gf_small, &mut ps8_arr, &mut bs8f_arr),
+            st8_sm.binarize_pinned_axis_bits_only(&gf_small, &mut bs8r_arr)
+        );
+        assert_eq!(bs8f_arr, bs8r_arr);
+
+        let st16_sm = S1StateW16::new(n_small, &seeds16);
+        let mut ps16: Vec<Vec<u16>> = (0..16).map(|_| vec![0u16; n_small]).collect();
+        let mut bs16f: Vec<Vec<u64>> = (0..16).map(|_| vec![0u64; 1]).collect();
+        let mut bs16r: Vec<Vec<u64>> = (0..16).map(|_| vec![u64::MAX; 1]).collect();
+        let mut ps16_arr: [&mut [u16]; 16] = ps16
+            .iter_mut()
+            .map(|v| v.as_mut_slice())
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+        let mut bs16f_arr: [&mut [u64]; 16] = bs16f
+            .iter_mut()
+            .map(|v| v.as_mut_slice())
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+        let mut bs16r_arr: [&mut [u64]; 16] = bs16r
+            .iter_mut()
+            .map(|v| v.as_mut_slice())
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+        assert_eq!(
+            st16_sm.align_and_binarize_bisector64(&g_small, &mut ps16_arr, &mut bs16f_arr),
+            st16_sm.align_and_binarize_bisector64_bits_only(&g_small, &mut bs16r_arr)
+        );
+        assert_eq!(bs16f_arr, bs16r_arr);
+        for bits in bs16r_arr.iter_mut() {
+            bits.fill(u64::MAX);
+        }
+        assert_eq!(
+            st16_sm.unpack_and_binarize_pinned_axis(&gf_small, &mut ps16_arr, &mut bs16f_arr),
+            st16_sm.binarize_pinned_axis_bits_only(&gf_small, &mut bs16r_arr)
+        );
+        assert_eq!(bs16f_arr, bs16r_arr);
     }
 }
