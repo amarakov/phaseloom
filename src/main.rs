@@ -13,17 +13,184 @@ use phaseloom::s3::{
     S3ColorGraph, S3FastConfig, S3FastResult, S3RetractionMode,
 };
 use phaseloom::solver::{
-    bits_to_spin_string, check_trial_ram_budget, estimate_s3_f32_working_set_bytes,
-    run_solve_batch_with_ram_policy, BatchRunOptions, CertificationOutcome, TRIAL_RAM_BUDGET_BYTES,
+    check_batch_ram_budget, estimate_s3_f32_working_set_bytes, run_solve_batch_with_ram_policy,
+    BatchRunOptions, CertificationOutcome, TRIAL_RAM_BUDGET_BYTES,
 };
 use phaseloom::torus_cert::certify_torus_graph_with_options;
 use rayon::prelude::*;
 use serde::Serialize;
 use std::fs;
-use std::path::PathBuf;
+use std::io::{self, BufWriter, Write};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Mutex;
 use std::time::Instant;
+
+fn ensure_parent_dir(path: &Path) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| {
+                format!("failed to create dir '{}': {}", parent.display(), e)
+            })?;
+        }
+    }
+    Ok(())
+}
+
+fn write_json_pretty_file<T: Serialize>(
+    path: &Path,
+    value: &T,
+    label: &str,
+) -> Result<(), String> {
+    ensure_parent_dir(path)?;
+    let file = fs::File::create(path)
+        .map_err(|e| format!("failed to write '{}': {}", path.display(), e))?;
+    let mut writer = BufWriter::new(file);
+    serde_json::to_writer_pretty(&mut writer, value)
+        .map_err(|e| format!("failed to serialize {}: {}", label, e))?;
+    writer
+        .write_all(b"\n")
+        .map_err(|e| format!("failed to write '{}': {}", path.display(), e))?;
+    writer
+        .flush()
+        .map_err(|e| format!("failed to flush '{}': {}", path.display(), e))?;
+    Ok(())
+}
+
+fn write_json_pretty_stdout<T: Serialize>(value: &T, label: &str) -> Result<(), String> {
+    let stdout = io::stdout();
+    let mut writer = BufWriter::new(stdout.lock());
+    serde_json::to_writer_pretty(&mut writer, value)
+        .map_err(|e| format!("failed to serialize {}: {}", label, e))?;
+    writer
+        .write_all(b"\n")
+        .map_err(|e| format!("failed to write stdout: {}", e))?;
+    writer
+        .flush()
+        .map_err(|e| format!("failed to flush stdout: {}", e))?;
+    Ok(())
+}
+
+struct IndentWriter<'a, W: Write> {
+    inner: &'a mut W,
+    indent: &'static [u8],
+}
+
+impl<W: Write> Write for IndentWriter<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let mut start = 0usize;
+        for (i, &b) in buf.iter().enumerate() {
+            if b == b'\n' {
+                self.inner.write_all(&buf[start..=i])?;
+                self.inner.write_all(self.indent)?;
+                start = i + 1;
+            }
+        }
+        if start < buf.len() {
+            self.inner.write_all(&buf[start..])?;
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+fn write_json_spin_bits<W: Write>(
+    writer: &mut W,
+    bits: &[u64],
+    num_nodes: usize,
+) -> io::Result<()> {
+    assert!(
+        bits.len() >= num_nodes.div_ceil(64),
+        "bits length {} < required words {}",
+        bits.len(),
+        num_nodes.div_ceil(64)
+    );
+    writer.write_all(b"\"")?;
+    let mut buf = [0u8; 4096];
+    let mut filled = 0usize;
+    for u in 0..num_nodes {
+        let bit = (bits[u >> 6] >> (u & 63)) & 1;
+        buf[filled] = if bit != 0 { b'1' } else { b'0' };
+        filled += 1;
+        if filled == buf.len() {
+            writer.write_all(&buf)?;
+            filled = 0;
+        }
+    }
+    if filled > 0 {
+        writer.write_all(&buf[..filled])?;
+    }
+    writer.write_all(b"\"")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_s3_f32_report_json(
+    path: &Path,
+    executed_kernel: &str,
+    replicas: usize,
+    sweeps: usize,
+    best_cut: i64,
+    best_ising_energy: i64,
+    mean_cut: f64,
+    min_cut: i64,
+    hits: usize,
+    mean_trial_wall_s: f64,
+    batch_wall_s: f64,
+    spin_bits: Option<(&[u64], usize)>,
+    trial_results: &[S3FastResult],
+) -> Result<(), String> {
+    ensure_parent_dir(path)?;
+    let file = fs::File::create(path)
+        .map_err(|e| format!("failed to write '{}': {}", path.display(), e))?;
+    let mut writer = BufWriter::new(file);
+    let ser_err = |e: serde_json::Error| format!("failed to serialize s3-f32 report: {}", e);
+    let io_err = |e: io::Error| format!("failed to write '{}': {}", path.display(), e);
+
+    writer.write_all(b"{\n  \"batch_wall_s\": ").map_err(io_err)?;
+    serde_json::to_writer(&mut writer, &batch_wall_s).map_err(ser_err)?;
+    writer.write_all(b",\n  \"best_cut\": ").map_err(io_err)?;
+    serde_json::to_writer(&mut writer, &best_cut).map_err(ser_err)?;
+    writer.write_all(b",\n  \"best_ising_energy\": ").map_err(io_err)?;
+    serde_json::to_writer(&mut writer, &best_ising_energy).map_err(ser_err)?;
+    writer.write_all(b",\n  \"best_spins\": ").map_err(io_err)?;
+    if let Some((bits, num_nodes)) = spin_bits {
+        write_json_spin_bits(&mut writer, bits, num_nodes).map_err(io_err)?;
+    } else {
+        writer.write_all(b"null").map_err(io_err)?;
+    }
+    writer.write_all(b",\n  \"executed_kernel\": ").map_err(io_err)?;
+    serde_json::to_writer(&mut writer, executed_kernel).map_err(ser_err)?;
+    writer.write_all(b",\n  \"hits\": ").map_err(io_err)?;
+    serde_json::to_writer(&mut writer, &hits).map_err(ser_err)?;
+    writer.write_all(b",\n  \"mean_cut\": ").map_err(io_err)?;
+    serde_json::to_writer(&mut writer, &mean_cut).map_err(ser_err)?;
+    writer.write_all(b",\n  \"mean_trial_wall_s\": ").map_err(io_err)?;
+    serde_json::to_writer(&mut writer, &mean_trial_wall_s).map_err(ser_err)?;
+    writer.write_all(b",\n  \"min_cut\": ").map_err(io_err)?;
+    serde_json::to_writer(&mut writer, &min_cut).map_err(ser_err)?;
+    writer.write_all(b",\n  \"replicas\": ").map_err(io_err)?;
+    serde_json::to_writer(&mut writer, &replicas).map_err(ser_err)?;
+    writer.write_all(b",\n  \"sweeps\": ").map_err(io_err)?;
+    serde_json::to_writer(&mut writer, &sweeps).map_err(ser_err)?;
+    writer.write_all(b",\n  \"trial_results\": ").map_err(io_err)?;
+    {
+        let mut indented = IndentWriter {
+            inner: &mut writer,
+            indent: b"  ",
+        };
+        serde_json::to_writer_pretty(&mut indented, trial_results).map_err(ser_err)?;
+    }
+    writer.write_all(b",\n  \"trials\": ").map_err(io_err)?;
+    serde_json::to_writer(&mut writer, &trial_results.len()).map_err(ser_err)?;
+    writer.write_all(b"\n}\n").map_err(io_err)?;
+    writer
+        .flush()
+        .map_err(|e| format!("failed to flush '{}': {}", path.display(), e))?;
+    Ok(())
+}
 
 #[derive(Parser)]
 #[command(name = "phaseloom", version, about = "SCS-free continuous-phase S1/S3 + Butterfly2 RGCX + 64-way MSC Metropolis + MWPM 2D torus MaxCut solver")]
@@ -380,6 +547,11 @@ fn run() -> Result<(), String> {
                     .map(|t| seed.wrapping_add((t as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)))
                     .collect();
                 let keep_spins = emit_spins && json_out.is_some();
+                let retained_output_bytes = if keep_spins {
+                    graph.num_nodes().div_ceil(64).saturating_mul(8)
+                } else {
+                    0
+                };
                 let best_winner: Mutex<(i64, usize, Vec<u64>)> =
                     Mutex::new((i64::MIN, usize::MAX, Vec::new()));
                 let run_one = |t_idx: usize,
@@ -441,24 +613,27 @@ fn run() -> Result<(), String> {
                         cfg.s3_random_cuts,
                         1,
                     );
-                    let max_concurrent = check_trial_ram_budget(
+                    let max_concurrent = check_batch_ram_budget(
                         per_trial,
+                        retained_output_bytes,
                         TRIAL_RAM_BUDGET_BYTES,
                         allow_oversized_trial,
                     )?;
-                    if per_trial > TRIAL_RAM_BUDGET_BYTES {
+                    if per_trial.saturating_add(retained_output_bytes) > TRIAL_RAM_BUDGET_BYTES {
                         eprintln!(
-                            "Warning: single trial (~{:.1} MiB) exceeds 4.0 GiB RAM guard; proceeding because --allow-oversized-trial is set.",
-                            (per_trial as f64) / (1024.0 * 1024.0)
+                            "Warning: single trial (~{:.1} MiB) plus retained output (~{:.1} MiB) exceeds 4.0 GiB RAM guard; proceeding because --allow-oversized-trial is set.",
+                            (per_trial as f64) / (1024.0 * 1024.0),
+                            (retained_output_bytes as f64) / (1024.0 * 1024.0),
                         );
                     }
                     let wanted = n_cores.min(trials).max(1);
                     let eff_workers = if wanted > max_concurrent {
                         eprintln!(
-                            "Note: capping --parallel-mode trials concurrency from {} to {} workers (~{:.1} MiB/trial, 4.0 GiB RAM guard).",
+                            "Note: capping --parallel-mode trials concurrency from {} to {} workers (~{:.1} MiB/trial, ~{:.1} MiB retained, 4.0 GiB RAM guard).",
                             wanted,
                             max_concurrent,
-                            (per_trial as f64) / (1024.0 * 1024.0)
+                            (per_trial as f64) / (1024.0 * 1024.0),
+                            (retained_output_bytes as f64) / (1024.0 * 1024.0),
                         );
                         max_concurrent
                     } else {
@@ -499,7 +674,9 @@ fn run() -> Result<(), String> {
                             no_rgcx_eff,
                             cfg.s3_random_cuts,
                             eff_inside,
-                        ) > TRIAL_RAM_BUDGET_BYTES
+                        )
+                        .saturating_add(retained_output_bytes)
+                            > TRIAL_RAM_BUDGET_BYTES
                     {
                         eff_inside -= 1;
                     }
@@ -511,15 +688,17 @@ fn run() -> Result<(), String> {
                         cfg.s3_random_cuts,
                         eff_inside,
                     );
-                    check_trial_ram_budget(
+                    check_batch_ram_budget(
                         min_ws,
+                        retained_output_bytes,
                         TRIAL_RAM_BUDGET_BYTES,
                         allow_oversized_trial,
                     )?;
-                    if min_ws > TRIAL_RAM_BUDGET_BYTES {
+                    if min_ws.saturating_add(retained_output_bytes) > TRIAL_RAM_BUDGET_BYTES {
                         eprintln!(
-                            "Warning: single trial (~{:.1} MiB) exceeds 4.0 GiB RAM guard; proceeding because --allow-oversized-trial is set.",
-                            (min_ws as f64) / (1024.0 * 1024.0)
+                            "Warning: single trial (~{:.1} MiB) plus retained output (~{:.1} MiB) exceeds 4.0 GiB RAM guard; proceeding because --allow-oversized-trial is set.",
+                            (min_ws as f64) / (1024.0 * 1024.0),
+                            (retained_output_bytes as f64) / (1024.0 * 1024.0),
                         );
                     }
                     if eff_inside < wanted {
@@ -532,11 +711,12 @@ fn run() -> Result<(), String> {
                             wanted,
                         );
                         eprintln!(
-                            "Note: capping --parallel-mode inside concurrency from {} to {} workers (~{:.1} MiB at {} workers, 4.0 GiB RAM guard).",
+                            "Note: capping --parallel-mode inside concurrency from {} to {} workers (~{:.1} MiB at {} workers, ~{:.1} MiB retained, 4.0 GiB RAM guard).",
                             wanted,
                             eff_inside,
                             (per_trial as f64) / (1024.0 * 1024.0),
-                            wanted
+                            wanted,
+                            (retained_output_bytes as f64) / (1024.0 * 1024.0),
                         );
                     }
                     if eff_inside <= 1 {
@@ -613,37 +793,27 @@ fn run() -> Result<(), String> {
                     batch_s,
                 );
                 if let Some(out_path) = json_out {
-                    if let Some(parent) = out_path.parent() {
-                        if !parent.as_os_str().is_empty() {
-                            fs::create_dir_all(parent).map_err(|e| {
-                                format!("failed to create dir '{}': {}", parent.display(), e)
-                            })?;
-                        }
-                    }
-                    let spins_str = if emit_spins && !trial_outputs.is_empty() {
-                        Some(bits_to_spin_string(&best_bits, graph.num_nodes()))
+                    let spin_bits = if emit_spins && !trial_outputs.is_empty() {
+                        Some((best_bits.as_slice(), graph.num_nodes()))
                     } else {
                         None
                     };
-                    let report = serde_json::json!({
-                        "executed_kernel": format!("s3-f32-{}", retraction.as_str()),
-                        "replicas": r_eff,
-                        "sweeps": s_eff,
-                        "best_cut": best_cut,
-                        "best_ising_energy": best_ising,
-                        "mean_cut": mean_cut,
-                        "min_cut": min_cut,
-                        "hits": hits,
-                        "trials": trial_outputs.len(),
-                        "mean_trial_wall_s": mean_trial_s,
-                        "batch_wall_s": batch_s,
-                        "best_spins": spins_str,
-                        "trial_results": trial_outputs,
-                    });
-                    let body = serde_json::to_string_pretty(&report)
-                        .map_err(|e| format!("failed to serialize s3-f32 report: {}", e))?;
-                    fs::write(&out_path, body)
-                        .map_err(|e| format!("failed to write '{}': {}", out_path.display(), e))?;
+                    let executed_kernel = format!("s3-f32-{}", retraction.as_str());
+                    write_s3_f32_report_json(
+                        &out_path,
+                        &executed_kernel,
+                        r_eff,
+                        s_eff,
+                        best_cut,
+                        best_ising,
+                        mean_cut,
+                        min_cut,
+                        hits,
+                        mean_trial_s,
+                        batch_s,
+                        spin_bits,
+                        &trial_outputs,
+                    )?;
                 }
                 return Ok(());
             }
@@ -831,17 +1001,7 @@ fn run() -> Result<(), String> {
             }
 
             if let Some(out_path) = json_out {
-                if let Some(parent) = out_path.parent() {
-                    if !parent.as_os_str().is_empty() {
-                        fs::create_dir_all(parent).map_err(|e| {
-                            format!("failed to create dir '{}': {}", parent.display(), e)
-                        })?;
-                    }
-                }
-                let body = serde_json::to_string_pretty(&report)
-                    .map_err(|e| format!("failed to serialize report: {}", e))?;
-                fs::write(&out_path, body)
-                    .map_err(|e| format!("failed to write '{}': {}", out_path.display(), e))?;
+                write_json_pretty_file(&out_path, &report, "report")?;
             }
             Ok(())
         }
@@ -859,9 +1019,7 @@ fn run() -> Result<(), String> {
                 auto_config,
             };
             if json {
-                let s = serde_json::to_string_pretty(&out)
-                    .map_err(|e| format!("failed to serialize profile: {}", e))?;
-                println!("{}", s);
+                write_json_pretty_stdout(&out, "profile")?;
             } else {
                 println!(
                     "N={} M={} deg=[{},{}] bipartite={} colors={} weights=[{},{}] fields=[{},{}]({}) topology={:?}",
@@ -1011,9 +1169,7 @@ fn run() -> Result<(), String> {
                 },
             };
             if json {
-                let s = serde_json::to_string_pretty(&out)
-                    .map_err(|e| format!("failed to serialize certify output: {}", e))?;
-                println!("{}", s);
+                write_json_pretty_stdout(&out, "certify output")?;
             } else if out.supported_torus {
                 println!(
                     "torus={}x{} odd_faces={} upper_bound={} direct={} winding={:?} attempts={} cert_s={:.4} kw={}/{} kw_init={:?} kw_best={:?} optimal={} outcome={} gap={:?} kw_s={:.4} total_s={:.4}",
@@ -1108,17 +1264,7 @@ fn run() -> Result<(), String> {
                 out.total_s,
             );
             if let Some(out_path) = json_out {
-                if let Some(parent) = out_path.parent() {
-                    if !parent.as_os_str().is_empty() {
-                        fs::create_dir_all(parent).map_err(|e| {
-                            format!("failed to create dir '{}': {}", parent.display(), e)
-                        })?;
-                    }
-                }
-                let body = serde_json::to_string_pretty(&out)
-                    .map_err(|e| format!("failed to serialize torus-cert output: {}", e))?;
-                fs::write(&out_path, body)
-                    .map_err(|e| format!("failed to write '{}': {}", out_path.display(), e))?;
+                write_json_pretty_file(&out_path, &out, "torus-cert output")?;
             }
             Ok(())
         }
@@ -1196,13 +1342,6 @@ fn run() -> Result<(), String> {
                 res.rgcx_stats.total_clusters,
             );
             if let Some(out_path) = json_out {
-                if let Some(parent) = out_path.parent() {
-                    if !parent.as_os_str().is_empty() {
-                        fs::create_dir_all(parent).map_err(|e| {
-                            format!("failed to create dir '{}': {}", parent.display(), e)
-                        })?;
-                    }
-                }
                 let out = FactorizedCliOutput {
                     kernel: res.kernel,
                     replicas: res.replicas,
@@ -1235,10 +1374,7 @@ fn run() -> Result<(), String> {
                     quench_flips: res.quench_flips,
                     best_spins: spins,
                 };
-                let body = serde_json::to_string_pretty(&out)
-                    .map_err(|e| format!("failed to serialize factorized output: {}", e))?;
-                fs::write(&out_path, body)
-                    .map_err(|e| format!("failed to write '{}': {}", out_path.display(), e))?;
+                write_json_pretty_file(&out_path, &out, "factorized output")?;
             }
             Ok(())
         }
