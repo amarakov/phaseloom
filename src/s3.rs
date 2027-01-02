@@ -6089,4 +6089,206 @@ mod tests {
             assert_eq!(a.cut, g_multi.calculate_cut_bits(&a.bits));
         }
     }
+
+    #[test]
+    fn adaptive_s3_f32_matches_w8_reference_end_to_end_r1_to_15() {
+        let (n, edges) = generate_torus_edges(TorusDim::D2, 8, 44_901).unwrap();
+        let graph = Graph::from_edges(n, edges).unwrap();
+        let vc = VertexColoring::compute(&graph);
+        let s3_graph = S3ColorGraph::from_graph_ref(&graph, &vc);
+        let num_words = graph.num_words();
+
+        for no_rgcx in [true, false] {
+            for r in 1usize..=15usize {
+                let cfg = S3FastConfig {
+                    replicas: r,
+                    sweeps: 32,
+                    warmup_sweeps: 8,
+                    interval: 8,
+                    alpha_deg: 2.5,
+                    retraction: S3RetractionMode::Projective,
+                    no_rgcx,
+                    pair_schedule: PairSchedule::Butterfly2,
+                    s3_random_cuts: 4,
+                    seed: 44_950,
+                    cores: 1,
+                };
+                let adaptive =
+                    solve_s3_f32_w8_with_ref_and_target(&graph, &vc, &s3_graph, &cfg, None, false)
+                        .expect("adaptive s3 solve");
+
+                let alpha_rad = cfg.alpha_deg.to_radians();
+                let ref_specs: Vec<(usize, usize)> = if no_rgcx || r < 2 {
+                    let nb_w8 = r.div_ceil(8);
+                    (0..nb_w8)
+                        .map(|b| (b * 8, (r - b * 8).min(8)))
+                        .collect()
+                } else {
+                    decompose_s3_f32_batches(r)
+                };
+                let mut ref_batches: Vec<S3StateF32W8> = ref_specs
+                    .iter()
+                    .map(|&(start, width)| {
+                        let mut s = [0u64; 8];
+                        for (l, slot) in s.iter_mut().enumerate() {
+                            let rep_idx = start + l.min(width - 1);
+                            *slot = cfg.seed.wrapping_add(rep_idx as u64);
+                        }
+                        S3StateF32W8::new(n, &s)
+                    })
+                    .collect();
+
+                let mut best_cut = i64::MIN;
+                let mut best_bits = vec![0u64; num_words];
+                let mut ref_stats = RgcxPassStats::default();
+                let mut sweep = 0usize;
+                let mut first = true;
+                let mut pass_idx = 0usize;
+
+                let ref_cuts: Vec<i64> = if no_rgcx || r < 2 {
+                    let mut reps: Vec<RgcxReplica<()>> = (0..r)
+                        .map(|_| RgcxReplica::new(vec![0u64; num_words], i64::MIN, ()))
+                        .collect();
+                    let mut scratches: Vec<S3AlignScratch> =
+                        (0..r.min(8)).map(|_| S3AlignScratch::default()).collect();
+                    while sweep < cfg.sweeps {
+                        let step_len = if first {
+                            first = false;
+                            cfg.warmup_sweeps.max(cfg.interval).min(cfg.sweeps - sweep)
+                        } else {
+                            cfg.interval.min(cfg.sweeps - sweep)
+                        };
+                        sweep += step_len;
+                        for b in &mut ref_batches {
+                            b.step_sweeps_with_mode_and_graph(
+                                &s3_graph,
+                                &graph,
+                                &vc,
+                                step_len,
+                                alpha_rad,
+                                cfg.retraction,
+                            );
+                        }
+                        for (b_idx, (batch, chunk)) in
+                            ref_batches.iter().zip(reps.chunks_mut(8)).enumerate()
+                        {
+                            let count = chunk.len();
+                            let mut seeds = [0u64; 8];
+                            for (l, slot) in seeds.iter_mut().take(count).enumerate() {
+                                *slot = derive_s3_fast_align_seed(cfg.seed, pass_idx, b_idx * 8 + l);
+                            }
+                            align_and_binarize_s3_f32_batch_ro(
+                                &graph,
+                                batch,
+                                chunk,
+                                &seeds[..count],
+                                cfg.s3_random_cuts,
+                                &mut scratches[..count],
+                                false,
+                            );
+                        }
+                        for rep in &reps {
+                            if rep.cut > best_cut {
+                                best_cut = rep.cut;
+                                best_bits.clone_from(&rep.bits);
+                            }
+                        }
+                        pass_idx += 1;
+                    }
+                    reps.iter().map(|rep| rep.cut).collect()
+                } else {
+                    let mut reps: Vec<RgcxReplica<S3ReplicaF32>> = (0..r)
+                        .map(|_| {
+                            RgcxReplica::new(
+                                vec![0u64; num_words],
+                                i64::MIN,
+                                S3ReplicaF32(vec![[0.0_f32; 4]; n]),
+                            )
+                        })
+                        .collect();
+                    let mut engine = RgcxEngine::<S3ReplicaF32>::new(&graph, r, false);
+                    let mut scratch = S3AlignScratch::default();
+                    while sweep < cfg.sweeps {
+                        let step_len = if first {
+                            first = false;
+                            cfg.warmup_sweeps.max(cfg.interval).min(cfg.sweeps - sweep)
+                        } else {
+                            cfg.interval.min(cfg.sweeps - sweep)
+                        };
+                        sweep += step_len;
+                        for b in &mut ref_batches {
+                            b.step_sweeps_with_mode_and_graph(
+                                &s3_graph,
+                                &graph,
+                                &vc,
+                                step_len,
+                                alpha_rad,
+                                cfg.retraction,
+                            );
+                        }
+                        for (batch, &(start, count)) in ref_batches.iter().zip(ref_specs.iter()) {
+                            let chunk = &mut reps[start..start + count];
+                            let mut dst: [&mut [[f32; 4]]; 8] = Default::default();
+                            for (slot, rep) in dst.iter_mut().zip(chunk.iter_mut()) {
+                                *slot = rep.cont.0.as_mut_slice();
+                            }
+                            batch.unpack_into_f32(&mut dst[..count]);
+                        }
+                        for (rep_idx, rep) in reps.iter_mut().enumerate() {
+                            let mut rng = ChaCha8Rng::seed_from_u64(derive_s3_fast_align_seed(
+                                cfg.seed, pass_idx, rep_idx,
+                            ));
+                            align_and_binarize_s3_emergent_plane_f32(
+                                &graph,
+                                rep,
+                                cfg.s3_random_cuts,
+                                &mut rng,
+                                &mut scratch,
+                            );
+                        }
+                        for rep in &reps {
+                            if rep.cut > best_cut {
+                                best_cut = rep.cut;
+                                best_bits.clone_from(&rep.bits);
+                            }
+                        }
+                        let (cur_pass, dirty) =
+                            engine.run_pass(&graph, &mut reps, false, cfg.pair_schedule);
+                        ref_stats.accumulate(cur_pass);
+                        for rep in &reps {
+                            if rep.cut > best_cut {
+                                best_cut = rep.cut;
+                                best_bits.clone_from(&rep.bits);
+                            }
+                        }
+                        if sweep < cfg.sweeps && cur_pass.exchanged_clusters > 0 {
+                            for (batch, &(lo, count)) in ref_batches.iter_mut().zip(ref_specs.iter())
+                            {
+                                let chunk = &reps[lo..lo + count];
+                                if !dirty[lo..lo + count].iter().any(|&d| d) {
+                                    continue;
+                                }
+                                let mut src: [&[[f32; 4]]; 8] = [&[]; 8];
+                                for (slot, rep) in src.iter_mut().zip(chunk.iter()) {
+                                    *slot = rep.cont.0.as_slice();
+                                }
+                                batch.pack_from_f32(&src[..count]);
+                            }
+                        }
+                        pass_idx += 1;
+                    }
+                    reps.iter().map(|rep| rep.cut).collect()
+                };
+
+                assert_eq!(
+                    adaptive.best_cut, best_cut,
+                    "S3 W8 parity best_cut no_rgcx={} r={}",
+                    no_rgcx, r
+                );
+                assert_eq!(adaptive.cuts, ref_cuts);
+                assert_eq!(adaptive.best_bits, best_bits);
+                assert_eq!(adaptive.pass_stats, ref_stats);
+            }
+        }
+    }
 }
