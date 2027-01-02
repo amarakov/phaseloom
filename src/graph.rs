@@ -745,8 +745,9 @@ impl Graph {
 
         let num_colors = coloring.num_colors();
         assert!(
-            num_colors <= u16::MAX as usize + 1,
-            "num_colors {} exceeds u16::MAX + 1",
+            u64::try_from(num_colors).expect("num_colors fits in u64")
+                <= u64::from(u32::MAX) + 1,
+            "num_colors {} exceeds u32::MAX + 1",
             num_colors
         );
         let mut color_offsets = Vec::with_capacity(num_colors);
@@ -757,27 +758,58 @@ impl Graph {
         }
         debug_assert_eq!(acc, n);
 
-        fn scatter_color_order<C: Copy + TryFrom<usize> + Into<usize>>(
+        trait RcmColorIdx: Copy {
+            fn from_usize(c: usize) -> Self;
+            fn to_usize(self) -> usize;
+        }
+        impl RcmColorIdx for u8 {
+            #[inline(always)]
+            fn from_usize(c: usize) -> Self {
+                c as u8
+            }
+            #[inline(always)]
+            fn to_usize(self) -> usize {
+                self as usize
+            }
+        }
+        impl RcmColorIdx for u16 {
+            #[inline(always)]
+            fn from_usize(c: usize) -> Self {
+                c as u16
+            }
+            #[inline(always)]
+            fn to_usize(self) -> usize {
+                self as usize
+            }
+        }
+        impl RcmColorIdx for u32 {
+            #[inline(always)]
+            fn from_usize(c: usize) -> Self {
+                c as u32
+            }
+            #[inline(always)]
+            fn to_usize(self) -> usize {
+                self as usize
+            }
+        }
+
+        fn scatter_color_order<C: RcmColorIdx>(
             coloring: &VertexColoring,
             rcm_order: &[u32],
             color_offsets: &mut [usize],
             n: usize,
-            zero: C,
         ) -> Vec<u32> {
             let num_colors = coloring.num_colors();
-            let mut vertex_color = vec![zero; n];
+            let mut vertex_color = vec![C::from_usize(0); n];
             for c in 0..num_colors {
-                let c_val = match C::try_from(c) {
-                    Ok(v) => v,
-                    Err(_) => unreachable!("color index out of range"),
-                };
+                let c_val = C::from_usize(c);
                 coloring.color_class(c).for_each_usize(|u| {
                     vertex_color[u] = c_val;
                 });
             }
             let mut new_to_old = vec![0u32; n];
             for &old_u in rcm_order {
-                let c = vertex_color[old_u as usize].into();
+                let c = vertex_color[old_u as usize].to_usize();
                 let pos = color_offsets[c];
                 new_to_old[pos] = old_u;
                 color_offsets[c] = pos + 1;
@@ -786,9 +818,11 @@ impl Graph {
         }
 
         let new_to_old = if num_colors <= u8::MAX as usize + 1 {
-            scatter_color_order(coloring, &rcm_order, &mut color_offsets, n, 0u8)
+            scatter_color_order::<u8>(coloring, &rcm_order, &mut color_offsets, n)
+        } else if num_colors <= u16::MAX as usize + 1 {
+            scatter_color_order::<u16>(coloring, &rcm_order, &mut color_offsets, n)
         } else {
-            scatter_color_order(coloring, &rcm_order, &mut color_offsets, n, 0u16)
+            scatter_color_order::<u32>(coloring, &rcm_order, &mut color_offsets, n)
         };
         drop(color_offsets);
         drop(rcm_order);
@@ -2496,5 +2530,27 @@ mod tests {
         assert_eq!(vc_with_empty.colors()[1].len(), 0);
         assert_eq!(vc_with_empty.colors()[2].len(), 18);
         assert!(vc_with_empty.is_contiguous(n));
+    }
+
+    #[test]
+    fn rcm_guarded_handles_more_than_65536_contiguous_ranges() {
+        let half = 1_000usize;
+        let n = half * 2;
+        let mut edges = Vec::with_capacity(half * 2);
+        for i in 0..half {
+            let u = i as u32;
+            let v0 = (half + ((i * 73) % half)) as u32;
+            let v1 = (half + ((i * 73 + 500) % half)) as u32;
+            edges.push((u, v0, 1));
+            edges.push((u, v1, 1));
+        }
+        let g = Graph::from_edges(n, edges).unwrap();
+        let mut ranges = vec![(0u32, 0u32); 65_536];
+        ranges.push((0, half as u32));
+        ranges.push((half as u32, half as u32));
+        let vc = VertexColoring::from_contiguous_ranges(g.graph_id(), n, true, ranges);
+        assert_eq!(vc.num_colors(), 65_538);
+        assert!(g.should_rcm_reorder(&vc));
+        let (_out_g, _perm) = g.into_reordered_color_contiguous_rcm_guarded(&vc);
     }
 }
