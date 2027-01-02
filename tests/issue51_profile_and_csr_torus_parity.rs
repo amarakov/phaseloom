@@ -260,8 +260,9 @@ fn csr_and_unit_deg4_expose_identical_torus_recognition_certification_and_msc() 
 
         let msc_unit = MscBipartiteGraph::try_from_graph(&g_unit).unwrap();
         let msc_csr = MscBipartiteGraph::try_from_graph(&g_csr).unwrap();
-        assert_eq!(msc_unit.even_len(), msc_csr.even_len());
-        assert_eq!(msc_unit.odd_len(), msc_csr.odd_len());
+        assert_eq!(msc_unit.num_nodes(), msc_csr.num_nodes());
+        assert_eq!(msc_unit.pack_chunk_count(), msc_csr.pack_chunk_count());
+        assert_eq!(msc_unit.heap_bytes(), msc_csr.heap_bytes());
 
         let mut reps_unit: Vec<RgcxReplica<()>> = (0..64)
             .map(|i| {

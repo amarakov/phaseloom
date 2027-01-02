@@ -774,6 +774,34 @@ impl<T> Drop for ScratchGuard<'_, T> {
     }
 }
 
+#[inline]
+fn pair_exchange_slice<C: ContinuousReplica>(
+    graph: &Graph,
+    ws: &mut RgcxWorkspace,
+    replicas: &mut [RgcxReplica<C>],
+    idx_a: usize,
+    idx_b: usize,
+    update_continuous: bool,
+) -> PairExchangeStats {
+    if idx_a < idx_b {
+        let (left, right) = replicas.split_at_mut(idx_b);
+        pair_exchange_with_continuous(graph, ws, &mut left[idx_a], &mut right[0], update_continuous)
+    } else {
+        let (left, right) = replicas.split_at_mut(idx_a);
+        pair_exchange_with_continuous(graph, ws, &mut right[0], &mut left[idx_b], update_continuous)
+    }
+}
+
+pub(crate) fn fill_all_pairs_round(r: usize, diag: usize, round: &mut Vec<(usize, usize)>) {
+    round.clear();
+    let p_min = diag.saturating_sub(r - 1);
+    let p_max = ((diag - 1) / 2).min(r - 2);
+    debug_assert!(p_min <= p_max);
+    for p in p_min..=p_max {
+        round.push((p, diag - p));
+    }
+}
+
 type PairRef<'a, C> = (
     usize,
     usize,
@@ -946,6 +974,26 @@ impl<C: ContinuousReplica> RgcxEngine<C> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn run_serial_round(
+        graph: &Graph,
+        ws: &mut RgcxWorkspace,
+        order: &[usize],
+        round: &[(usize, usize)],
+        replicas: &mut [RgcxReplica<C>],
+        stats: &mut RgcxPassStats,
+        effects: &mut [ReplicaEffect],
+        update_continuous: bool,
+    ) {
+        for &(p, q) in round {
+            let idx_a = order[p];
+            let idx_b = order[q];
+            let ps = pair_exchange_slice(graph, ws, replicas, idx_a, idx_b, update_continuous);
+            stats.merge(ps);
+            Self::record_pair_effect(effects, idx_a, idx_b, ps);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn execute_disjoint_round_par<'a>(
         graph: &Graph,
         order: &[usize],
@@ -1016,61 +1064,31 @@ impl<C: ContinuousReplica> RgcxEngine<C> {
             Self::sort_order_by_cut(&mut self.order, replicas);
             let ws = &mut self.workspaces[0];
             for round in &self.rounds_down {
-                for &(p, q) in round {
-                    let idx_a = self.order[p];
-                    let idx_b = self.order[q];
-                    let ps = if idx_a < idx_b {
-                        let (left, right) = replicas.split_at_mut(idx_b);
-                        pair_exchange_with_continuous(
-                            graph,
-                            ws,
-                            &mut left[idx_a],
-                            &mut right[0],
-                            update_continuous,
-                        )
-                    } else {
-                        let (left, right) = replicas.split_at_mut(idx_a);
-                        pair_exchange_with_continuous(
-                            graph,
-                            ws,
-                            &mut right[0],
-                            &mut left[idx_b],
-                            update_continuous,
-                        )
-                    };
-                    stats.merge(ps);
-                    Self::record_pair_effect(&mut effects, idx_a, idx_b, ps);
-                }
+                Self::run_serial_round(
+                    graph,
+                    ws,
+                    &self.order,
+                    round,
+                    replicas,
+                    &mut stats,
+                    &mut effects,
+                    update_continuous,
+                );
             }
 
             Self::sort_order_by_cut(&mut self.order, replicas);
             let ws = &mut self.workspaces[0];
             for round in &self.rounds_up {
-                for &(p, q) in round {
-                    let idx_a = self.order[p];
-                    let idx_b = self.order[q];
-                    let ps = if idx_a < idx_b {
-                        let (left, right) = replicas.split_at_mut(idx_b);
-                        pair_exchange_with_continuous(
-                            graph,
-                            ws,
-                            &mut left[idx_a],
-                            &mut right[0],
-                            update_continuous,
-                        )
-                    } else {
-                        let (left, right) = replicas.split_at_mut(idx_a);
-                        pair_exchange_with_continuous(
-                            graph,
-                            ws,
-                            &mut right[0],
-                            &mut left[idx_b],
-                            update_continuous,
-                        )
-                    };
-                    stats.merge(ps);
-                    Self::record_pair_effect(&mut effects, idx_a, idx_b, ps);
-                }
+                Self::run_serial_round(
+                    graph,
+                    ws,
+                    &self.order,
+                    round,
+                    replicas,
+                    &mut stats,
+                    &mut effects,
+                    update_continuous,
+                );
             }
 
             if update_continuous {
@@ -1137,25 +1155,8 @@ impl<C: ContinuousReplica> RgcxEngine<C> {
             for p in 0..(r - 1) {
                 let idx_a = self.order[p];
                 for &idx_b in &self.order[(p + 1)..r] {
-                    let ps = if idx_a < idx_b {
-                        let (left, right) = replicas.split_at_mut(idx_b);
-                        pair_exchange_with_continuous(
-                            graph,
-                            ws,
-                            &mut left[idx_a],
-                            &mut right[0],
-                            update_continuous,
-                        )
-                    } else {
-                        let (left, right) = replicas.split_at_mut(idx_a);
-                        pair_exchange_with_continuous(
-                            graph,
-                            ws,
-                            &mut right[0],
-                            &mut left[idx_b],
-                            update_continuous,
-                        )
-                    };
+                    let ps =
+                        pair_exchange_slice(graph, ws, replicas, idx_a, idx_b, update_continuous);
                     stats.merge(ps);
                     Self::record_pair_effect(&mut effects, idx_a, idx_b, ps);
                 }
@@ -1176,15 +1177,7 @@ impl<C: ContinuousReplica> RgcxEngine<C> {
             let mut pairs: Vec<PairRef<'_, C>> = Vec::with_capacity(r / 2);
 
             for diag in 1..=max_diag {
-                let p_min = diag.saturating_sub(r - 1);
-                let p_max = ((diag - 1) / 2).min(r - 2);
-                if p_min > p_max {
-                    continue;
-                }
-                diag_round.clear();
-                for p in p_min..=p_max {
-                    diag_round.push((p, diag - p));
-                }
+                fill_all_pairs_round(r, diag, &mut diag_round);
                 stats.accumulate(Self::execute_disjoint_round_par(
                     graph,
                     &self.order,

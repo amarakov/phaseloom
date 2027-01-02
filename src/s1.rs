@@ -115,7 +115,6 @@ enum S1ColorStorage {
 pub struct S1ColorGraph {
     graph_id: u64,
     num_nodes: usize,
-    is_bipartite: bool,
     storage: S1ColorStorage,
 }
 
@@ -417,7 +416,6 @@ impl S1ColorGraph {
         Self {
             graph_id: graph.graph_id(),
             num_nodes: n,
-            is_bipartite: coloring.is_bipartite(),
             storage,
         }
     }
@@ -430,11 +428,6 @@ impl S1ColorGraph {
     #[inline]
     pub fn num_nodes(&self) -> usize {
         self.num_nodes
-    }
-
-    #[inline]
-    pub fn is_bipartite(&self) -> bool {
-        self.is_bipartite
     }
 
     #[inline]

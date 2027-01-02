@@ -11,7 +11,7 @@ use crate::profile::{
     GraphProfile, KernelKind, ParallelMode, S3Dynamics, SolveConfig, TopologyClass,
 };
 use crate::rgcx::{
-    best_cut_and_idx, estimate_rgcx_workspace_bytes, PairSchedule, ReplicaEffect, RgcxEngine,
+    best_cut_and_idx, estimate_rgcx_workspace_bytes, ContinuousReplica, ReplicaEffect, RgcxEngine,
     RgcxPassStats, RgcxReplica, S1Replica, S3ReplicaF32, S3ReplicaF64, ScratchPool,
 };
 use crate::s1::{S1ColorGraph, S1StateW16, S1StateW8};
@@ -39,8 +39,6 @@ pub const TRIAL_RAM_BUDGET_BYTES: usize = 4 * 1024 * 1024 * 1024;
 pub enum HitSource {
     Dynamics,
     Rgcx,
-    DirectCert,
-    KwWindow,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -1356,118 +1354,227 @@ enum S1Batches {
     W8(Vec<S1StateW8>),
 }
 
+struct TrialProgress {
+    trial_idx: usize,
+    seed: u64,
+    t_run: Instant,
+    target_cut: Option<i64>,
+    stop_on_target: bool,
+    best_cut: i64,
+    best_bits: Vec<u64>,
+    first_hit: Option<FirstHit>,
+    rgcx_calls: usize,
+    timing: TimingSplit,
+    pass_stats: RgcxPassStats,
+    checkpoints: Vec<TrialCheckpoint>,
+}
+
+impl TrialProgress {
+    #[inline]
+    fn new(
+        prepared: &PreparedSolver,
+        num_words: usize,
+        trial_idx: usize,
+        seed: u64,
+        target_cut: Option<i64>,
+        stop_on_target: bool,
+        t_run: Instant,
+    ) -> Self {
+        let (best_cut, best_bits) = prepared.initial_kw_incumbent(num_words);
+        Self {
+            trial_idx,
+            seed,
+            t_run,
+            target_cut,
+            stop_on_target,
+            best_cut,
+            best_bits,
+            first_hit: None,
+            rgcx_calls: 0,
+            timing: TimingSplit::default(),
+            pass_stats: RgcxPassStats::default(),
+            checkpoints: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn observe_cut_bits(&mut self, cut: i64, bits: &[u64]) {
+        if cut > self.best_cut {
+            self.best_cut = cut;
+            self.best_bits.clear();
+            self.best_bits.extend_from_slice(bits);
+        }
+    }
+
+    #[inline]
+    fn maybe_record_hit(&mut self, sweep: usize, cut: i64, source: HitSource) {
+        if self.first_hit.is_none() {
+            if let Some(target) = self.target_cut {
+                if cut >= target {
+                    self.first_hit = Some(FirstHit {
+                        sweep,
+                        wall_s: self.t_run.elapsed().as_secs_f64(),
+                        source,
+                    });
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn observe_phase<C: ContinuousReplica>(
+        &mut self,
+        sweep: usize,
+        replicas: &[RgcxReplica<C>],
+        source: HitSource,
+    ) -> i64 {
+        let (best, idx) = best_cut_and_idx(replicas);
+        self.observe_cut_bits(best, replicas[idx].bits());
+        self.maybe_record_hit(sweep, best, source);
+        best
+    }
+
+    #[inline]
+    fn record_checkpoint(
+        &mut self,
+        sweep: usize,
+        post_dyn_best: i64,
+        post_rgcx_best: i64,
+        cur_pass: &RgcxPassStats,
+    ) {
+        let cl_per_pair = if cur_pass.total_pairs > 0 {
+            (cur_pass.total_clusters as f64) / (cur_pass.total_pairs as f64)
+        } else {
+            0.0
+        };
+        self.checkpoints.push(TrialCheckpoint {
+            sweep,
+            elapsed_s: self.t_run.elapsed().as_secs_f64(),
+            best_cut_post_dynamics: post_dyn_best,
+            best_cut_post_rgcx: post_rgcx_best,
+            mean_clusters_per_pair: cl_per_pair,
+        });
+    }
+
+    #[inline]
+    fn should_stop(&self) -> bool {
+        self.stop_on_target && self.first_hit.is_some()
+    }
+
+    #[inline]
+    fn finalize(mut self, prepared: &PreparedSolver, sweep: usize, cuts: &[i64]) -> TrialResult {
+        if self.best_cut == i64::MIN {
+            self.best_cut = prepared.graph.calculate_cut_bits(&self.best_bits);
+        }
+        self.timing.total_s = self.t_run.elapsed().as_secs_f64();
+        let best_bits_orig = prepared.into_unpermuted_old_bits(self.best_bits);
+        let state_fingerprint = compute_state_fingerprint(self.best_cut, cuts, &best_bits_orig);
+        TrialResult {
+            trial_idx: self.trial_idx,
+            seed: self.seed,
+            best_cut: self.best_cut,
+            best_bits: best_bits_orig,
+            state_fingerprint,
+            first_hit: self.first_hit,
+            sweeps_executed: sweep,
+            rgcx_calls: self.rgcx_calls,
+            timing: self.timing,
+            pass_stats: self.pass_stats,
+            checkpoints: self.checkpoints,
+        }
+    }
+}
+
 fn pack_s1_batches(
     batches: &mut S1Batches,
     replicas: &[RgcxReplica<S1Replica>],
-    dirty: Option<&[bool]>,
+    dirty: &[bool],
     parallel: bool,
 ) {
     match batches {
         S1Batches::W16(vec) => {
+            let pack = |((b, batch), rep_chunk): (
+                (usize, &mut S1StateW16),
+                &[RgcxReplica<S1Replica>],
+            )| {
+                let lo = b * 16;
+                if !dirty[lo..lo + 16].iter().any(|&flag| flag) {
+                    return;
+                }
+                let src: [&[u16]; 16] = std::array::from_fn(|l| rep_chunk[l].state().0.as_slice());
+                batch.pack_from(&src);
+            };
             if parallel && vec.len() > 1 {
                 vec.par_iter_mut()
                     .enumerate()
                     .zip(replicas.par_chunks(16))
-                    .for_each(|((b, batch), rep_chunk)| {
-                        if let Some(d) = dirty {
-                            let lo = b * 16;
-                            if !d[lo..lo + 16].iter().any(|&flag| flag) {
-                                return;
-                            }
-                        }
-                        let src: [&[u16]; 16] = [
-                            rep_chunk[0].state().0.as_slice(),
-                            rep_chunk[1].state().0.as_slice(),
-                            rep_chunk[2].state().0.as_slice(),
-                            rep_chunk[3].state().0.as_slice(),
-                            rep_chunk[4].state().0.as_slice(),
-                            rep_chunk[5].state().0.as_slice(),
-                            rep_chunk[6].state().0.as_slice(),
-                            rep_chunk[7].state().0.as_slice(),
-                            rep_chunk[8].state().0.as_slice(),
-                            rep_chunk[9].state().0.as_slice(),
-                            rep_chunk[10].state().0.as_slice(),
-                            rep_chunk[11].state().0.as_slice(),
-                            rep_chunk[12].state().0.as_slice(),
-                            rep_chunk[13].state().0.as_slice(),
-                            rep_chunk[14].state().0.as_slice(),
-                            rep_chunk[15].state().0.as_slice(),
-                        ];
-                        batch.pack_from(&src);
-                    });
+                    .for_each(pack);
             } else {
-                for (b, (batch, rep_chunk)) in vec.iter_mut().zip(replicas.chunks(16)).enumerate() {
-                    if let Some(d) = dirty {
-                        let lo = b * 16;
-                        if !d[lo..lo + 16].iter().any(|&flag| flag) {
-                            continue;
-                        }
-                    }
-                    let src: [&[u16]; 16] = [
-                        rep_chunk[0].state().0.as_slice(),
-                        rep_chunk[1].state().0.as_slice(),
-                        rep_chunk[2].state().0.as_slice(),
-                        rep_chunk[3].state().0.as_slice(),
-                        rep_chunk[4].state().0.as_slice(),
-                        rep_chunk[5].state().0.as_slice(),
-                        rep_chunk[6].state().0.as_slice(),
-                        rep_chunk[7].state().0.as_slice(),
-                        rep_chunk[8].state().0.as_slice(),
-                        rep_chunk[9].state().0.as_slice(),
-                        rep_chunk[10].state().0.as_slice(),
-                        rep_chunk[11].state().0.as_slice(),
-                        rep_chunk[12].state().0.as_slice(),
-                        rep_chunk[13].state().0.as_slice(),
-                        rep_chunk[14].state().0.as_slice(),
-                        rep_chunk[15].state().0.as_slice(),
-                    ];
-                    batch.pack_from(&src);
+                for item in vec.iter_mut().enumerate().zip(replicas.chunks(16)) {
+                    pack(item);
                 }
             }
         }
         S1Batches::W8(vec) => {
+            let pack = |((b, batch), rep_chunk): (
+                (usize, &mut S1StateW8),
+                &[RgcxReplica<S1Replica>],
+            )| {
+                let lo = b * 8;
+                if !dirty[lo..lo + 8].iter().any(|&flag| flag) {
+                    return;
+                }
+                let src: [&[u16]; 8] = std::array::from_fn(|l| rep_chunk[l].state().0.as_slice());
+                batch.pack_from(&src);
+            };
             if parallel && vec.len() > 1 {
                 vec.par_iter_mut()
                     .enumerate()
                     .zip(replicas.par_chunks(8))
-                    .for_each(|((b, batch), rep_chunk)| {
-                        if let Some(d) = dirty {
-                            let lo = b * 8;
-                            if !d[lo..lo + 8].iter().any(|&flag| flag) {
-                                return;
-                            }
-                        }
-                        let src: [&[u16]; 8] = [
-                            rep_chunk[0].state().0.as_slice(),
-                            rep_chunk[1].state().0.as_slice(),
-                            rep_chunk[2].state().0.as_slice(),
-                            rep_chunk[3].state().0.as_slice(),
-                            rep_chunk[4].state().0.as_slice(),
-                            rep_chunk[5].state().0.as_slice(),
-                            rep_chunk[6].state().0.as_slice(),
-                            rep_chunk[7].state().0.as_slice(),
-                        ];
-                        batch.pack_from(&src);
-                    });
+                    .for_each(pack);
             } else {
-                for (b, (batch, rep_chunk)) in vec.iter_mut().zip(replicas.chunks(8)).enumerate() {
-                    if let Some(d) = dirty {
-                        let lo = b * 8;
-                        if !d[lo..lo + 8].iter().any(|&flag| flag) {
-                            continue;
-                        }
-                    }
-                    let src: [&[u16]; 8] = [
-                        rep_chunk[0].state().0.as_slice(),
-                        rep_chunk[1].state().0.as_slice(),
-                        rep_chunk[2].state().0.as_slice(),
-                        rep_chunk[3].state().0.as_slice(),
-                        rep_chunk[4].state().0.as_slice(),
-                        rep_chunk[5].state().0.as_slice(),
-                        rep_chunk[6].state().0.as_slice(),
-                        rep_chunk[7].state().0.as_slice(),
-                    ];
-                    batch.pack_from(&src);
+                for item in vec.iter_mut().enumerate().zip(replicas.chunks(8)) {
+                    pack(item);
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn step_s1_batches(
+    batches: &mut S1Batches,
+    s1_graph: &S1ColorGraph,
+    graph: &Graph,
+    coloring: Option<&VertexColoring>,
+    step_len: usize,
+    alpha_rad: f64,
+    parallel: bool,
+) {
+    match batches {
+        S1Batches::W16(vec) => {
+            let step = |batch: &mut S1StateW16| match coloring {
+                Some(c) => batch.step_sweeps_with_graph(s1_graph, graph, c, step_len, alpha_rad),
+                None => batch.step_sweeps(s1_graph, step_len, alpha_rad),
+            };
+            if parallel && vec.len() > 1 {
+                vec.par_iter_mut().for_each(step);
+            } else {
+                for batch in vec.iter_mut() {
+                    step(batch);
+                }
+            }
+        }
+        S1Batches::W8(vec) => {
+            let step = |batch: &mut S1StateW8| match coloring {
+                Some(c) => batch.step_sweeps_with_graph(s1_graph, graph, c, step_len, alpha_rad),
+                None => batch.step_sweeps(s1_graph, step_len, alpha_rad),
+            };
+            if parallel && vec.len() > 1 {
+                vec.par_iter_mut().for_each(step);
+            } else {
+                for batch in vec.iter_mut() {
+                    step(batch);
                 }
             }
         }
@@ -1685,12 +1792,15 @@ fn run_s1_trial(
             .map(|_| RgcxReplica::new(vec![0u64; num_words], i64::MIN, ()))
             .collect();
 
-        let mut timing = TimingSplit::default();
-        let pass_stats = RgcxPassStats::default();
-        let mut checkpoints = Vec::new();
-        let mut first_hit: Option<FirstHit> = None;
-        let (mut best_cut_overall, mut best_bits_overall) =
-            prepared.initial_kw_incumbent(num_words);
+        let mut progress = TrialProgress::new(
+            prepared,
+            num_words,
+            trial_idx,
+            seed,
+            target_cut,
+            stop_on_target,
+            t_run,
+        );
 
         let mut sweep = 0usize;
         let total_sweeps = cfg.sweeps;
@@ -1706,59 +1816,8 @@ fn run_s1_trial(
             sweep += step_len;
 
             let t0 = Instant::now();
-            match &mut batches {
-                S1Batches::W16(vec) => {
-                    if parallel && vec.len() > 1 {
-                        vec.par_iter_mut().for_each(|batch| match coloring {
-                            Some(c) => {
-                                batch.step_sweeps_with_graph(s1_graph, graph, c, step_len, alpha_rad);
-                            }
-                            None => {
-                                batch.step_sweeps(s1_graph, step_len, alpha_rad);
-                            }
-                        });
-                    } else {
-                        for batch in vec.iter_mut() {
-                            match coloring {
-                                Some(c) => {
-                                    batch.step_sweeps_with_graph(
-                                        s1_graph, graph, c, step_len, alpha_rad,
-                                    );
-                                }
-                                None => {
-                                    batch.step_sweeps(s1_graph, step_len, alpha_rad);
-                                }
-                            }
-                        }
-                    }
-                }
-                S1Batches::W8(vec) => {
-                    if parallel && vec.len() > 1 {
-                        vec.par_iter_mut().for_each(|batch| match coloring {
-                            Some(c) => {
-                                batch.step_sweeps_with_graph(s1_graph, graph, c, step_len, alpha_rad);
-                            }
-                            None => {
-                                batch.step_sweeps(s1_graph, step_len, alpha_rad);
-                            }
-                        });
-                    } else {
-                        for batch in vec.iter_mut() {
-                            match coloring {
-                                Some(c) => {
-                                    batch.step_sweeps_with_graph(
-                                        s1_graph, graph, c, step_len, alpha_rad,
-                                    );
-                                }
-                                None => {
-                                    batch.step_sweeps(s1_graph, step_len, alpha_rad);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            timing.dynamics_s += t0.elapsed().as_secs_f64();
+            step_s1_batches(&mut batches, s1_graph, graph, coloring, step_len, alpha_rad, parallel);
+            progress.timing.dynamics_s += t0.elapsed().as_secs_f64();
 
             let t1 = Instant::now();
             match &batches {
@@ -1845,60 +1904,18 @@ fn run_s1_trial(
                     }
                 }
             }
-            timing.align_s += t1.elapsed().as_secs_f64();
+            progress.timing.align_s += t1.elapsed().as_secs_f64();
 
-            let (post_dyn_best, post_dyn_idx) = best_cut_and_idx(&replicas);
-            if post_dyn_best > best_cut_overall {
-                best_cut_overall = post_dyn_best;
-                best_bits_overall.clear();
-                best_bits_overall.extend_from_slice(replicas[post_dyn_idx].bits());
-            }
-            if first_hit.is_none() {
-                if let Some(target) = target_cut {
-                    if post_dyn_best >= target {
-                        first_hit = Some(FirstHit {
-                            sweep,
-                            wall_s: t_run.elapsed().as_secs_f64(),
-                            source: HitSource::Dynamics,
-                        });
-                    }
-                }
-            }
+            let post_dyn_best = progress.observe_phase(sweep, &replicas, HitSource::Dynamics);
+            progress.record_checkpoint(sweep, post_dyn_best, post_dyn_best, &RgcxPassStats::default());
 
-            checkpoints.push(TrialCheckpoint {
-                sweep,
-                elapsed_s: t_run.elapsed().as_secs_f64(),
-                best_cut_post_dynamics: post_dyn_best,
-                best_cut_post_rgcx: post_dyn_best,
-                mean_clusters_per_pair: 0.0,
-            });
-
-            if stop_on_target && first_hit.is_some() {
+            if progress.should_stop() {
                 break;
             }
         }
 
-        if best_cut_overall == i64::MIN {
-            best_cut_overall = graph.calculate_cut_bits(&best_bits_overall);
-        }
-        timing.total_s = t_run.elapsed().as_secs_f64();
-        let best_bits_orig = prepared.into_unpermuted_old_bits(best_bits_overall);
         let cuts: Vec<i64> = replicas.iter().map(|rep| rep.cut()).collect();
-        let fingerprint = compute_state_fingerprint(best_cut_overall, &cuts, &best_bits_orig);
-
-        return TrialResult {
-            trial_idx,
-            seed,
-            best_cut: best_cut_overall,
-            best_bits: best_bits_orig,
-            state_fingerprint: fingerprint,
-            first_hit,
-            sweeps_executed: sweep,
-            rgcx_calls: 0,
-            timing,
-            pass_stats,
-            checkpoints,
-        };
+        return progress.finalize(prepared, sweep, &cuts);
     }
 
     let mut replicas: Vec<RgcxReplica<S1Replica>> = if parallel && r > 1 {
@@ -2028,7 +2045,7 @@ fn run_s1_trial(
                 for flag in warm_dirty.iter_mut().take(n_warm) {
                     *flag = true;
                 }
-                pack_s1_batches(&mut batches, &replicas, Some(&warm_dirty), parallel);
+                pack_s1_batches(&mut batches, &replicas, &warm_dirty, parallel);
             }
         }
     }
@@ -2120,12 +2137,15 @@ fn run_s1_trial(
     }
 
     let mut engine: Option<RgcxEngine<S1Replica>> = None;
-    let mut timing = TimingSplit::default();
-    let mut pass_stats = RgcxPassStats::default();
-    let mut checkpoints = Vec::new();
-    let mut first_hit: Option<FirstHit> = None;
-    let (mut best_cut_overall, mut best_bits_overall) = prepared.initial_kw_incumbent(num_words);
-    let mut rgcx_calls = 0usize;
+    let mut progress = TrialProgress::new(
+        prepared,
+        num_words,
+        trial_idx,
+        seed,
+        target_cut,
+        stop_on_target,
+        t_run,
+    );
 
     let mut sweep = 0usize;
     let total_sweeps = cfg.sweeps;
@@ -2141,59 +2161,8 @@ fn run_s1_trial(
         sweep += step_len;
 
         let t0 = Instant::now();
-        match &mut batches {
-            S1Batches::W16(vec) => {
-                if parallel && vec.len() > 1 {
-                    vec.par_iter_mut().for_each(|batch| match coloring {
-                        Some(c) => {
-                            batch.step_sweeps_with_graph(s1_graph, graph, c, step_len, alpha_rad);
-                        }
-                        None => {
-                            batch.step_sweeps(s1_graph, step_len, alpha_rad);
-                        }
-                    });
-                } else {
-                    for batch in vec.iter_mut() {
-                        match coloring {
-                            Some(c) => {
-                                batch.step_sweeps_with_graph(
-                                    s1_graph, graph, c, step_len, alpha_rad,
-                                );
-                            }
-                            None => {
-                                batch.step_sweeps(s1_graph, step_len, alpha_rad);
-                            }
-                        }
-                    }
-                }
-            }
-            S1Batches::W8(vec) => {
-                if parallel && vec.len() > 1 {
-                    vec.par_iter_mut().for_each(|batch| match coloring {
-                        Some(c) => {
-                            batch.step_sweeps_with_graph(s1_graph, graph, c, step_len, alpha_rad);
-                        }
-                        None => {
-                            batch.step_sweeps(s1_graph, step_len, alpha_rad);
-                        }
-                    });
-                } else {
-                    for batch in vec.iter_mut() {
-                        match coloring {
-                            Some(c) => {
-                                batch.step_sweeps_with_graph(
-                                    s1_graph, graph, c, step_len, alpha_rad,
-                                );
-                            }
-                            None => {
-                                batch.step_sweeps(s1_graph, step_len, alpha_rad);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        timing.dynamics_s += t0.elapsed().as_secs_f64();
+        step_s1_batches(&mut batches, s1_graph, graph, coloring, step_len, alpha_rad, parallel);
+        progress.timing.dynamics_s += t0.elapsed().as_secs_f64();
 
         let t1 = Instant::now();
         match &batches {
@@ -2316,29 +2285,13 @@ fn run_s1_trial(
                 }
             }
         }
-        timing.align_s += t1.elapsed().as_secs_f64();
+        progress.timing.align_s += t1.elapsed().as_secs_f64();
 
-        let (post_dyn_best, post_dyn_idx) = best_cut_and_idx(&replicas);
-        if post_dyn_best > best_cut_overall {
-            best_cut_overall = post_dyn_best;
-            best_bits_overall.clear();
-            best_bits_overall.extend_from_slice(replicas[post_dyn_idx].bits());
-        }
-        if first_hit.is_none() {
-            if let Some(target) = target_cut {
-                if post_dyn_best >= target {
-                    first_hit = Some(FirstHit {
-                        sweep,
-                        wall_s: t_run.elapsed().as_secs_f64(),
-                        source: HitSource::Dynamics,
-                    });
-                }
-            }
-        }
+        let post_dyn_best = progress.observe_phase(sweep, &replicas, HitSource::Dynamics);
 
         let mut cur_pass = RgcxPassStats::default();
         let mut effects: Vec<ReplicaEffect> = Vec::new();
-        if !(cfg.no_rgcx || r < 2 || (stop_on_target && first_hit.is_some())) {
+        if !(cfg.no_rgcx || r < 2 || progress.should_stop()) {
             let eng = engine.get_or_insert_with(|| RgcxEngine::new(graph, r, parallel));
             let t2 = Instant::now();
             let (ps, eff) = eng.run_pass_with_continuous(
@@ -2350,75 +2303,28 @@ fn run_s1_trial(
             );
             cur_pass = ps;
             effects = eff;
-            rgcx_calls += 1;
-            pass_stats.accumulate(cur_pass);
-            timing.rgcx_s += t2.elapsed().as_secs_f64();
+            progress.rgcx_calls += 1;
+            progress.pass_stats.accumulate(cur_pass);
+            progress.timing.rgcx_s += t2.elapsed().as_secs_f64();
         }
 
-        let (post_rgcx_best, post_rgcx_idx) = best_cut_and_idx(&replicas);
-        if post_rgcx_best > best_cut_overall {
-            best_cut_overall = post_rgcx_best;
-            best_bits_overall.clear();
-            best_bits_overall.extend_from_slice(replicas[post_rgcx_idx].bits());
-        }
-        if first_hit.is_none() {
-            if let Some(target) = target_cut {
-                if post_rgcx_best >= target {
-                    first_hit = Some(FirstHit {
-                        sweep,
-                        wall_s: t_run.elapsed().as_secs_f64(),
-                        source: HitSource::Rgcx,
-                    });
-                }
-            }
-        }
+        let post_rgcx_best = progress.observe_phase(sweep, &replicas, HitSource::Rgcx);
+        progress.record_checkpoint(sweep, post_dyn_best, post_rgcx_best, &cur_pass);
 
-        let cl_per_pair = if cur_pass.total_pairs > 0 {
-            (cur_pass.total_clusters as f64) / (cur_pass.total_pairs as f64)
-        } else {
-            0.0
-        };
-        checkpoints.push(TrialCheckpoint {
-            sweep,
-            elapsed_s: t_run.elapsed().as_secs_f64(),
-            best_cut_post_dynamics: post_dyn_best,
-            best_cut_post_rgcx: post_rgcx_best,
-            mean_clusters_per_pair: cl_per_pair,
-        });
-
-        if stop_on_target && first_hit.is_some() {
+        if progress.should_stop() {
             break;
         }
 
         if sweep < total_sweeps && !cfg.no_rgcx && cur_pass.exchanged_clusters > 0 {
             let t3 = Instant::now();
             let dirty_flags: Vec<bool> = effects.iter().map(|e| e.needs_repack()).collect();
-            pack_s1_batches(&mut batches, &replicas, Some(&dirty_flags), parallel);
-            timing.align_s += t3.elapsed().as_secs_f64();
+            pack_s1_batches(&mut batches, &replicas, &dirty_flags, parallel);
+            progress.timing.align_s += t3.elapsed().as_secs_f64();
         }
     }
 
-    if best_cut_overall == i64::MIN {
-        best_cut_overall = graph.calculate_cut_bits(&best_bits_overall);
-    }
-    timing.total_s = t_run.elapsed().as_secs_f64();
-    let best_bits_orig = prepared.into_unpermuted_old_bits(best_bits_overall);
     let cuts: Vec<i64> = replicas.iter().map(|rep| rep.cut()).collect();
-    let fingerprint = compute_state_fingerprint(best_cut_overall, &cuts, &best_bits_orig);
-
-    TrialResult {
-        trial_idx,
-        seed,
-        best_cut: best_cut_overall,
-        best_bits: best_bits_orig,
-        state_fingerprint: fingerprint,
-        first_hit,
-        sweeps_executed: sweep,
-        rgcx_calls,
-        timing,
-        pass_stats,
-        checkpoints,
-    }
+    progress.finalize(prepared, sweep, &cuts)
 }
 
 enum S3F64Batches {
@@ -3604,11 +3510,15 @@ fn run_msc_trial_no_rgcx(
     };
 
     let mut cuts = vec![i64::MIN; r];
-    let mut timing = TimingSplit::default();
-    let pass_stats = RgcxPassStats::default();
-    let mut checkpoints = Vec::new();
-    let mut first_hit: Option<FirstHit> = None;
-    let (mut best_cut_overall, mut best_bits_overall) = prepared.initial_kw_incumbent(num_words);
+    let mut progress = TrialProgress::new(
+        prepared,
+        num_words,
+        trial_idx,
+        seed,
+        target_cut,
+        stop_on_target,
+        t_run,
+    );
 
     let mut sweep = 0usize;
     let total_sweeps = cfg.sweeps;
@@ -3668,7 +3578,7 @@ fn run_msc_trial_no_rgcx(
                 }
             }
         }
-        timing.dynamics_s += t0.elapsed().as_secs_f64();
+        progress.timing.dynamics_s += t0.elapsed().as_secs_f64();
 
         let t1 = Instant::now();
         if parallel && num_batches > 1 {
@@ -3698,81 +3608,37 @@ fn run_msc_trial_no_rgcx(
                 post_dyn_idx = idx;
             }
         }
-        if post_dyn_best > best_cut_overall {
-            best_cut_overall = post_dyn_best;
+        if post_dyn_best > progress.best_cut {
+            progress.best_cut = post_dyn_best;
             batches[post_dyn_idx / 64].unpack_lane_into(
                 msc_graph,
                 post_dyn_idx % 64,
-                &mut best_bits_overall,
+                &mut progress.best_bits,
                 par_sub,
             );
         }
-        timing.align_s += t1.elapsed().as_secs_f64();
+        progress.timing.align_s += t1.elapsed().as_secs_f64();
 
-        if first_hit.is_none() {
-            if let Some(target) = target_cut {
-                if post_dyn_best >= target {
-                    first_hit = Some(FirstHit {
-                        sweep,
-                        wall_s: t_run.elapsed().as_secs_f64(),
-                        source: HitSource::Dynamics,
-                    });
-                }
-            }
-        }
+        progress.maybe_record_hit(sweep, post_dyn_best, HitSource::Dynamics);
+        progress.record_checkpoint(sweep, post_dyn_best, post_dyn_best, &RgcxPassStats::default());
 
-        checkpoints.push(TrialCheckpoint {
-            sweep,
-            elapsed_s: t_run.elapsed().as_secs_f64(),
-            best_cut_post_dynamics: post_dyn_best,
-            best_cut_post_rgcx: post_dyn_best,
-            mean_clusters_per_pair: 0.0,
-        });
-
-        if stop_on_target && first_hit.is_some() {
+        if progress.should_stop() {
             break;
         }
     }
 
-    if cfg.quench && best_cut_overall != i64::MIN {
+    if cfg.quench && progress.best_cut != i64::MIN {
         let tq = Instant::now();
-        let dq = msc_graph.quench_single_bits(graph, &mut best_bits_overall);
-        best_cut_overall += dq;
-        timing.dynamics_s += tq.elapsed().as_secs_f64();
-        if dq > 0 && first_hit.is_none() {
-            if let Some(target) = target_cut {
-                if best_cut_overall >= target {
-                    first_hit = Some(FirstHit {
-                        sweep,
-                        wall_s: t_run.elapsed().as_secs_f64(),
-                        source: HitSource::Dynamics,
-                    });
-                }
-            }
+        let dq = msc_graph.quench_single_bits(graph, &mut progress.best_bits);
+        progress.best_cut += dq;
+        progress.timing.dynamics_s += tq.elapsed().as_secs_f64();
+        if dq > 0 {
+            progress.maybe_record_hit(sweep, progress.best_cut, HitSource::Dynamics);
         }
     }
 
-    if best_cut_overall == i64::MIN {
-        best_cut_overall = graph.calculate_cut_bits(&best_bits_overall);
-    }
     drop(batches);
-    timing.total_s = t_run.elapsed().as_secs_f64();
-    let best_bits_orig = prepared.into_unpermuted_old_bits(best_bits_overall);
-    let fingerprint = compute_state_fingerprint(best_cut_overall, &cuts, &best_bits_orig);
-
-    TrialResult {
-        trial_idx,
-        seed,
-        best_cut: best_cut_overall,
-        best_bits: best_bits_orig,
-        state_fingerprint: fingerprint,
-        first_hit,
-        sweeps_executed: sweep,
-        rgcx_calls: 0,
-        timing,
-        pass_stats,
-        checkpoints,
-    }
+    progress.finalize(prepared, sweep, &cuts)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3880,12 +3746,15 @@ fn run_msc_trial(
     };
 
     let mut engine: Option<RgcxEngine<()>> = None;
-    let mut timing = TimingSplit::default();
-    let mut pass_stats = RgcxPassStats::default();
-    let mut checkpoints = Vec::new();
-    let mut first_hit: Option<FirstHit> = None;
-    let (mut best_cut_overall, mut best_bits_overall) = prepared.initial_kw_incumbent(num_words);
-    let mut rgcx_calls = 0usize;
+    let mut progress = TrialProgress::new(
+        prepared,
+        num_words,
+        trial_idx,
+        seed,
+        target_cut,
+        stop_on_target,
+        t_run,
+    );
 
     let mut sweep = 0usize;
     let total_sweeps = cfg.sweeps;
@@ -3945,7 +3814,7 @@ fn run_msc_trial(
                 }
             }
         }
-        timing.dynamics_s += t0.elapsed().as_secs_f64();
+        progress.timing.dynamics_s += t0.elapsed().as_secs_f64();
 
         let t1 = Instant::now();
         let eval_and_unpack = |(batch, rep_chunk): (&MscBatchState, &mut [RgcxReplica<()>])| {
@@ -3966,71 +3835,27 @@ fn run_msc_trial(
                 eval_and_unpack(pair);
             }
         }
-        timing.align_s += t1.elapsed().as_secs_f64();
+        progress.timing.align_s += t1.elapsed().as_secs_f64();
 
-        let (post_dyn_best, post_dyn_idx) = best_cut_and_idx(&replicas);
-        if post_dyn_best > best_cut_overall {
-            best_cut_overall = post_dyn_best;
-            best_bits_overall.clear();
-            best_bits_overall.extend_from_slice(replicas[post_dyn_idx].bits());
-        }
-        if first_hit.is_none() {
-            if let Some(target) = target_cut {
-                if post_dyn_best >= target {
-                    first_hit = Some(FirstHit {
-                        sweep,
-                        wall_s: t_run.elapsed().as_secs_f64(),
-                        source: HitSource::Dynamics,
-                    });
-                }
-            }
-        }
+        let post_dyn_best = progress.observe_phase(sweep, &replicas, HitSource::Dynamics);
 
         let mut cur_pass = RgcxPassStats::default();
         let mut effects: Vec<ReplicaEffect> = Vec::new();
-        if !(stop_on_target && first_hit.is_some()) {
+        if !progress.should_stop() {
             let eng = engine.get_or_insert_with(|| RgcxEngine::new(graph, r, parallel));
             let t2 = Instant::now();
             let (ps, eff) = eng.run_pass(graph, &mut replicas, parallel, cfg.pair_schedule);
             cur_pass = ps;
             effects = eff;
-            rgcx_calls += 1;
-            pass_stats.accumulate(cur_pass);
-            timing.rgcx_s += t2.elapsed().as_secs_f64();
+            progress.rgcx_calls += 1;
+            progress.pass_stats.accumulate(cur_pass);
+            progress.timing.rgcx_s += t2.elapsed().as_secs_f64();
         }
 
-        let (post_rgcx_best, post_rgcx_idx) = best_cut_and_idx(&replicas);
-        if post_rgcx_best > best_cut_overall {
-            best_cut_overall = post_rgcx_best;
-            best_bits_overall.clear();
-            best_bits_overall.extend_from_slice(replicas[post_rgcx_idx].bits());
-        }
-        if first_hit.is_none() {
-            if let Some(target) = target_cut {
-                if post_rgcx_best >= target {
-                    first_hit = Some(FirstHit {
-                        sweep,
-                        wall_s: t_run.elapsed().as_secs_f64(),
-                        source: HitSource::Rgcx,
-                    });
-                }
-            }
-        }
+        let post_rgcx_best = progress.observe_phase(sweep, &replicas, HitSource::Rgcx);
+        progress.record_checkpoint(sweep, post_dyn_best, post_rgcx_best, &cur_pass);
 
-        let cl_per_pair = if cur_pass.total_pairs > 0 {
-            (cur_pass.total_clusters as f64) / (cur_pass.total_pairs as f64)
-        } else {
-            0.0
-        };
-        checkpoints.push(TrialCheckpoint {
-            sweep,
-            elapsed_s: t_run.elapsed().as_secs_f64(),
-            best_cut_post_dynamics: post_dyn_best,
-            best_cut_post_rgcx: post_rgcx_best,
-            mean_clusters_per_pair: cl_per_pair,
-        });
-
-        if stop_on_target && first_hit.is_some() {
+        if progress.should_stop() {
             break;
         }
 
@@ -4056,49 +3881,22 @@ fn run_msc_trial(
                     pack_dirty(pair);
                 }
             }
-            timing.align_s += t3.elapsed().as_secs_f64();
+            progress.timing.align_s += t3.elapsed().as_secs_f64();
         }
     }
 
-    if cfg.quench && best_cut_overall != i64::MIN {
+    if cfg.quench && progress.best_cut != i64::MIN {
         let tq = Instant::now();
-        let dq = msc_graph.quench_single_bits(graph, &mut best_bits_overall);
-        best_cut_overall += dq;
-        timing.dynamics_s += tq.elapsed().as_secs_f64();
-        if dq > 0 && first_hit.is_none() {
-            if let Some(target) = target_cut {
-                if best_cut_overall >= target {
-                    first_hit = Some(FirstHit {
-                        sweep,
-                        wall_s: t_run.elapsed().as_secs_f64(),
-                        source: HitSource::Dynamics,
-                    });
-                }
-            }
+        let dq = msc_graph.quench_single_bits(graph, &mut progress.best_bits);
+        progress.best_cut += dq;
+        progress.timing.dynamics_s += tq.elapsed().as_secs_f64();
+        if dq > 0 {
+            progress.maybe_record_hit(sweep, progress.best_cut, HitSource::Dynamics);
         }
     }
 
-    if best_cut_overall == i64::MIN {
-        best_cut_overall = graph.calculate_cut_bits(&best_bits_overall);
-    }
-    timing.total_s = t_run.elapsed().as_secs_f64();
-    let best_bits_orig = prepared.into_unpermuted_old_bits(best_bits_overall);
     let cuts: Vec<i64> = replicas.iter().map(|rep| rep.cut()).collect();
-    let fingerprint = compute_state_fingerprint(best_cut_overall, &cuts, &best_bits_orig);
-
-    TrialResult {
-        trial_idx,
-        seed,
-        best_cut: best_cut_overall,
-        best_bits: best_bits_orig,
-        state_fingerprint: fingerprint,
-        first_hit,
-        sweeps_executed: sweep,
-        rgcx_calls,
-        timing,
-        pass_stats,
-        checkpoints,
-    }
+    progress.finalize(prepared, sweep, &cuts)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4188,12 +3986,15 @@ fn run_general_metropolis_trial(
         .collect();
 
     let mut engine: Option<RgcxEngine<()>> = None;
-    let mut timing = TimingSplit::default();
-    let mut pass_stats = RgcxPassStats::default();
-    let mut checkpoints = Vec::new();
-    let mut first_hit: Option<FirstHit> = None;
-    let (mut best_cut_overall, mut best_bits_overall) = prepared.initial_kw_incumbent(num_words);
-    let mut rgcx_calls = 0usize;
+    let mut progress = TrialProgress::new(
+        prepared,
+        num_words,
+        trial_idx,
+        seed,
+        target_cut,
+        stop_on_target,
+        t_run,
+    );
 
     let workers = if parallel {
         rayon::current_num_threads().min(r).max(1)
@@ -4381,35 +4182,19 @@ fn run_general_metropolis_trial(
                 debug_assert_eq!(rep.cut(), graph.calculate_cut_bits(rep.bits()));
             }
         }
-        timing.dynamics_s += t0.elapsed().as_secs_f64();
+        progress.timing.dynamics_s += t0.elapsed().as_secs_f64();
 
-        let (post_dyn_best, post_dyn_idx) = best_cut_and_idx(&replicas);
-        if post_dyn_best > best_cut_overall {
-            best_cut_overall = post_dyn_best;
-            best_bits_overall.clear();
-            best_bits_overall.extend_from_slice(replicas[post_dyn_idx].bits());
-        }
-        if first_hit.is_none() {
-            if let Some(target) = target_cut {
-                if post_dyn_best >= target {
-                    first_hit = Some(FirstHit {
-                        sweep,
-                        wall_s: t_run.elapsed().as_secs_f64(),
-                        source: HitSource::Dynamics,
-                    });
-                }
-            }
-        }
+        let post_dyn_best = progress.observe_phase(sweep, &replicas, HitSource::Dynamics);
 
         let mut cur_pass = RgcxPassStats::default();
-        if !(cfg.no_rgcx || r < 2 || (stop_on_target && first_hit.is_some())) {
+        if !(cfg.no_rgcx || r < 2 || progress.should_stop()) {
             let eng = engine.get_or_insert_with(|| RgcxEngine::new(graph, r, parallel));
             let t2 = Instant::now();
             let (ps, effects) = eng.run_pass(graph, &mut replicas, parallel, cfg.pair_schedule);
             cur_pass = ps;
-            rgcx_calls += 1;
-            pass_stats.accumulate(cur_pass);
-            timing.rgcx_s += t2.elapsed().as_secs_f64();
+            progress.rgcx_calls += 1;
+            progress.pass_stats.accumulate(cur_pass);
+            progress.timing.rgcx_s += t2.elapsed().as_secs_f64();
             if keep_per_replica {
                 for (idx, (slot, &effect)) in
                     fields_dirty.iter_mut().zip(effects.iter()).enumerate()
@@ -4433,93 +4218,38 @@ fn run_general_metropolis_trial(
             }
         }
 
-        let (post_rgcx_best, post_rgcx_idx) = best_cut_and_idx(&replicas);
-        if post_rgcx_best > best_cut_overall {
-            best_cut_overall = post_rgcx_best;
-            best_bits_overall.clear();
-            best_bits_overall.extend_from_slice(replicas[post_rgcx_idx].bits());
-        }
-        if first_hit.is_none() {
-            if let Some(target) = target_cut {
-                if post_rgcx_best >= target {
-                    first_hit = Some(FirstHit {
-                        sweep,
-                        wall_s: t_run.elapsed().as_secs_f64(),
-                        source: HitSource::Rgcx,
-                    });
-                }
-            }
-        }
+        let post_rgcx_best = progress.observe_phase(sweep, &replicas, HitSource::Rgcx);
+        progress.record_checkpoint(sweep, post_dyn_best, post_rgcx_best, &cur_pass);
 
-        let cl_per_pair = if cur_pass.total_pairs > 0 {
-            (cur_pass.total_clusters as f64) / (cur_pass.total_pairs as f64)
-        } else {
-            0.0
-        };
-        checkpoints.push(TrialCheckpoint {
-            sweep,
-            elapsed_s: t_run.elapsed().as_secs_f64(),
-            best_cut_post_dynamics: post_dyn_best,
-            best_cut_post_rgcx: post_rgcx_best,
-            mean_clusters_per_pair: cl_per_pair,
-        });
-
-        if stop_on_target && first_hit.is_some() {
+        if progress.should_stop() {
             break;
         }
     }
 
-    if cfg.quench && best_cut_overall != i64::MIN {
+    if cfg.quench && progress.best_cut != i64::MIN {
         let tq = Instant::now();
         let mut h_eff = if let Some(v) = persistent_h_effs.pop() {
             v
         } else {
             h_eff_pool.into_inner().pop().unwrap_or_else(|| vec![0i64; n])
         };
-        metro_graph.init_local_fields_with_graph(graph, &best_bits_overall, &mut h_eff);
+        metro_graph.init_local_fields_with_graph(graph, &progress.best_bits, &mut h_eff);
         let dq = metro_graph.quench_with_fields_and_graph(
             graph,
             coloring,
-            &mut best_bits_overall,
+            &mut progress.best_bits,
             &mut h_eff,
         );
-        best_cut_overall += dq;
-        timing.dynamics_s += tq.elapsed().as_secs_f64();
-        debug_assert_eq!(best_cut_overall, graph.calculate_cut_bits(&best_bits_overall));
-        if dq > 0 && first_hit.is_none() {
-            if let Some(target) = target_cut {
-                if best_cut_overall >= target {
-                    first_hit = Some(FirstHit {
-                        sweep,
-                        wall_s: t_run.elapsed().as_secs_f64(),
-                        source: HitSource::Dynamics,
-                    });
-                }
-            }
+        progress.best_cut += dq;
+        progress.timing.dynamics_s += tq.elapsed().as_secs_f64();
+        debug_assert_eq!(progress.best_cut, graph.calculate_cut_bits(&progress.best_bits));
+        if dq > 0 {
+            progress.maybe_record_hit(sweep, progress.best_cut, HitSource::Dynamics);
         }
     }
 
-    if best_cut_overall == i64::MIN {
-        best_cut_overall = graph.calculate_cut_bits(&best_bits_overall);
-    }
-    timing.total_s = t_run.elapsed().as_secs_f64();
-    let best_bits_orig = prepared.into_unpermuted_old_bits(best_bits_overall);
     let cuts: Vec<i64> = replicas.iter().map(|rep| rep.cut()).collect();
-    let fingerprint = compute_state_fingerprint(best_cut_overall, &cuts, &best_bits_orig);
-
-    TrialResult {
-        trial_idx,
-        seed,
-        best_cut: best_cut_overall,
-        best_bits: best_bits_orig,
-        state_fingerprint: fingerprint,
-        first_hit,
-        sweeps_executed: sweep,
-        rgcx_calls,
-        timing,
-        pass_stats,
-        checkpoints,
-    }
+    progress.finalize(prepared, sweep, &cuts)
 }
 
 struct BatchTrialRecord {
@@ -4538,7 +4268,7 @@ fn build_checkpoint_curve_from_refs(
     let total_trials = items.len().max(1) as f64;
 
     if let Some((ref_cks, _)) = ref_item {
-        for (c, ref_ck) in ref_cks.iter().enumerate().take(max_ckpts) {
+        for (c, ref_ck) in ref_cks.iter().enumerate() {
             let sweep = ref_ck.sweep;
             let mut el_sum = 0.0_f64;
             let mut dyn_sum = 0.0_f64;
@@ -4546,7 +4276,11 @@ fn build_checkpoint_curve_from_refs(
             let mut cl_sum = 0.0_f64;
             let mut reached = 0usize;
             let mut cut_counted = 0usize;
-            for (cks, _) in items {
+            let mut chits = 0usize;
+            for (cks, fh) in items {
+                if fh.is_some_and(|h| h.sweep <= sweep) {
+                    chits += 1;
+                }
                 if let Some(ck) = cks.get(c) {
                     el_sum += ck.elapsed_s;
                     dyn_sum += ck.best_cut_post_dynamics as f64;
@@ -4560,15 +4294,9 @@ fn build_checkpoint_curve_from_refs(
                     cut_counted += 1;
                 }
             }
-            if reached == 0 {
-                continue;
-            }
+            debug_assert!(reached > 0);
             let rf = reached as f64;
-            let cf = cut_counted.max(1) as f64;
-            let chits = items
-                .iter()
-                .filter(|(_, fh)| fh.map(|fh| fh.sweep <= sweep).unwrap_or(false))
-                .count();
+            let cf = cut_counted as f64;
             curve.push(CheckpointSummary {
                 sweep,
                 mean_elapsed_s: el_sum / rf,
@@ -5144,15 +4872,12 @@ pub fn run_solve_batch_with_ram_policy(
     })
 }
 
-pub fn default_pair_schedule() -> PairSchedule {
-    PairSchedule::Butterfly2
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::graph::{generate_torus_edges, TorusDim};
     use crate::kw_window::solve_kw_from_repair;
+    use crate::rgcx::PairSchedule;
     use crate::torus_cert::certify_torus_graph;
 
     #[test]
