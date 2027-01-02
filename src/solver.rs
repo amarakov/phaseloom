@@ -1,3 +1,4 @@
+use crate::bit_torus::project_seam_spins_packed;
 use crate::graph::{
     permute_bits_new_to_old, permute_bits_old_to_new, Graph, VertexColoring, RCM_MIN_NODES,
 };
@@ -487,12 +488,20 @@ impl PreparedSolver {
     }
 
     pub fn unpermute_internal_bits_to_old(&self, internal_bits: &[u64]) -> Vec<u64> {
+        let num_words = self.graph.num_words();
+        let mask = self.graph.last_word_mask();
         match &self.new_to_old {
-            Some(map) => permute_bits_new_to_old(internal_bits, map, self.graph.last_word_mask()),
+            Some(map) => permute_bits_new_to_old(internal_bits, map, mask),
             None => {
-                let mut out = internal_bits.to_vec();
+                assert!(
+                    internal_bits.len() >= num_words,
+                    "internal_bits length {} < required words {}",
+                    internal_bits.len(),
+                    num_words
+                );
+                let mut out = internal_bits[..num_words].to_vec();
                 if let Some(last) = out.last_mut() {
-                    *last &= self.graph.last_word_mask();
+                    *last &= mask;
                 }
                 out
             }
@@ -500,10 +509,18 @@ impl PreparedSolver {
     }
 
     pub fn into_unpermuted_old_bits(&self, mut internal_bits: Vec<u64>) -> Vec<u64> {
+        let num_words = self.graph.num_words();
         let mask = self.graph.last_word_mask();
         match &self.new_to_old {
             Some(map) => permute_bits_new_to_old(&internal_bits, map, mask),
             None => {
+                assert!(
+                    internal_bits.len() >= num_words,
+                    "internal_bits length {} < required words {}",
+                    internal_bits.len(),
+                    num_words
+                );
+                internal_bits.truncate(num_words);
                 if let Some(last) = internal_bits.last_mut() {
                     *last &= mask;
                 }
@@ -3887,6 +3904,24 @@ pub fn run_solve_batch_with_ram_policy(
                 kw_certified: false,
             };
             if direct {
+                let witness = project_seam_spins_packed(
+                    repair.width(),
+                    repair.height(),
+                    repair.prefer_cut_h(),
+                    repair.prefer_cut_v(),
+                    repair.repaired_h(),
+                    repair.repaired_v(),
+                    repair.width() - 1,
+                    repair.height() - 1,
+                    false,
+                );
+                let witness_cut = graph.calculate_cut_bits(&witness);
+                if witness_cut != u {
+                    return Err(format!(
+                        "invariant violation: direct certified witness cut {} != upper bound {}",
+                        witness_cut, u
+                    ));
+                }
                 let best_ising_energy = graph.ising_energy_from_objective(u);
                 return Ok(SolveBatchReport {
                     profile,
@@ -3917,7 +3952,7 @@ pub fn run_solve_batch_with_ram_policy(
                     certification: Some(summary),
                     checkpoint_curve: Vec::new(),
                     trial_records: Vec::new(),
-                    best_witness_bits: None,
+                    best_witness_bits: Some(witness),
                 });
             }
             let effective_kw_windows = if dec.width >= 4 && dec.height >= 4 {
@@ -3938,10 +3973,15 @@ pub fn run_solve_batch_with_ram_policy(
             summary.kw_best_cut = Some(kw.best_cut);
             summary.kw_certified = kw.certified_optimal && kw.windows_run > 0;
             if kw.certified_optimal {
-                if kw.best_cut != u {
+                let mut witness = kw.best_bits;
+                if let Some(last) = witness.last_mut() {
+                    *last &= graph.last_word_mask();
+                }
+                let witness_cut = graph.calculate_cut_bits(&witness);
+                if kw.best_cut != u || witness_cut != u {
                     return Err(format!(
-                        "invariant violation: certified witness cut {} != upper bound {}",
-                        kw.best_cut, u
+                        "invariant violation: certified witness cut {}/{} != upper bound {}",
+                        kw.best_cut, witness_cut, u
                     ));
                 }
                 summary.certified_optimal = true;
@@ -3986,7 +4026,7 @@ pub fn run_solve_batch_with_ram_policy(
                     certification: Some(summary),
                     checkpoint_curve: Vec::new(),
                     trial_records: Vec::new(),
-                    best_witness_bits: None,
+                    best_witness_bits: Some(witness),
                 });
             }
             if config.kw_windows > 0 {

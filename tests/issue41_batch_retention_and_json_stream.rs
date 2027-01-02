@@ -1,10 +1,13 @@
 use phaseloom::graph::{generate_torus_edges, write_torus_gset, Graph, TorusDim, VertexColoring};
+use phaseloom::kw_window::solve_kw_from_repair;
 use phaseloom::profile::{GraphProfile, KernelKind, ParallelMode, SolveConfig};
 use phaseloom::rgcx::PairSchedule;
 use phaseloom::solver::{
     bits_to_spin_string, check_batch_ram_budget, estimate_batch_retained_output_bytes,
-    run_solve_batch, BatchRunOptions, PreparedSolver, SolveBatchReport, TRIAL_RAM_BUDGET_BYTES,
+    run_solve_batch, BatchRunOptions, CertificationOutcome, PreparedSolver, SolveBatchReport,
+    TRIAL_RAM_BUDGET_BYTES,
 };
+use phaseloom::torus_cert::certify_torus_graph;
 use serde_json::Value;
 use std::fs;
 use std::path::PathBuf;
@@ -90,7 +93,28 @@ fn into_unpermuted_old_bits_zero_copy_when_rcm_inactive() {
     assert_eq!(moved, expected);
     assert_eq!(moved.last().copied().unwrap() & !g.last_word_mask(), 0);
 
-    let (tn, tedges) = generate_torus_edges(TorusDim::D2, 48, 7).expect("torus");
+    let extra = vec![0xA5A5_5A5A_1234_5678u64, 0xFFFF_FFFF_FFFF_FFFFu64, 0xDEAD_BEEFu64];
+    let extra_expected = prep_no_rcm.unpermute_internal_bits_to_old(&extra);
+    assert_eq!(extra_expected.len(), g.num_words());
+    let extra_ptr = extra.as_ptr();
+    let extra_moved = prep_no_rcm.into_unpermuted_old_bits(extra);
+    assert_eq!(extra_moved.as_ptr(), extra_ptr);
+    assert_eq!(extra_moved.len(), g.num_words());
+    assert_eq!(extra_moved, extra_expected);
+    assert_eq!(extra_moved.last().copied().unwrap() & !g.last_word_mask(), 0);
+
+    let empty_g = Graph::from_edges(0, Vec::new()).expect("empty graph");
+    let empty_vc = VertexColoring::compute(&empty_g);
+    let empty_prof = GraphProfile::analyze(&empty_g, &empty_vc);
+    let prep_empty =
+        PreparedSolver::build_with_rcm(empty_g, empty_vc, empty_prof, KernelKind::S1, None, false)
+            .expect("empty prep");
+    assert!(prep_empty.new_to_old.is_none());
+    assert!(prep_empty.unpermute_internal_bits_to_old(&[]).is_empty());
+    assert!(prep_empty.into_unpermuted_old_bits(Vec::new()).is_empty());
+
+    let (tn, tedges) = generate_torus_edges(TorusDim::D2, 50, 7).expect("torus 50x50");
+    assert_eq!(tn % 64, 4);
     let tg = Graph::from_edges(tn, tedges).expect("torus graph");
     let tvc = VertexColoring::compute(&tg);
     let tprof = GraphProfile::analyze(&tg, &tvc);
@@ -103,10 +127,121 @@ fn into_unpermuted_old_bits_zero_copy_when_rcm_inactive() {
     for i in 0..tg.num_words() {
         tbits.push((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x55AA_55AA_1122_3344);
     }
+    if let Some(last) = tbits.last_mut() {
+        *last = u64::MAX;
+    }
     let t_expected = prep_rcm.unpermute_internal_bits_to_old(&tbits);
     let t_moved = prep_rcm.into_unpermuted_old_bits(tbits);
     assert_eq!(t_moved, t_expected);
+    assert_eq!(t_moved.len(), tg.num_words());
     assert_eq!(t_moved.last().copied().unwrap() & !tg.last_word_mask(), 0);
+}
+
+#[test]
+fn certified_early_exits_populate_best_witness_bits() {
+    let run_cert_batch = |g: &Graph, seed: u64, kw_windows: usize| -> SolveBatchReport {
+        let vc = VertexColoring::compute(g);
+        let prof = GraphProfile::analyze(g, &vc);
+        let mut cfg = make_config(KernelKind::S1, 16, 16, false);
+        cfg.certify_torus = true;
+        cfg.certify_attempts = 1;
+        cfg.kw_windows = kw_windows;
+        run_solve_batch(
+            g.clone(),
+            vc,
+            prof,
+            cfg,
+            BatchRunOptions {
+                trials: 2,
+                seed,
+                cores: 1,
+                parallel_mode: ParallelMode::Inside,
+                target_cut: None,
+                stop_on_target: false,
+                emit_spins: false,
+            },
+        )
+        .expect("cert batch")
+    };
+
+    let (g_dir, seed_dir, u_dir) = (1u64..=128)
+        .find_map(|seed| {
+            let (n, edges) = generate_torus_edges(TorusDim::D2, 8, seed).unwrap();
+            let g = Graph::from_edges(n, edges).unwrap();
+            if let Some((dec, _)) = certify_torus_graph(&g, 1, seed, true).unwrap() {
+                if dec.has_direct_witness {
+                    return Some((g, seed, dec.upper_bound));
+                }
+            }
+            None
+        })
+        .expect("direct torus");
+    let rep_dir = run_cert_batch(&g_dir, seed_dir, 0);
+    assert_eq!(rep_dir.executed_kernel, "cert-direct");
+    assert_eq!(
+        rep_dir.certification.as_ref().unwrap().outcome,
+        CertificationOutcome::CertifiedDirect
+    );
+    let w_dir = rep_dir.best_witness_bits.as_ref().expect("direct witness");
+    assert_eq!(w_dir.len(), g_dir.num_words());
+    assert_eq!(g_dir.calculate_cut_bits(w_dir), u_dir);
+    assert_eq!(w_dir.last().copied().unwrap() & !g_dir.last_word_mask(), 0);
+    assert!(!serde_json::to_string(&rep_dir).unwrap().contains("best_witness_bits"));
+
+    let (g_seam, seed_seam, u_seam) = (1u64..=256)
+        .find_map(|seed| {
+            let (n, edges) = generate_torus_edges(TorusDim::D2, 8, seed).unwrap();
+            let g = Graph::from_edges(n, edges).unwrap();
+            if let Some((dec, repair)) = certify_torus_graph(&g, 1, seed, true).unwrap() {
+                if !dec.has_direct_witness {
+                    let kw0 = solve_kw_from_repair(&g, &repair, 0).unwrap();
+                    if kw0.certified_optimal {
+                        return Some((g, seed, dec.upper_bound));
+                    }
+                }
+            }
+            None
+        })
+        .expect("seam torus");
+    let rep_seam = run_cert_batch(&g_seam, seed_seam, 0);
+    assert_eq!(rep_seam.executed_kernel, "cert-seam");
+    assert_eq!(
+        rep_seam.certification.as_ref().unwrap().outcome,
+        CertificationOutcome::CertifiedSeam
+    );
+    let w_seam = rep_seam.best_witness_bits.as_ref().expect("seam witness");
+    assert_eq!(w_seam.len(), g_seam.num_words());
+    assert_eq!(g_seam.calculate_cut_bits(w_seam), u_seam);
+    assert_eq!(w_seam.last().copied().unwrap() & !g_seam.last_word_mask(), 0);
+
+    let (g_kw, seed_kw, u_kw) = (1u64..=256)
+        .find_map(|seed| {
+            let (n, edges) = generate_torus_edges(TorusDim::D2, 12, seed).unwrap();
+            let g = Graph::from_edges(n, edges).unwrap();
+            if let Some((dec, repair)) = certify_torus_graph(&g, 1, seed, true).unwrap() {
+                if !dec.has_direct_witness {
+                    let kw0 = solve_kw_from_repair(&g, &repair, 0).unwrap();
+                    if !kw0.certified_optimal {
+                        let kw = solve_kw_from_repair(&g, &repair, 8).unwrap();
+                        if kw.certified_optimal && kw.windows_run >= 1 {
+                            return Some((g, seed, dec.upper_bound));
+                        }
+                    }
+                }
+            }
+            None
+        })
+        .expect("kw torus");
+    let rep_kw = run_cert_batch(&g_kw, seed_kw, 8);
+    assert_eq!(rep_kw.executed_kernel, "cert-kw");
+    assert_eq!(
+        rep_kw.certification.as_ref().unwrap().outcome,
+        CertificationOutcome::CertifiedKw
+    );
+    let w_kw = rep_kw.best_witness_bits.as_ref().expect("kw witness");
+    assert_eq!(w_kw.len(), g_kw.num_words());
+    assert_eq!(g_kw.calculate_cut_bits(w_kw), u_kw);
+    assert_eq!(w_kw.last().copied().unwrap() & !g_kw.last_word_mask(), 0);
 }
 
 #[test]
@@ -343,6 +478,99 @@ fn cli_streamed_json_outputs_parse_and_stream_chunked_spins() {
     assert_eq!(s3_val["best_ising_energy"].as_i64(), Some(eval_ising));
     assert_eq!(s3_val["trials"].as_u64(), Some(1));
     assert_eq!(s3_val["trial_results"].as_array().map(Vec::len), Some(1));
+
+    let s3_exact_json = dir.join("s3_exact4096.json");
+    let gset_exact = dir.join("t64.gset");
+    let (n_exact, _) = write_torus_gset(&gset_exact, TorusDim::D2, 64, 41).expect("write t64");
+    assert_eq!(n_exact, 4096);
+    let out_s3_exact = Command::new(bin)
+        .args([
+            "solve",
+            gset_exact.to_str().unwrap(),
+            "--kernel",
+            "s3-f32",
+            "--no-certify",
+            "--trials",
+            "1",
+            "--replicas",
+            "8",
+            "--sweeps",
+            "4",
+            "--warmup",
+            "0",
+            "--interval",
+            "0",
+            "--seed",
+            "13",
+            "--cores",
+            "1",
+            "--emit-spins",
+            "--json-out",
+            s3_exact_json.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run solve s3-f32 exact 4096");
+    assert!(
+        out_s3_exact.status.success(),
+        "solve s3-f32 exact 4096 failed: {}",
+        String::from_utf8_lossy(&out_s3_exact.stderr)
+    );
+    let s3_exact_raw = fs::read_to_string(&s3_exact_json).expect("read s3 exact json");
+    assert!(s3_exact_raw.ends_with('\n'));
+    let s3_exact_val: Value = serde_json::from_str(&s3_exact_raw).expect("parse s3 exact json");
+    let exact_spins = s3_exact_val["best_spins"].as_str().expect("exact spins");
+    assert_eq!(exact_spins.len(), 4096);
+    let (en, eedges) = generate_torus_edges(TorusDim::D2, 64, 41).expect("t64");
+    let eg = Graph::from_edges(en, eedges).expect("t64 graph");
+    let (ecut, eising) = eval_spin_string(&eg, exact_spins);
+    assert_eq!(s3_exact_val["best_cut"].as_i64(), Some(ecut));
+    assert_eq!(s3_exact_val["best_ising_energy"].as_i64(), Some(eising));
+
+    let s3_par_json = dir.join("s3_trials_par.json");
+    let out_s3_par = Command::new(bin)
+        .args([
+            "solve",
+            gset_small.to_str().unwrap(),
+            "--kernel",
+            "s3-f32",
+            "--no-certify",
+            "--trials",
+            "3",
+            "--replicas",
+            "8",
+            "--sweeps",
+            "8",
+            "--interval",
+            "4",
+            "--seed",
+            "17",
+            "--cores",
+            "2",
+            "--parallel-mode",
+            "trials",
+            "--emit-spins",
+            "--json-out",
+            s3_par_json.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run solve s3-f32 parallel trials");
+    assert!(
+        out_s3_par.status.success(),
+        "solve s3-f32 parallel trials failed: {}",
+        String::from_utf8_lossy(&out_s3_par.stderr)
+    );
+    let s3_par_raw = fs::read_to_string(&s3_par_json).expect("read s3 par json");
+    assert!(s3_par_raw.ends_with('\n'));
+    let s3_par_val: Value = serde_json::from_str(&s3_par_raw).expect("parse s3 par json");
+    let par_spins = s3_par_val["best_spins"].as_str().expect("par spins");
+    assert_eq!(par_spins.len(), n_small);
+    let (sn, sedges) = generate_torus_edges(TorusDim::D2, 8, 31).expect("t8");
+    let sg = Graph::from_edges(sn, sedges).expect("t8 graph");
+    let (scut, sising) = eval_spin_string(&sg, par_spins);
+    assert_eq!(s3_par_val["best_cut"].as_i64(), Some(scut));
+    assert_eq!(s3_par_val["best_ising_energy"].as_i64(), Some(sising));
+    assert_eq!(s3_par_val["trials"].as_u64(), Some(3));
+    assert_eq!(s3_par_val["trial_results"].as_array().map(Vec::len), Some(3));
 
     let s3_nospins_json = dir.join("s3_nospins.json");
     let out_s3_ns = Command::new(bin)
