@@ -7,7 +7,9 @@ use crate::msc::{
     FastXoshiro256Pp, GeneralMetropolisGraph, MscAcceptParams, MscBatchState, MscBipartiteGraph,
     MSC_PAR_CHUNKS,
 };
-use crate::profile::{GraphProfile, KernelKind, ParallelMode, SolveConfig, TopologyClass};
+use crate::profile::{
+    GraphProfile, KernelKind, ParallelMode, S3Dynamics, SolveConfig, TopologyClass,
+};
 use crate::rgcx::{
     best_cut_and_idx, estimate_rgcx_workspace_bytes, PairSchedule, ReplicaEffect, RgcxEngine,
     RgcxPassStats, RgcxReplica, S1Replica, S3ReplicaF32, S3ReplicaF64, ScratchPool,
@@ -15,8 +17,9 @@ use crate::rgcx::{
 use crate::s1::{S1ColorGraph, S1StateW16, S1StateW8};
 use crate::s3::{
     align_and_binarize_s3_emergent_plane, align_and_binarize_s3_emergent_plane_f32,
-    align_and_binarize_s3_f32_batch_ro, align_and_binarize_s3_f64_batch_ro, S3AlignScratch,
-    S3ColorGraph, S3RetractionMode, S3StateF32W8, S3StateF64, S3StateF64W4,
+    align_and_binarize_s3_f64_batch_ro, decompose_s3_f32_batches,
+    derive_s3_fast_align_seed as derive_s3_align_seed, s3_f32_max_batch_width, S3AlignScratch,
+    S3ColorGraph, S3F32Batch, S3RetractionMode, S3StateF64, S3StateF64W4,
 };
 use crate::torus_cert::{
     certify_torus_graph_with_dims, project_mwpm_seam_spins, warm_start_seam_coords,
@@ -149,6 +152,8 @@ pub struct SolveBatchReport {
     pub profile: GraphProfile,
     pub config: SolveConfig,
     pub executed_kernel: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_s3_dynamics: Option<S3Dynamics>,
     pub cores_requested: usize,
     pub cores_effective: usize,
     pub parallel_mode: ParallelMode,
@@ -214,6 +219,7 @@ enum PreparedBackend {
     S3F32 {
         s3_graph: S3ColorGraph,
         coloring: VertexColoring,
+        retraction: S3RetractionMode,
     },
     S3F64 {
         s3_graph: S3ColorGraph,
@@ -252,7 +258,8 @@ impl PreparedBackend {
     #[inline]
     fn lane_width(&self) -> usize {
         match self {
-            Self::S1 { .. } | Self::S3F32 { .. } => 8,
+            Self::S1 { .. } => 8,
+            Self::S3F32 { .. } => 1,
             Self::S3F64 { .. } => 2,
             Self::Msc64 { .. } => 64,
             Self::Metropolis { .. } => 1,
@@ -274,7 +281,7 @@ impl PreparedBackend {
             Self::S1 { s1_graph, coloring } => s1_graph
                 .heap_bytes()
                 .saturating_add(coloring.as_ref().map_or(0, VertexColoring::heap_bytes)),
-            Self::S3F32 { s3_graph, coloring } | Self::S3F64 { s3_graph, coloring } => {
+            Self::S3F32 { s3_graph, coloring, .. } | Self::S3F64 { s3_graph, coloring } => {
                 s3_graph.heap_bytes().saturating_add(coloring.heap_bytes())
             }
             Self::Msc64 { msc_graph } => msc_graph.heap_bytes(),
@@ -307,19 +314,15 @@ impl PreparedSolver {
         config: &SolveConfig,
         torus_repair: Option<TorusMatchingRepair>,
     ) -> Result<Self, String> {
-        let pre_lane_width = if config.kernel == KernelKind::MetropolisMsc {
-            1
-        } else {
-            config.kernel.lane_width()
-        };
+        let pre_lane_width = config.pre_prepare_lane_width();
         config.validate_with_lane_width(pre_lane_width)?;
-        let s3_use_f32 = config.kernel == KernelKind::S3 && config.replicas % 8 == 0;
+        let resolved_s3 = config.s3_dynamics.resolve(config.replicas);
         let mut solver = Self::build_inner(
             graph,
             coloring,
             profile,
             config.kernel,
-            s3_use_f32,
+            resolved_s3,
             torus_repair,
             config.enable_rcm_reorder,
         )?;
@@ -352,7 +355,7 @@ impl PreparedSolver {
             coloring,
             profile,
             kernel,
-            false,
+            S3Dynamics::F64Exp,
             torus_repair,
             enable_rcm_reorder,
         )
@@ -363,7 +366,7 @@ impl PreparedSolver {
         coloring: VertexColoring,
         profile: GraphProfile,
         kernel: KernelKind,
-        s3_use_f32: bool,
+        s3_dynamics: S3Dynamics,
         torus_repair: Option<TorusMatchingRepair>,
         enable_rcm_reorder: bool,
     ) -> Result<Self, String> {
@@ -407,10 +410,20 @@ impl PreparedSolver {
             KernelKind::S3 => {
                 let s3_graph = S3ColorGraph::from_graph_ref(&graph, &coloring);
                 debug_assert!(s3_graph.is_borrowed());
-                if s3_use_f32 {
-                    PreparedBackend::S3F32 { s3_graph, coloring }
-                } else {
-                    PreparedBackend::S3F64 { s3_graph, coloring }
+                match s3_dynamics {
+                    S3Dynamics::F32Cayley => PreparedBackend::S3F32 {
+                        s3_graph,
+                        coloring,
+                        retraction: S3RetractionMode::Cayley,
+                    },
+                    S3Dynamics::F32Projective => PreparedBackend::S3F32 {
+                        s3_graph,
+                        coloring,
+                        retraction: S3RetractionMode::Projective,
+                    },
+                    S3Dynamics::F64Exp | S3Dynamics::Auto => {
+                        PreparedBackend::S3F64 { s3_graph, coloring }
+                    }
                 }
             }
             KernelKind::MetropolisMsc => {
@@ -528,6 +541,17 @@ impl PreparedSolver {
     }
 
     #[inline]
+    pub fn resolved_s3_dynamics(&self) -> Option<S3Dynamics> {
+        match &self.backend {
+            PreparedBackend::S3F32 { retraction, .. } => {
+                Some(S3Dynamics::from_retraction(*retraction))
+            }
+            PreparedBackend::S3F64 { .. } => Some(S3Dynamics::F64Exp),
+            _ => None,
+        }
+    }
+
+    #[inline]
     pub fn is_s3_f32(&self) -> bool {
         matches!(self.backend, PreparedBackend::S3F32 { .. })
     }
@@ -562,20 +586,36 @@ impl PreparedSolver {
                 self.backend.variant_name()
             ));
         }
-        cfg.validate_with_lane_width(self.backend.lane_width())?;
+        let eff_lane_width = if self.prepared_config.is_none()
+            && matches!(self.backend, PreparedBackend::S3F64 { .. })
+            && cfg.s3_dynamics.resolve(cfg.replicas).is_f32()
+        {
+            1
+        } else {
+            self.backend.lane_width()
+        };
+        cfg.validate_with_lane_width(eff_lane_width)?;
         if self.prepared_config.is_some() {
             match &self.backend {
-                PreparedBackend::S3F32 { .. } if cfg.replicas % 8 != 0 => {
-                    return Err(format!(
-                        "prepared backend 's3-f32' requires replicas % 8 == 0, got {}",
-                        cfg.replicas
-                    ));
+                PreparedBackend::S3F32 { retraction, .. } => {
+                    let resolved = cfg.s3_dynamics.resolve(cfg.replicas);
+                    let expected = S3Dynamics::from_retraction(*retraction);
+                    if resolved != expected {
+                        return Err(format!(
+                            "prepared backend 's3-f32' (retraction '{}') does not match resolved s3_dynamics '{}'",
+                            retraction.as_str(),
+                            resolved.as_str()
+                        ));
+                    }
                 }
-                PreparedBackend::S3F64 { .. } if cfg.replicas % 8 == 0 => {
-                    return Err(format!(
-                        "prepared backend 's3-f64' does not match f32 replica count {}",
-                        cfg.replicas
-                    ));
+                PreparedBackend::S3F64 { .. } => {
+                    let resolved = cfg.s3_dynamics.resolve(cfg.replicas);
+                    if resolved != S3Dynamics::F64Exp {
+                        return Err(format!(
+                            "prepared backend 's3-f64' does not match resolved s3_dynamics '{}'",
+                            resolved.as_str()
+                        ));
+                    }
                 }
                 _ => {}
             }
@@ -626,11 +666,16 @@ impl PreparedSolver {
                 stop_on_target,
                 parallel_inside,
             ),
-            PreparedBackend::S3F32 { s3_graph, coloring } => run_s3_f32_w8_trial(
+            PreparedBackend::S3F32 {
+                s3_graph,
+                coloring,
+                retraction,
+            } => run_s3_f32_w8_trial(
                 self,
                 s3_graph,
                 coloring,
                 cfg,
+                *retraction,
                 trial_idx,
                 seed,
                 target_cut,
@@ -638,12 +683,16 @@ impl PreparedSolver {
                 parallel_inside,
             ),
             PreparedBackend::S3F64 { s3_graph, coloring } => {
-                if self.prepared_config.is_none() && cfg.replicas > 0 && cfg.replicas % 8 == 0 {
+                let resolved_dyn = cfg.s3_dynamics.resolve(cfg.replicas);
+                if self.prepared_config.is_none() && resolved_dyn.is_f32() {
                     run_s3_f32_w8_trial(
                         self,
                         s3_graph,
                         coloring,
                         cfg,
+                        resolved_dyn
+                            .retraction_mode()
+                            .unwrap_or(S3RetractionMode::Projective),
                         trial_idx,
                         seed,
                         target_cut,
@@ -765,7 +814,7 @@ impl PreparedSolver {
             || (matches!(self.backend, PreparedBackend::S3F64 { .. })
                 && self.prepared_config.is_none()
                 && replicas > 0
-                && replicas % 8 == 0);
+                && cfg.s3_dynamics.resolve(replicas).is_f32());
         if is_s3_f32 {
             return estimate_s3_f32_working_set_bytes(
                 num_nodes,
@@ -978,7 +1027,21 @@ impl PreparedSolver {
     pub fn executed_kernel_name(&self, cfg: &SolveConfig) -> &'static str {
         match &self.backend {
             PreparedBackend::S1 { .. } => "s1",
-            PreparedBackend::S3F32 { .. } | PreparedBackend::S3F64 { .. } => "s3",
+            PreparedBackend::S3F32 {
+                retraction: S3RetractionMode::Cayley,
+                ..
+            } => "s3-f32-cayley",
+            PreparedBackend::S3F32 {
+                retraction: S3RetractionMode::Projective,
+                ..
+            } => "s3-f32-projective",
+            PreparedBackend::S3F64 { .. } => {
+                if self.prepared_config.is_none() {
+                    cfg.s3_dynamics.resolve(cfg.replicas).executed_kernel_str()
+                } else {
+                    S3Dynamics::F64Exp.executed_kernel_str()
+                }
+            }
             PreparedBackend::Msc64 { .. } => {
                 if cfg.is_sa_cooling() {
                     "sa-msc-64way"
@@ -1091,128 +1154,6 @@ impl ResourcePlan {
                     capped = wanted;
                     while capped > 1
                         && prepared.estimate_trial_working_set_bytes(cfg, capped) > per_trial_bytes
-                    {
-                        capped -= 1;
-                    }
-                }
-                Ok(Self {
-                    shared_bytes,
-                    retained_output_bytes,
-                    per_trial_bytes,
-                    transient_bytes,
-                    concurrent_trials: 1,
-                    workers_per_trial: capped,
-                })
-            }
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn compile_s3_f32(
-        num_nodes: usize,
-        has_fields: bool,
-        shared_bytes: usize,
-        replicas: usize,
-        no_rgcx: bool,
-        s3_random_cuts: usize,
-        trials: usize,
-        cores: usize,
-        parallel_mode: ParallelMode,
-        keep_witness_bits: bool,
-        budget_bytes: usize,
-        allow_oversized: bool,
-    ) -> Result<Self, String> {
-        if trials == 0 {
-            return Ok(Self {
-                shared_bytes,
-                retained_output_bytes: 0,
-                per_trial_bytes: 0,
-                transient_bytes: 0,
-                concurrent_trials: 0,
-                workers_per_trial: 0,
-            });
-        }
-        let retained_output_bytes = if keep_witness_bits {
-            num_nodes.div_ceil(64).saturating_mul(8)
-        } else {
-            0
-        };
-        let transient_bytes = trials.saturating_mul(std::mem::size_of::<u64>());
-        let batch_fixed_bytes = retained_output_bytes.saturating_add(transient_bytes);
-        let requested_cores = cores.max(1);
-        match parallel_mode {
-            ParallelMode::Trials => {
-                let per_trial_bytes = estimate_s3_f32_working_set_bytes(
-                    num_nodes,
-                    has_fields,
-                    replicas,
-                    no_rgcx,
-                    s3_random_cuts,
-                    1,
-                );
-                let max_concurrent = check_batch_ram_budget(
-                    per_trial_bytes,
-                    batch_fixed_bytes,
-                    budget_bytes,
-                    allow_oversized,
-                )?;
-                let wanted = requested_cores.min(trials).max(1);
-                Ok(Self {
-                    shared_bytes,
-                    retained_output_bytes,
-                    per_trial_bytes,
-                    transient_bytes,
-                    concurrent_trials: wanted.min(max_concurrent).max(1),
-                    workers_per_trial: 1,
-                })
-            }
-            ParallelMode::Inside => {
-                let max_work = if no_rgcx || replicas < 2 {
-                    replicas.max(num_nodes.div_ceil(4096)).max(1)
-                } else {
-                    replicas.max(1)
-                };
-                let wanted = requested_cores.min(max_work).max(1);
-                let mut capped = wanted;
-                while capped > 1
-                    && estimate_s3_f32_working_set_bytes(
-                        num_nodes,
-                        has_fields,
-                        replicas,
-                        no_rgcx,
-                        s3_random_cuts,
-                        capped,
-                    )
-                    .saturating_add(batch_fixed_bytes)
-                        > budget_bytes
-                {
-                    capped -= 1;
-                }
-                let per_trial_bytes = estimate_s3_f32_working_set_bytes(
-                    num_nodes,
-                    has_fields,
-                    replicas,
-                    no_rgcx,
-                    s3_random_cuts,
-                    capped,
-                );
-                check_batch_ram_budget(
-                    per_trial_bytes,
-                    batch_fixed_bytes,
-                    budget_bytes,
-                    allow_oversized,
-                )?;
-                if per_trial_bytes.saturating_add(batch_fixed_bytes) > budget_bytes {
-                    capped = wanted;
-                    while capped > 1
-                        && estimate_s3_f32_working_set_bytes(
-                            num_nodes,
-                            has_fields,
-                            replicas,
-                            no_rgcx,
-                            s3_random_cuts,
-                            capped,
-                        ) > per_trial_bytes
                     {
                         capped -= 1;
                     }
@@ -1388,14 +1329,6 @@ fn compute_state_fingerprint(best_cut: i64, cuts: &[i64], best_bits: &[u64]) -> 
         hasher.update(w.to_le_bytes());
     }
     format!("{:x}", hasher.finalize())
-}
-
-fn derive_s3_align_seed(run_seed: u64, pass_idx: usize, rep_idx: usize) -> u64 {
-    run_seed
-        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        .wrapping_add((pass_idx as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9))
-        .wrapping_add((rep_idx as u64).wrapping_mul(0x94D0_49BB_1331_11EB))
-        ^ 0x517C_C1B7_2722_0A95
 }
 
 pub fn run_single_trial(
@@ -2499,6 +2432,7 @@ fn run_s3_f32_w8_trial(
     s3_graph: &S3ColorGraph,
     coloring: &VertexColoring,
     cfg: &SolveConfig,
+    retraction: S3RetractionMode,
     trial_idx: usize,
     seed: u64,
     target_cut: Option<i64>,
@@ -2512,18 +2446,19 @@ fn run_s3_f32_w8_trial(
     let num_words = graph.num_words();
     let alpha_rad = cfg.alpha_deg.to_radians();
 
-    let nb = r / 8;
-    let make_batch = |b: usize| {
+    let batch_specs = decompose_s3_f32_batches(r);
+    let num_batches = batch_specs.len();
+    let make_batch = |&(start, width): &(usize, usize)| {
         let mut s = [0u64; 8];
-        for (l, slot) in s.iter_mut().enumerate() {
-            *slot = seed.wrapping_add((b * 8 + l) as u64);
+        for (l, slot) in s.iter_mut().take(width).enumerate() {
+            *slot = seed.wrapping_add((start + l) as u64);
         }
-        S3StateF32W8::new(n, &s)
+        S3F32Batch::new_with_width(width, n, &s[..width])
     };
-    let mut batches: Vec<S3StateF32W8> = if parallel && nb > 1 {
-        (0..nb).into_par_iter().map(make_batch).collect()
+    let mut batches: Vec<S3F32Batch> = if parallel && num_batches > 1 {
+        batch_specs.par_iter().map(make_batch).collect()
     } else {
-        (0..nb).map(make_batch).collect()
+        batch_specs.iter().map(make_batch).collect()
     };
 
     if let Some(kw_bits) = prepared.kw_seed_bits.as_deref() {
@@ -2577,8 +2512,9 @@ fn run_s3_f32_w8_trial(
         let mut replicas: Vec<RgcxReplica<()>> = (0..r)
             .map(|_| RgcxReplica::new(vec![0u64; num_words], i64::MIN, ()))
             .collect();
+        let max_w = s3_f32_max_batch_width(r);
         let mut batch_scratches: Vec<S3AlignScratch> =
-            (0..r.min(8)).map(|_| S3AlignScratch::default()).collect();
+            (0..max_w).map(|_| S3AlignScratch::default()).collect();
 
         while sweep < total_sweeps {
             let step_len = if first_chunk {
@@ -2592,45 +2528,41 @@ fn run_s3_f32_w8_trial(
             let t0 = Instant::now();
             if parallel && batches.len() > 1 {
                 batches.par_iter_mut().for_each(|b| {
-                    b.step_sweeps_with_mode_and_graph(
-                        s3_graph,
+                    b.step_sweeps(
                         graph,
-                        coloring,
+                        Some(coloring),
+                        s3_graph,
                         step_len,
                         alpha_rad,
-                        S3RetractionMode::Projective,
+                        retraction,
                     );
                 });
             } else {
                 for b in batches.iter_mut() {
-                    b.step_sweeps_with_mode_and_graph(
-                        s3_graph,
+                    b.step_sweeps(
                         graph,
-                        coloring,
+                        Some(coloring),
+                        s3_graph,
                         step_len,
                         alpha_rad,
-                        S3RetractionMode::Projective,
+                        retraction,
                     );
                 }
             }
             timing.dynamics_s += t0.elapsed().as_secs_f64();
 
             let t1 = Instant::now();
-            for (b_idx, (batch, rep_chunk)) in
-                batches.iter().zip(replicas.chunks_mut(8)).enumerate()
-            {
-                let count = rep_chunk.len();
+            for (batch, &(start, width)) in batches.iter().zip(batch_specs.iter()) {
                 let mut seeds = [0u64; 8];
-                for (l, slot) in seeds.iter_mut().take(count).enumerate() {
-                    *slot = derive_s3_align_seed(seed, pass_idx, b_idx * 8 + l);
+                for (l, slot) in seeds.iter_mut().take(width).enumerate() {
+                    *slot = derive_s3_align_seed(seed, pass_idx, start + l);
                 }
-                align_and_binarize_s3_f32_batch_ro(
+                batch.align_ro(
                     graph,
-                    batch,
-                    rep_chunk,
-                    &seeds[..count],
+                    &mut replicas[start..start + width],
+                    &seeds[..width],
                     s3_rc,
-                    &mut batch_scratches[..count],
+                    &mut batch_scratches[..width],
                     parallel,
                 );
             }
@@ -2734,55 +2666,57 @@ fn run_s3_f32_w8_trial(
         let t0 = Instant::now();
         if parallel && batches.len() > 1 {
             batches.par_iter_mut().for_each(|b| {
-                b.step_sweeps_with_mode_and_graph(
-                    s3_graph,
+                b.step_sweeps(
                     graph,
-                    coloring,
+                    Some(coloring),
+                    s3_graph,
                     step_len,
                     alpha_rad,
-                    S3RetractionMode::Projective,
+                    retraction,
                 );
             });
         } else {
             for b in batches.iter_mut() {
-                b.step_sweeps_with_mode_and_graph(
-                    s3_graph,
+                b.step_sweeps(
                     graph,
-                    coloring,
+                    Some(coloring),
+                    s3_graph,
                     step_len,
                     alpha_rad,
-                    S3RetractionMode::Projective,
+                    retraction,
                 );
             }
         }
         timing.dynamics_s += t0.elapsed().as_secs_f64();
 
         let t1 = Instant::now();
-        let unpack_batch =
-            |(batch, rep_chunk): (&S3StateF32W8, &mut [RgcxReplica<S3ReplicaF32>])| {
-                let [r0, r1, r2, r3, r4, r5, r6, r7] = rep_chunk else {
-                    unreachable!()
+        {
+            let mut rem = replicas.as_mut_slice();
+            let mut rep_slices: Vec<&mut [RgcxReplica<S3ReplicaF32>]> =
+                Vec::with_capacity(num_batches);
+            for &(_, width) in &batch_specs {
+                let (head, tail) = rem.split_at_mut(width);
+                rep_slices.push(head);
+                rem = tail;
+            }
+            let unpack_batch =
+                |(batch, rep_chunk): (&S3F32Batch, &mut &mut [RgcxReplica<S3ReplicaF32>])| {
+                    let mut dst: [&mut [[f32; 4]]; 8] = Default::default();
+                    let count = rep_chunk.len();
+                    for (slot, rep) in dst.iter_mut().zip(rep_chunk.iter_mut()) {
+                        *slot = rep.state_mut().0.as_mut_slice();
+                    }
+                    batch.unpack_into_f32(&mut dst[..count]);
                 };
-                let mut dst = [
-                    r0.state_mut().0.as_mut_slice(),
-                    r1.state_mut().0.as_mut_slice(),
-                    r2.state_mut().0.as_mut_slice(),
-                    r3.state_mut().0.as_mut_slice(),
-                    r4.state_mut().0.as_mut_slice(),
-                    r5.state_mut().0.as_mut_slice(),
-                    r6.state_mut().0.as_mut_slice(),
-                    r7.state_mut().0.as_mut_slice(),
-                ];
-                batch.unpack_into_f32(&mut dst);
-            };
-        if parallel && batches.len() > 1 {
-            batches
-                .par_iter()
-                .zip(replicas.par_chunks_mut(8))
-                .for_each(unpack_batch);
-        } else {
-            for pair in batches.iter().zip(replicas.chunks_mut(8)) {
-                unpack_batch(pair);
+            if parallel && batches.len() > 1 {
+                batches
+                    .par_iter()
+                    .zip(rep_slices.par_iter_mut())
+                    .for_each(unpack_batch);
+            } else {
+                for pair in batches.iter().zip(rep_slices.iter_mut()) {
+                    unpack_batch(pair);
+                }
             }
         }
 
@@ -2880,33 +2814,38 @@ fn run_s3_f32_w8_trial(
 
         if sweep < total_sweeps && cur_pass.exchanged_clusters > 0 {
             let t3 = Instant::now();
-            let pack_batch =
-                |((b, batch), rep_chunk): ((usize, &mut S3StateF32W8), &[RgcxReplica<S3ReplicaF32>])| {
-                    let lo = b * 8;
-                    if !effects[lo..lo + 8].iter().any(|e| e.needs_repack()) {
-                        return;
-                    }
-                    let src = [
-                        rep_chunk[0].state().0.as_slice(),
-                        rep_chunk[1].state().0.as_slice(),
-                        rep_chunk[2].state().0.as_slice(),
-                        rep_chunk[3].state().0.as_slice(),
-                        rep_chunk[4].state().0.as_slice(),
-                        rep_chunk[5].state().0.as_slice(),
-                        rep_chunk[6].state().0.as_slice(),
-                        rep_chunk[7].state().0.as_slice(),
-                    ];
-                    batch.pack_from_f32(&src);
-                };
+            let rep_slices: Vec<&[RgcxReplica<S3ReplicaF32>]> = batch_specs
+                .iter()
+                .map(|&(start, width)| &replicas[start..start + width])
+                .collect();
+            let pack_batch = |batch: &mut S3F32Batch,
+                              start: usize,
+                              width: usize,
+                              rep_chunk: &[RgcxReplica<S3ReplicaF32>]| {
+                if !effects[start..start + width].iter().any(|e| e.needs_repack()) {
+                    return;
+                }
+                let mut src: [&[[f32; 4]]; 8] = [&[]; 8];
+                for (slot, rep) in src.iter_mut().zip(rep_chunk.iter()) {
+                    *slot = rep.state().0.as_slice();
+                }
+                batch.pack_from_f32(&src[..width]);
+            };
             if parallel && batches.len() > 1 {
                 batches
                     .par_iter_mut()
-                    .enumerate()
-                    .zip(replicas.par_chunks(8))
-                    .for_each(pack_batch);
+                    .zip(batch_specs.par_iter())
+                    .zip(rep_slices.par_iter())
+                    .for_each(|((batch, &(start, width)), rep_chunk)| {
+                        pack_batch(batch, start, width, rep_chunk);
+                    });
             } else {
-                for pair in batches.iter_mut().enumerate().zip(replicas.chunks(8)) {
-                    pack_batch(pair);
+                for ((batch, &(start, width)), rep_chunk) in batches
+                    .iter_mut()
+                    .zip(batch_specs.iter())
+                    .zip(rep_slices.iter())
+                {
+                    pack_batch(batch, start, width, rep_chunk);
                 }
             }
             timing.align_s += t3.elapsed().as_secs_f64();
@@ -4715,11 +4654,7 @@ pub fn run_solve_batch_with_ram_policy(
         config.warm_start_mwpm = false;
         config.kw_windows = 0;
     }
-    let pre_lane_width = if config.kernel == KernelKind::MetropolisMsc {
-        1
-    } else {
-        config.kernel.lane_width()
-    };
+    let pre_lane_width = config.pre_prepare_lane_width();
     config.validate_with_lane_width(pre_lane_width)?;
     if opts.trials == 0 {
         return Err("trials must be >= 1".to_string());
@@ -4809,6 +4744,7 @@ pub fn run_solve_batch_with_ram_policy(
                     profile,
                     config,
                     executed_kernel: "cert-direct".to_string(),
+                    resolved_s3_dynamics: None,
                     cores_requested: opts.cores.max(1),
                     cores_effective: opts.cores.max(1),
                     parallel_mode: opts.parallel_mode,
@@ -4883,6 +4819,7 @@ pub fn run_solve_batch_with_ram_policy(
                     profile,
                     config,
                     executed_kernel: executed_kernel.to_string(),
+                    resolved_s3_dynamics: None,
                     cores_requested: opts.cores.max(1),
                     cores_effective: opts.cores.max(1),
                     parallel_mode: opts.parallel_mode,
@@ -5172,10 +5109,12 @@ pub fn run_solve_batch_with_ram_policy(
     let trial_records: Vec<TrialSummary> = batch_records.into_iter().map(|r| r.summary).collect();
 
     let executed_kernel = prepared.executed_kernel_name(&config).to_string();
+    let resolved_s3_dynamics = prepared.resolved_s3_dynamics();
     Ok(SolveBatchReport {
         profile,
         config,
         executed_kernel,
+        resolved_s3_dynamics,
         cores_requested: requested_cores,
         cores_effective: effective_cores,
         parallel_mode: opts.parallel_mode,
@@ -5232,6 +5171,7 @@ mod tests {
                 .unwrap();
             let cfg = SolveConfig {
                 kernel,
+                s3_dynamics: S3Dynamics::Auto,
                 replicas,
                 sweeps: 128,
                 warmup_sweeps: 64,
@@ -5324,6 +5264,7 @@ mod tests {
                 .unwrap();
             let cfg = SolveConfig {
                 kernel,
+                s3_dynamics: S3Dynamics::Auto,
                 replicas,
                 sweeps: 512,
                 warmup_sweeps: 64,
@@ -5432,6 +5373,7 @@ mod tests {
                 .unwrap();
             let cfg = SolveConfig {
                 kernel,
+                s3_dynamics: S3Dynamics::Auto,
                 replicas,
                 sweeps: 512,
                 warmup_sweeps: 64,
@@ -5552,6 +5494,7 @@ mod tests {
             .unwrap();
         let cfg = SolveConfig {
             kernel: KernelKind::S1,
+            s3_dynamics: S3Dynamics::Auto,
             replicas: 8,
             sweeps: 64,
             warmup_sweeps: 16,
@@ -5678,6 +5621,7 @@ mod tests {
             let prof = GraphProfile::analyze(&g, &vc);
             let cfg = SolveConfig {
                 kernel: KernelKind::S1,
+                s3_dynamics: S3Dynamics::Auto,
                 replicas: 16,
                 sweeps: 128,
                 warmup_sweeps: 64,
@@ -5794,6 +5738,7 @@ mod tests {
 
         let cfg_metro_msc = SolveConfig {
             kernel: KernelKind::MetropolisMsc,
+            s3_dynamics: S3Dynamics::Auto,
             replicas: 64,
             sweeps: 64,
             warmup_sweeps: 32,
@@ -5859,6 +5804,7 @@ mod tests {
 
         let cfg_metro_scalar = SolveConfig {
             kernel: KernelKind::MetropolisMsc,
+            s3_dynamics: S3Dynamics::Auto,
             replicas: 64,
             sweeps: 128,
             warmup_sweeps: 64,
@@ -5966,6 +5912,7 @@ mod tests {
             .with_kw_seed(Some(seed_bits.clone()));
         let cfg = SolveConfig {
             kernel: KernelKind::S1,
+            s3_dynamics: S3Dynamics::Auto,
             replicas: 8,
             sweeps: 2,
             warmup_sweeps: 2,
@@ -6001,7 +5948,7 @@ mod tests {
 
         let cases = [
             (g_torus.clone(), KernelKind::S1, 16usize, "s1"),
-            (g_torus.clone(), KernelKind::S3, 8usize, "s3"),
+            (g_torus.clone(), KernelKind::S3, 8usize, "s3-f32-projective"),
             (
                 g_torus,
                 KernelKind::MetropolisMsc,
@@ -6021,6 +5968,7 @@ mod tests {
             let prof = GraphProfile::analyze(&g, &vc);
             let cfg = SolveConfig {
                 kernel,
+                s3_dynamics: S3Dynamics::Auto,
                 replicas,
                 sweeps: 128,
                 warmup_sweeps: 32,
@@ -6093,7 +6041,7 @@ mod tests {
 
         for (kernel, replicas, expected_exec) in [
             (KernelKind::S1, 16usize, "s1"),
-            (KernelKind::S3, 8usize, "s3"),
+            (KernelKind::S3, 8usize, "s3-f32-projective"),
             (KernelKind::MetropolisMsc, 64usize, "metropolis-msc"),
         ] {
             let mut cfg = SolveConfig::auto_for(&prof_even, true);
@@ -6240,6 +6188,7 @@ mod tests {
             .unwrap();
             let base_cfg = SolveConfig {
                 kernel: KernelKind::MetropolisMsc,
+                s3_dynamics: S3Dynamics::Auto,
                 replicas: 64,
                 sweeps: 128,
                 warmup_sweeps: 32,
@@ -6376,7 +6325,8 @@ mod tests {
                 },
             )
             .unwrap();
-            assert_eq!(batch.executed_kernel, "s3");
+            assert_eq!(batch.executed_kernel, "s3-f32-projective");
+            assert_eq!(batch.resolved_s3_dynamics, Some(S3Dynamics::F32Projective));
             assert_eq!(batch.best_cut, seq.best_cut);
 
             let mut cfg_r4 = cfg;

@@ -7,7 +7,7 @@ use phaseloom::graph::{
 use phaseloom::msc::{
     FastXoshiro256Pp, GeneralMetropolisGraph, MscBatchState, MscBipartiteGraph,
 };
-use phaseloom::profile::{GraphProfile, KernelKind, ParallelMode, SolveConfig};
+use phaseloom::profile::{GraphProfile, KernelKind, ParallelMode, S3Dynamics, SolveConfig};
 use phaseloom::rgcx::{PairSchedule, RgcxReplica};
 use phaseloom::s1::{S1ColorGraph, S1StateW16, S1StateW8};
 use phaseloom::s3::{
@@ -157,6 +157,7 @@ fn issue20_general_metropolis_ram_estimate_and_pooled_vs_persistent_h_eff_parity
 
     let mut cfg = SolveConfig {
         kernel: KernelKind::MetropolisMsc,
+        s3_dynamics: S3Dynamics::Auto,
         replicas: 64,
         sweeps: 96,
         warmup_sweeps: 32,
@@ -288,6 +289,7 @@ fn issue20_general_metropolis_ram_estimate_and_pooled_vs_persistent_h_eff_parity
     .unwrap();
     let cfg_ferro = SolveConfig {
         kernel: KernelKind::MetropolisMsc,
+        s3_dynamics: S3Dynamics::Auto,
         replicas: 4,
         sweeps: 64,
         warmup_sweeps: 16,
@@ -626,6 +628,7 @@ fn issue24_msc_multicore_sublattice_and_pack_unpack_par_determinism() {
         ] {
             let cfg = SolveConfig {
                 kernel: KernelKind::MetropolisMsc,
+                s3_dynamics: S3Dynamics::Auto,
                 replicas,
                 sweeps: 32,
                 warmup_sweeps: 16,
@@ -679,6 +682,7 @@ fn issue24_msc_multicore_sublattice_and_pack_unpack_par_determinism() {
         for &no_rgcx in &[false, true] {
             let cfg = SolveConfig {
                 kernel: KernelKind::S3,
+                s3_dynamics: S3Dynamics::Auto,
                 replicas,
                 sweeps: 48,
                 warmup_sweeps: 16,
@@ -740,6 +744,7 @@ fn issue25_and_17_s3_f32_no_rgcx_kw_seed_and_early_stop_skips_rgcx() {
     for &no_rgcx in &[false, true] {
         let cfg = SolveConfig {
             kernel: KernelKind::S3,
+            s3_dynamics: S3Dynamics::Auto,
             replicas: 16,
             sweeps: 48,
             warmup_sweeps: 16,
@@ -784,6 +789,7 @@ fn issue25_and_17_s3_f32_no_rgcx_kw_seed_and_early_stop_skips_rgcx() {
     .unwrap();
     let cfg_early = SolveConfig {
         kernel: KernelKind::S3,
+        s3_dynamics: S3Dynamics::Auto,
         replicas: 16,
         sweeps: 128,
         warmup_sweeps: 16,
@@ -871,6 +877,7 @@ fn issue28_s1_warm_start_clean_batch_skip_preserves_exact_determinism() {
     ] {
         let cfg = SolveConfig {
             kernel: KernelKind::S1,
+            s3_dynamics: S3Dynamics::Auto,
             replicas,
             sweeps: 64,
             warmup_sweeps: 32,
@@ -908,6 +915,7 @@ fn issue30_cores_le_1_and_pool_capping_across_solver_and_factorized() {
 
     let cfg = SolveConfig {
         kernel: KernelKind::S1,
+        s3_dynamics: S3Dynamics::Auto,
         replicas: 16,
         sweeps: 64,
         warmup_sweeps: 32,
@@ -1224,7 +1232,18 @@ fn issue18_cli_validation_and_s3_f32_stop_on_target_and_trials_mode() {
     let v_tr: Value = serde_json::from_str(&fs::read_to_string(&json_trials).unwrap()).unwrap();
     assert_eq!(v_in["best_cut"], v_tr["best_cut"]);
     assert_eq!(v_in["mean_cut"], v_tr["mean_cut"]);
-    assert_eq!(v_in["best_spins"], v_tr["best_spins"]);
+    assert_eq!(
+        v_in["trial_records"][0]["best_spins"],
+        v_tr["trial_records"][0]["best_spins"]
+    );
+    assert_eq!(
+        v_in["trial_records"][1]["best_spins"],
+        v_tr["trial_records"][1]["best_spins"]
+    );
+    assert_eq!(
+        v_in["trial_records"][2]["best_spins"],
+        v_tr["trial_records"][2]["best_spins"]
+    );
 
     let json_stop = dir.join("s3_stop.json");
     let out_stop = Command::new(bin)
@@ -1260,10 +1279,10 @@ fn issue18_cli_validation_and_s3_f32_stop_on_target_and_trials_mode() {
     );
     let v_stop: Value = serde_json::from_str(&fs::read_to_string(&json_stop).unwrap()).unwrap();
     assert_eq!(
-        v_stop["trial_results"][0]["sweeps_executed"].as_u64(),
+        v_stop["trial_records"][0]["sweeps_executed"].as_u64(),
         Some(16)
     );
-    assert_eq!(v_stop["trial_results"][0]["rgcx_calls"].as_u64(), Some(0));
+    assert_eq!(v_stop["trial_records"][0]["rgcx_calls"].as_u64(), Some(0));
 
     let out_k0 = Command::new(bin)
         .args([
@@ -1332,7 +1351,18 @@ fn issue18_cli_validation_and_s3_f32_stop_on_target_and_trials_mode() {
         serde_json::from_str(&fs::read_to_string(&json_in_par).unwrap()).unwrap();
     assert_eq!(v_in["best_cut"], v_in_par["best_cut"]);
     assert_eq!(v_in["mean_cut"], v_in_par["mean_cut"]);
-    assert_eq!(v_in["best_spins"], v_in_par["best_spins"]);
+    assert_eq!(
+        v_in["trial_records"][0]["best_spins"],
+        v_in_par["trial_records"][0]["best_spins"]
+    );
+    assert_eq!(
+        v_in["trial_records"][1]["best_spins"],
+        v_in_par["trial_records"][1]["best_spins"]
+    );
+    assert_eq!(
+        v_in["trial_records"][2]["best_spins"],
+        v_in_par["trial_records"][2]["best_spins"]
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -1364,6 +1394,7 @@ fn review_item6_general_metropolis_zero_field_global_flip_and_odd_tori_parity() 
             for &quench in &[false, true] {
                 let cfg = SolveConfig {
                     kernel: KernelKind::MetropolisMsc,
+                    s3_dynamics: S3Dynamics::Auto,
                     replicas: 4,
                     sweeps: 64,
                     warmup_sweeps: 16,
@@ -1689,6 +1720,7 @@ fn review_item4_and_6_msc_pack_unpack_par_non_multiple_of_64_and_large_par_sub()
     .unwrap();
     let cfg_sq = SolveConfig {
         kernel: KernelKind::MetropolisMsc,
+        s3_dynamics: S3Dynamics::Auto,
         replicas: 128,
         sweeps: 8,
         warmup_sweeps: 4,
@@ -1741,6 +1773,7 @@ fn review_item3_5_6_7_9_s3_batch_ro_over_4096_s1_partial_warm_start_and_ram_guar
         for &rc in &[4usize, 10] {
             let cfg = SolveConfig {
                 kernel: KernelKind::S3,
+                s3_dynamics: S3Dynamics::Auto,
                 replicas: 16,
                 sweeps: 8,
                 warmup_sweeps: 8,
@@ -1815,6 +1848,7 @@ fn review_item3_5_6_7_9_s3_batch_ro_over_4096_s1_partial_warm_start_and_ram_guar
     .unwrap();
     let mut cfg_s1_norgcx = SolveConfig {
         kernel: KernelKind::S1,
+        s3_dynamics: S3Dynamics::Auto,
         replicas: 16,
         sweeps: 16,
         warmup_sweeps: 16,
@@ -1887,6 +1921,7 @@ fn review_item3_5_6_7_9_s3_batch_ro_over_4096_s1_partial_warm_start_and_ram_guar
         assert_ne!(n_warm % width, 0);
         let cfg_ws = SolveConfig {
             kernel: KernelKind::S1,
+            s3_dynamics: S3Dynamics::Auto,
             replicas,
             sweeps: 4,
             warmup_sweeps: 4,
@@ -2083,6 +2118,7 @@ fn soundness_guards_c1_c3_s5_s7_s12() {
 
     let cfg_zero = SolveConfig {
         kernel: KernelKind::S1,
+        s3_dynamics: S3Dynamics::Auto,
         replicas: 16,
         sweeps: 0,
         warmup_sweeps: 0,

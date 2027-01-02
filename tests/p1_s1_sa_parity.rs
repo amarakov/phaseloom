@@ -1,6 +1,6 @@
 use phaseloom::graph::{generate_torus_edges, Graph, TorusDim, VertexColoring};
 use phaseloom::msc::{FastXoshiro256Pp, GeneralMetropolisGraph};
-use phaseloom::profile::{GraphProfile, KernelKind, SolveConfig};
+use phaseloom::profile::{GraphProfile, KernelKind, S3Dynamics, SolveConfig};
 use phaseloom::rgcx::{PairSchedule, RgcxEngine, RgcxReplica};
 use phaseloom::s1::{s1_pinned_bit_is_pos, S1ColorGraph, S1StateW16, S1StateW8};
 use phaseloom::solver::{run_single_trial, PreparedSolver};
@@ -287,6 +287,7 @@ fn s1_solver_w16_seq_par_bit_identical_on_3d_and_field_ising() {
             PreparedSolver::build(g.clone(), vc, prof, KernelKind::S1, None).unwrap();
         let cfg = SolveConfig {
             kernel: KernelKind::S1,
+            s3_dynamics: S3Dynamics::Auto,
             replicas: 32,
             sweeps: 96,
             warmup_sweeps: 32,

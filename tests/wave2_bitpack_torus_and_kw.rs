@@ -637,7 +637,16 @@ fn cli_s3_f32_rejects_zero_trials_and_no_certify_zeros_kw_windows() {
     );
     let s3_val: Value = serde_json::from_str(&fs::read_to_string(&s3_json).unwrap()).unwrap();
     assert_eq!(s3_val["trials"].as_u64(), Some(3));
-    assert_eq!(s3_val["best_spins"].as_str().map(str::len), Some(64));
+    assert_eq!(
+        s3_val["executed_kernel"].as_str(),
+        Some("s3-f32-cayley")
+    );
+    assert_eq!(
+        s3_val["trial_records"][0]["best_spins"]
+            .as_str()
+            .map(str::len),
+        Some(64)
+    );
 
     let nc_json = dir.join("no_cert_kw.json");
     let out_nc = Command::new(bin)

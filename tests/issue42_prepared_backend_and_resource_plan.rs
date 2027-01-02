@@ -1,15 +1,17 @@
 use phaseloom::graph::{generate_torus_edges, Graph, TorusDim, VertexColoring};
-use phaseloom::profile::{GraphProfile, KernelKind, ParallelMode, SolveConfig};
+use phaseloom::profile::{GraphProfile, KernelKind, ParallelMode, S3Dynamics, SolveConfig};
 use phaseloom::rgcx::PairSchedule;
 use phaseloom::solver::{
-    estimate_batch_retained_output_bytes, estimate_s3_f32_working_set_bytes, run_single_trial,
-    PreparedSolver, ResourcePlan, TRIAL_RAM_BUDGET_BYTES,
+    check_batch_ram_budget, estimate_batch_retained_output_bytes,
+    estimate_s3_f32_working_set_bytes, run_single_trial, PreparedSolver, ResourcePlan,
+    TRIAL_RAM_BUDGET_BYTES,
 };
 use phaseloom::torus_cert::certify_torus_graph;
 
 fn base_cfg(kernel: KernelKind, replicas: usize, no_rgcx: bool) -> SolveConfig {
     SolveConfig {
         kernel,
+        s3_dynamics: S3Dynamics::Auto,
         replicas,
         sweeps: 16,
         warmup_sweeps: 4,
@@ -315,13 +317,17 @@ fn resource_plan_accounts_for_all_backends_modes_and_budgets() {
         estimate_s3_f32_working_set_bytes(g.num_nodes(), false, 16, false, 4, 4)
     );
 
-    let plan_s3_standalone = ResourcePlan::compile_s3_f32(
-        g.num_nodes(),
-        false,
-        prep_s3_f32.shared_bytes(),
-        16,
-        false,
-        4,
+    let mut cfg_s3_cayley = base_cfg(KernelKind::S3, 16, false);
+    cfg_s3_cayley.s3_dynamics = S3Dynamics::F32Cayley;
+    let prep_s3_cayley =
+        PreparedSolver::prepare(g.clone(), vc.clone(), prof.clone(), &cfg_s3_cayley, None).unwrap();
+    assert_eq!(
+        prep_s3_cayley.resolved_s3_dynamics(),
+        Some(S3Dynamics::F32Cayley)
+    );
+    let plan_s3_cayley = ResourcePlan::compile(
+        &prep_s3_cayley,
+        &cfg_s3_cayley,
         2,
         4,
         ParallelMode::Inside,
@@ -330,8 +336,8 @@ fn resource_plan_accounts_for_all_backends_modes_and_budgets() {
         false,
     )
     .unwrap();
-    assert_eq!(plan_s3_standalone.per_trial_bytes, plan_s3_f32_inside.per_trial_bytes);
-    assert_eq!(plan_s3_standalone.workers_per_trial, plan_s3_f32_inside.workers_per_trial);
+    assert_eq!(plan_s3_cayley.per_trial_bytes, plan_s3_f32_inside.per_trial_bytes);
+    assert_eq!(plan_s3_cayley.workers_per_trial, plan_s3_f32_inside.workers_per_trial);
 
     let cfg_s3_f64 = base_cfg(KernelKind::S3, 12, false);
     let prep_s3_f64 =
@@ -476,44 +482,11 @@ fn resource_plan_accounts_for_all_backends_modes_and_budgets() {
     assert!(run_single_trial(&prep_msc, &cfg_msc_r8, 0, 7, None, false, false).is_err());
 
     let n_large = 100_000_000usize;
-    let shared_large = 6_400_000_000usize;
-    let plan_large_norgcx = ResourcePlan::compile_s3_f32(
-        n_large,
-        false,
-        shared_large,
-        2,
-        true,
-        4,
-        1,
-        8,
-        ParallelMode::Inside,
-        false,
-        TRIAL_RAM_BUDGET_BYTES,
-        false,
-    )
-    .unwrap();
-    assert_eq!(plan_large_norgcx.shared_bytes, shared_large);
-    assert_eq!(plan_large_norgcx.workers_per_trial, 8);
-    assert!(plan_large_norgcx.trial_footprint_bytes() <= TRIAL_RAM_BUDGET_BYTES);
-    assert!(plan_large_norgcx.peak_bytes() > TRIAL_RAM_BUDGET_BYTES);
-
-    let plan_large_oversized_norgcx = ResourcePlan::compile_s3_f32(
-        n_large,
-        false,
-        shared_large,
-        16,
-        true,
-        4,
-        1,
-        8,
-        ParallelMode::Inside,
-        false,
-        TRIAL_RAM_BUDGET_BYTES,
-        true,
-    )
-    .unwrap();
-    assert_eq!(plan_large_oversized_norgcx.workers_per_trial, 8);
-    assert!(plan_large_oversized_norgcx.trial_footprint_bytes() > TRIAL_RAM_BUDGET_BYTES);
+    let ws_large_r2 = estimate_s3_f32_working_set_bytes(n_large, false, 2, true, 4, 8);
+    assert!(check_batch_ram_budget(ws_large_r2, 8, TRIAL_RAM_BUDGET_BYTES, false).is_ok());
+    let ws_large_r16 = estimate_s3_f32_working_set_bytes(n_large, false, 16, true, 4, 8);
+    assert!(check_batch_ram_budget(ws_large_r16, 8, TRIAL_RAM_BUDGET_BYTES, false).is_err());
+    assert!(check_batch_ram_budget(ws_large_r16, 8, TRIAL_RAM_BUDGET_BYTES, true).is_ok());
 }
 
 #[test]

@@ -1,6 +1,6 @@
 use phaseloom::graph::{generate_torus_edges, write_torus_gset, Graph, TorusDim, VertexColoring};
 use phaseloom::kw_window::solve_kw_from_repair;
-use phaseloom::profile::{GraphProfile, KernelKind, ParallelMode, SolveConfig};
+use phaseloom::profile::{GraphProfile, KernelKind, ParallelMode, S3Dynamics, SolveConfig};
 use phaseloom::rgcx::PairSchedule;
 use phaseloom::solver::{
     bits_to_spin_string, check_batch_ram_budget, estimate_batch_retained_output_bytes,
@@ -46,6 +46,7 @@ fn eval_spin_string(g: &Graph, spins: &str) -> (i64, i64) {
 fn make_config(kernel: KernelKind, replicas: usize, sweeps: usize, enable_rcm: bool) -> SolveConfig {
     SolveConfig {
         kernel,
+        s3_dynamics: S3Dynamics::Auto,
         replicas,
         sweeps,
         warmup_sweeps: sweeps / 2,
@@ -469,7 +470,12 @@ fn cli_streamed_json_outputs_parse_and_stream_chunked_spins() {
     let s3_raw = fs::read_to_string(&s3_json).expect("read s3 json");
     assert!(s3_raw.ends_with('\n'));
     let s3_val: Value = serde_json::from_str(&s3_raw).expect("parse s3 json");
-    let spin_str = s3_val["best_spins"].as_str().expect("s3 best_spins string");
+    let s3_rep: SolveBatchReport = serde_json::from_str(&s3_raw).expect("parse s3 report");
+    assert_eq!(s3_rep.executed_kernel, "s3-f32-cayley");
+    assert_eq!(s3_rep.resolved_s3_dynamics, Some(S3Dynamics::F32Cayley));
+    let spin_str = s3_val["trial_records"][0]["best_spins"]
+        .as_str()
+        .expect("s3 best_spins string");
     assert_eq!(spin_str.len(), n_chunked);
     let (tn, tedges) = generate_torus_edges(TorusDim::D2, 66, 37).expect("t66");
     let tg = Graph::from_edges(tn, tedges).expect("t66 graph");
@@ -477,7 +483,7 @@ fn cli_streamed_json_outputs_parse_and_stream_chunked_spins() {
     assert_eq!(s3_val["best_cut"].as_i64(), Some(eval_cut));
     assert_eq!(s3_val["best_ising_energy"].as_i64(), Some(eval_ising));
     assert_eq!(s3_val["trials"].as_u64(), Some(1));
-    assert_eq!(s3_val["trial_results"].as_array().map(Vec::len), Some(1));
+    assert_eq!(s3_val["trial_records"].as_array().map(Vec::len), Some(1));
 
     let s3_exact_json = dir.join("s3_exact4096.json");
     let gset_exact = dir.join("t64.gset");
@@ -518,7 +524,9 @@ fn cli_streamed_json_outputs_parse_and_stream_chunked_spins() {
     let s3_exact_raw = fs::read_to_string(&s3_exact_json).expect("read s3 exact json");
     assert!(s3_exact_raw.ends_with('\n'));
     let s3_exact_val: Value = serde_json::from_str(&s3_exact_raw).expect("parse s3 exact json");
-    let exact_spins = s3_exact_val["best_spins"].as_str().expect("exact spins");
+    let exact_spins = s3_exact_val["trial_records"][0]["best_spins"]
+        .as_str()
+        .expect("exact spins");
     assert_eq!(exact_spins.len(), 4096);
     let (en, eedges) = generate_torus_edges(TorusDim::D2, 64, 41).expect("t64");
     let eg = Graph::from_edges(en, eedges).expect("t64 graph");
@@ -562,7 +570,16 @@ fn cli_streamed_json_outputs_parse_and_stream_chunked_spins() {
     let s3_par_raw = fs::read_to_string(&s3_par_json).expect("read s3 par json");
     assert!(s3_par_raw.ends_with('\n'));
     let s3_par_val: Value = serde_json::from_str(&s3_par_raw).expect("parse s3 par json");
-    let par_spins = s3_par_val["best_spins"].as_str().expect("par spins");
+    let best_par_cut = s3_par_val["best_cut"].as_i64().expect("par best_cut");
+    let par_records = s3_par_val["trial_records"]
+        .as_array()
+        .expect("par trial_records");
+    assert_eq!(par_records.len(), 3);
+    let winner = par_records
+        .iter()
+        .find(|r| r["best_cut"].as_i64() == Some(best_par_cut))
+        .expect("winner record");
+    let par_spins = winner["best_spins"].as_str().expect("par spins");
     assert_eq!(par_spins.len(), n_small);
     let (sn, sedges) = generate_torus_edges(TorusDim::D2, 8, 31).expect("t8");
     let sg = Graph::from_edges(sn, sedges).expect("t8 graph");
@@ -570,7 +587,6 @@ fn cli_streamed_json_outputs_parse_and_stream_chunked_spins() {
     assert_eq!(s3_par_val["best_cut"].as_i64(), Some(scut));
     assert_eq!(s3_par_val["best_ising_energy"].as_i64(), Some(sising));
     assert_eq!(s3_par_val["trials"].as_u64(), Some(3));
-    assert_eq!(s3_par_val["trial_results"].as_array().map(Vec::len), Some(3));
 
     let s3_nospins_json = dir.join("s3_nospins.json");
     let out_s3_ns = Command::new(bin)
@@ -603,7 +619,11 @@ fn cli_streamed_json_outputs_parse_and_stream_chunked_spins() {
     let s3_ns_raw = fs::read_to_string(&s3_nospins_json).expect("read s3 no-spins json");
     assert!(s3_ns_raw.ends_with('\n'));
     let s3_ns_val: Value = serde_json::from_str(&s3_ns_raw).expect("parse s3 no-spins json");
-    assert!(s3_ns_val["best_spins"].is_null());
+    assert!(s3_ns_val["trial_records"]
+        .as_array()
+        .expect("records")
+        .iter()
+        .all(|r| r.get("best_spins").is_none()));
     assert_eq!(s3_ns_val["trials"].as_u64(), Some(2));
 
     let out_prof = Command::new(bin)

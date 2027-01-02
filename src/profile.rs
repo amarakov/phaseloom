@@ -1,5 +1,6 @@
 use crate::graph::{Graph, VertexColoring, RCM_MIN_NODES};
 use crate::rgcx::PairSchedule;
+use crate::s3::S3RetractionMode;
 use crate::torus_cert::detect_signed_torus_dimensions;
 use serde::{Deserialize, Serialize};
 
@@ -342,6 +343,16 @@ impl RoutingPolicy {
         }
     }
 
+    pub fn route_for_s3(
+        facts: &GraphFacts,
+        recognized: RecognizedTopology,
+        capabilities: &BackendCapabilities,
+    ) -> SolveConfig {
+        let mut cfg = Self::route(facts, recognized, capabilities, false);
+        cfg.kernel = KernelKind::S3;
+        cfg
+    }
+
     pub fn route(
         facts: &GraphFacts,
         recognized: RecognizedTopology,
@@ -380,6 +391,7 @@ impl RoutingPolicy {
                 if certify_torus {
                     SolveConfig {
                         kernel: KernelKind::S1,
+                        s3_dynamics: S3Dynamics::Auto,
                         replicas,
                         sweeps,
                         warmup_sweeps: 64,
@@ -402,6 +414,7 @@ impl RoutingPolicy {
                 } else {
                     SolveConfig {
                         kernel: KernelKind::S1,
+                        s3_dynamics: S3Dynamics::Auto,
                         replicas,
                         sweeps,
                         warmup_sweeps: if n <= 1_500 { 64 } else { 256 },
@@ -432,6 +445,7 @@ impl RoutingPolicy {
                 };
                 SolveConfig {
                     kernel: KernelKind::S3,
+                    s3_dynamics: S3Dynamics::Auto,
                     replicas: 48,
                     sweeps: 4096,
                     warmup_sweeps: 256,
@@ -454,6 +468,7 @@ impl RoutingPolicy {
             }
             TopologyClass::Bipartite3D => SolveConfig {
                 kernel: KernelKind::S1,
+                s3_dynamics: S3Dynamics::Auto,
                 replicas: 64,
                 sweeps: 4096,
                 warmup_sweeps: 256,
@@ -480,6 +495,7 @@ impl RoutingPolicy {
                 if facts.unit_weights && max_coeff <= 4 {
                     SolveConfig {
                         kernel: KernelKind::S1,
+                        s3_dynamics: S3Dynamics::Auto,
                         replicas: 64,
                         sweeps: 4096,
                         warmup_sweeps: 256,
@@ -509,6 +525,7 @@ impl RoutingPolicy {
                     }
                     SolveConfig {
                         kernel: KernelKind::S1,
+                        s3_dynamics: S3Dynamics::Auto,
                         replicas: 64,
                         sweeps: 2048,
                         warmup_sweeps: 256,
@@ -543,6 +560,7 @@ impl RoutingPolicy {
                     };
                     SolveConfig {
                         kernel: KernelKind::S3,
+                        s3_dynamics: S3Dynamics::Auto,
                         replicas: 48,
                         sweeps: 4096,
                         warmup_sweeps: 256,
@@ -572,6 +590,7 @@ impl RoutingPolicy {
                 }
                 SolveConfig {
                     kernel: KernelKind::S1,
+                    s3_dynamics: S3Dynamics::Auto,
                     replicas: 64,
                     sweeps: 2048,
                     warmup_sweeps: 256,
@@ -596,6 +615,81 @@ impl RoutingPolicy {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum S3Dynamics {
+    #[default]
+    Auto,
+    F64Exp,
+    F32Cayley,
+    F32Projective,
+}
+
+impl S3Dynamics {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "f64-exp" | "f64" => Ok(Self::F64Exp),
+            "f32-cayley" | "cayley" => Ok(Self::F32Cayley),
+            "f32-projective" | "projective" | "proj" => Ok(Self::F32Projective),
+            other => Err(format!(
+                "invalid S3 dynamics '{}': expected auto, f64-exp, f32-cayley, or f32-projective",
+                other
+            )),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::F64Exp => "f64-exp",
+            Self::F32Cayley => "f32-cayley",
+            Self::F32Projective => "f32-projective",
+        }
+    }
+
+    pub const fn executed_kernel_str(self) -> &'static str {
+        match self {
+            Self::Auto => "s3",
+            Self::F64Exp => "s3-f64-exp",
+            Self::F32Cayley => "s3-f32-cayley",
+            Self::F32Projective => "s3-f32-projective",
+        }
+    }
+
+    pub const fn resolve(self, replicas: usize) -> Self {
+        match self {
+            Self::Auto => {
+                if replicas >= 8 && replicas % 8 == 0 {
+                    Self::F32Projective
+                } else {
+                    Self::F64Exp
+                }
+            }
+            explicit => explicit,
+        }
+    }
+
+    pub const fn is_f32(self) -> bool {
+        matches!(self, Self::F32Cayley | Self::F32Projective)
+    }
+
+    pub const fn retraction_mode(self) -> Option<S3RetractionMode> {
+        match self {
+            Self::F32Cayley => Some(S3RetractionMode::Cayley),
+            Self::F32Projective => Some(S3RetractionMode::Projective),
+            Self::Auto | Self::F64Exp => None,
+        }
+    }
+
+    pub const fn from_retraction(mode: S3RetractionMode) -> Self {
+        match mode {
+            S3RetractionMode::Cayley => Self::F32Cayley,
+            S3RetractionMode::Projective => Self::F32Projective,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum KernelKind {
@@ -612,7 +706,7 @@ impl KernelKind {
             "s3" => Ok(Some(Self::S3)),
             "metropolis-msc" | "msc" | "metropolis" => Ok(Some(Self::MetropolisMsc)),
             other => Err(format!(
-                "invalid kernel '{}': expected auto, s1, s3, metropolis, or metropolis-msc",
+                "invalid kernel '{}': expected auto, s1, s3, s3-f32, metropolis, or metropolis-msc",
                 other
             )),
         }
@@ -622,6 +716,20 @@ impl KernelKind {
         match self {
             Self::S1 => 8,
             Self::S3 => 2,
+            Self::MetropolisMsc => 64,
+        }
+    }
+
+    pub const fn lane_width_for_s3_dynamics(self, s3_dynamics: S3Dynamics) -> usize {
+        match self {
+            Self::S1 => 8,
+            Self::S3 => {
+                if s3_dynamics.is_f32() {
+                    1
+                } else {
+                    2
+                }
+            }
             Self::MetropolisMsc => 64,
         }
     }
@@ -670,6 +778,8 @@ fn default_enable_rcm_reorder() -> bool {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SolveConfig {
     pub kernel: KernelKind,
+    #[serde(default)]
+    pub s3_dynamics: S3Dynamics,
     pub replicas: usize,
     pub sweeps: usize,
     pub warmup_sweeps: usize,
@@ -706,8 +816,31 @@ impl SolveConfig {
         RoutingPolicy::route_for_class(&facts, profile.topology, &capabilities, certify_enabled)
     }
 
+    pub fn auto_for_s3(profile: &GraphProfile) -> Self {
+        let facts = profile.facts();
+        let capabilities = profile.mathematical_capabilities();
+        let mut cfg =
+            RoutingPolicy::route_for_class(&facts, profile.topology, &capabilities, false);
+        cfg.kernel = KernelKind::S3;
+        cfg
+    }
+
+    pub fn pre_prepare_lane_width(&self) -> usize {
+        match self.kernel {
+            KernelKind::MetropolisMsc => 1,
+            KernelKind::S3 => {
+                if self.s3_dynamics.resolve(self.replicas).is_f32() {
+                    1
+                } else {
+                    2
+                }
+            }
+            KernelKind::S1 => self.kernel.lane_width(),
+        }
+    }
+
     pub fn validate(&self) -> Result<(), String> {
-        self.validate_with_lane_width(self.kernel.lane_width())
+        self.validate_with_lane_width(self.kernel.lane_width_for_s3_dynamics(self.s3_dynamics))
     }
 
     pub fn validate_with_lane_width(&self, lane_width: usize) -> Result<(), String> {
