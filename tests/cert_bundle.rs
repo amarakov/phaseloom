@@ -355,10 +355,10 @@ fn verify_torus_cert_rejects_streaming_and_blossom_tampering() {
         for x in 0..w {
             let nx = if x + 1 == w { 0 } else { x + 1 };
             let u = y * w + x;
-            let parity = word_bit(&torus.j_h, u)
-                ^ word_bit(&torus.j_h, ny * w + x)
-                ^ word_bit(&torus.j_v, u)
-                ^ word_bit(&torus.j_v, y * w + nx);
+            let parity = word_bit(torus.j_h(), u)
+                ^ word_bit(torus.j_h(), ny * w + x)
+                ^ word_bit(torus.j_v(), u)
+                ^ word_bit(torus.j_v(), y * w + nx);
             if parity {
                 defect_faces.push(u as u32);
             } else if non_defect_face.is_none() {
@@ -458,4 +458,72 @@ fn verify_torus_cert_rejects_streaming_and_blossom_tampering() {
     assert!(out_ok.status.success());
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn streaming_cert_bundle_verifies_for_zero_and_nonzero_blossom_duals() {
+    let mut saw_zero_blossom = false;
+    let mut saw_nonzero_blossom = false;
+
+    for &(side, seed) in &[
+        (8u32, 1u64),
+        (16u32, 1u64),
+        (32u32, 5u64),
+        (32u32, 7u64),
+        (48u32, 3u64),
+        (64u32, 11u64),
+    ] {
+        let torus = BitPackedTorus::generate_pm1(side, side, seed).unwrap();
+        let dir_mem = temp_bundle_dir(&format!("cmp_mem_{}_{}", side, seed));
+        let dir_stream = temp_bundle_dir(&format!("cmp_stream_{}_{}", side, seed));
+
+        let res_mem = torus.certify_kw(6, 1, true).unwrap();
+        let man_mem = write_cert_bundle(&dir_mem, &torus, seed, &res_mem).unwrap();
+        let (res_stream, man_stream) = torus
+            .certify_kw_streaming_bundle(6, 1, &dir_stream, seed)
+            .unwrap();
+
+        assert!(res_stream.dual_cert_bytes.is_none());
+        assert_eq!(man_stream.sha256.dual_cert_bin, man_mem.sha256.dual_cert_bin);
+        assert_eq!(man_stream.sha256.spins_bin, man_mem.sha256.spins_bin);
+        assert_eq!(man_stream.sha256.bonds_jh_jv, man_mem.sha256.bonds_jh_jv);
+
+        let dual_bytes = fs::read(dir_stream.join("dual_cert.bin")).unwrap();
+        assert_eq!(dual_bytes, fs::read(dir_mem.join("dual_cert.bin")).unwrap());
+
+        let mut cursor = 28usize;
+        let n = (side as usize) * (side as usize);
+        for _ in 0..n {
+            loop {
+                let b = dual_bytes[cursor];
+                cursor += 1;
+                if (b & 0x80) == 0 {
+                    break;
+                }
+            }
+        }
+        let n_blossoms = u32::from_le_bytes(dual_bytes[cursor..cursor + 4].try_into().unwrap());
+        if n_blossoms == 0 {
+            saw_zero_blossom = true;
+        } else {
+            saw_nonzero_blossom = true;
+        }
+
+        if res_stream.certified_optimal {
+            let out = run_verifier(&dir_stream);
+            assert!(
+                out.status.success(),
+                "verifier failed on streamed bundle L={} seed={} n_blossoms={}: stderr={}",
+                side,
+                seed,
+                n_blossoms,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir_mem);
+        let _ = fs::remove_dir_all(&dir_stream);
+    }
+    assert!(saw_zero_blossom);
+    assert!(saw_nonzero_blossom);
 }

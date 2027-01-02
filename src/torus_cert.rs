@@ -1,6 +1,7 @@
 use crate::bit_torus::{
-    check_zero_face_parity_xor, cut_bits_packed, get_bit, last_word_mask, odd_face_defects_packed,
-    project_seam_spins_packed, toggle_bit, verify_spins_match_cut_xor,
+    apply_torus_matching_pairs, check_zero_face_parity_xor, cut_bits_packed, get_bit,
+    last_word_mask, odd_face_defects_packed, project_seam_spins_packed, torus_winding_xor,
+    verify_spins_match_cut_xor,
 };
 use crate::graph::{Adjacency, Graph, INDEX_MASK_U32, SIGN_BIT_U32};
 use rand::{Rng, SeedableRng};
@@ -246,6 +247,87 @@ pub fn project_mwpm_seam_spins(
 struct PackedRepair {
     h: Vec<u64>,
     v: Vec<u64>,
+    cost: usize,
+}
+
+fn emit_shifted_rows(
+    slice: &[NodeId],
+    w: usize,
+    h: usize,
+    sx: usize,
+    sy: usize,
+    out: &mut Vec<NodeId>,
+) {
+    let col_split_off = w - sx;
+    let mut i = 0usize;
+    while i < slice.len() {
+        let fy0 = slice[i].index() / w;
+        let src_row_base = fy0 * w;
+        let src_row_end = src_row_base + w;
+        let fy = {
+            let t = fy0 + sy;
+            if t >= h {
+                t - h
+            } else {
+                t
+            }
+        };
+        let dst_row_base = fy * w;
+        if sx == 0 {
+            while i < slice.len() && slice[i].index() < src_row_end {
+                let fx0 = slice[i].index() - src_row_base;
+                out.push(NodeId((dst_row_base + fx0) as u32));
+                i += 1;
+            }
+        } else {
+            let split_val = src_row_base + col_split_off;
+            let mut mid = i;
+            while mid < slice.len() && slice[mid].index() < split_val {
+                mid += 1;
+            }
+            let mut end = mid;
+            while end < slice.len() && slice[end].index() < src_row_end {
+                end += 1;
+            }
+            for &node in &slice[mid..end] {
+                let fx = node.index() - split_val;
+                out.push(NodeId((dst_row_base + fx) as u32));
+            }
+            for &node in &slice[i..mid] {
+                let fx = node.index() - src_row_base + sx;
+                out.push(NodeId((dst_row_base + fx) as u32));
+            }
+            i = end;
+        }
+    }
+}
+
+fn shift_defects_linear_into(
+    defects: &[NodeId],
+    w: usize,
+    h: usize,
+    sx: usize,
+    sy: usize,
+    out: &mut Vec<NodeId>,
+) {
+    out.clear();
+    if out.capacity() < defects.len() {
+        out.reserve_exact(defects.len() - out.capacity());
+    }
+    if defects.is_empty() {
+        return;
+    }
+    let sx = sx % w;
+    let sy = sy % h;
+    if sy == 0 {
+        emit_shifted_rows(defects, w, h, sx, 0, out);
+    } else {
+        let row_split_val = (h - sy) * w;
+        let row_split = defects.partition_point(|n| n.index() < row_split_val);
+        emit_shifted_rows(&defects[row_split..], w, h, sx, sy, out);
+        emit_shifted_rows(&defects[..row_split], w, h, sx, sy, out);
+    }
+    debug_assert_eq!(out.len(), defects.len());
 }
 
 struct Grid {
@@ -522,6 +604,7 @@ impl Grid {
         shift: (usize, usize),
         threads: usize,
         keep_warm_state: bool,
+        shifted_scratch: &mut Vec<NodeId>,
     ) -> Result<(PackedRepair, Option<WarmState>), String> {
         let w = self.width;
         let h = self.height;
@@ -561,30 +644,19 @@ impl Grid {
                 PackedRepair {
                     h: vec![0u64; n_words],
                     v: vec![0u64; n_words],
+                    cost: 0,
                 },
                 warm_opt,
             ));
         }
 
         let (sol, warm_opt) = {
-            let shifted_opt: Option<Vec<NodeId>> = if native_coords {
-                None
+            let defects_slice: &[NodeId] = if native_coords {
+                &self.defects
             } else {
-                let mut shifted = Vec::with_capacity(self.defects.len());
-                for &node in &self.defects {
-                    let f = node.index();
-                    let fy0 = f / w;
-                    let fx0 = f - fy0 * w;
-                    let fx = fx0 + sx;
-                    let fx = if fx >= w { fx - w } else { fx };
-                    let fy = fy0 + sy;
-                    let fy = if fy >= h { fy - h } else { fy };
-                    shifted.push(NodeId((fy * w + fx) as u32));
-                }
-                shifted.sort_unstable();
-                Some(shifted)
+                shift_defects_linear_into(&self.defects, w, h, sx, sy, shifted_scratch);
+                shifted_scratch.as_slice()
             };
-            let defects_slice: &[NodeId] = shifted_opt.as_deref().unwrap_or(&self.defects);
             let mut solver = WarpBlossomSolver::new(topo, WeightMode::UnitWeight, cfg)
                 .map_err(|e| format!("warpblossom init failed: {}", e))?;
             if keep_warm_state && native_coords {
@@ -600,110 +672,32 @@ impl Grid {
             }
         };
 
-        let mut repaired_h = vec![0u64; n_words];
-        let mut repaired_v = vec![0u64; n_words];
-        for pair in &sol.pairs {
-            let u_s = pair.u.index();
-            let v_s = pair
-                .v
-                .ok_or_else(|| "unexpected virtual matching on closed torus".to_string())?
-                .index();
-            let y1_s = u_s / w;
-            let x1_s = u_s - y1_s * w;
-            let y2_s = v_s / w;
-            let x2_s = v_s - y2_s * w;
-            let mut x = if x1_s >= sx { x1_s - sx } else { x1_s + w - sx };
-            let mut y = if y1_s >= sy { y1_s - sy } else { y1_s + h - sy };
-            let x2 = if x2_s >= sx { x2_s - sx } else { x2_s + w - sx };
-            let y2 = if y2_s >= sy { y2_s - sy } else { y2_s + h - sy };
-
-            let dx_fwd = if x2 >= x { x2 - x } else { x2 + w - x };
-            let row = y * w;
-            if dx_fwd <= w - dx_fwd {
-                for _ in 0..dx_fwd {
-                    x += 1;
-                    if x == w {
-                        x = 0;
-                    }
-                    toggle_bit(&mut repaired_v, row + x);
-                }
-            } else {
-                for _ in 0..(w - dx_fwd) {
-                    toggle_bit(&mut repaired_v, row + x);
-                    if x == 0 {
-                        x = w - 1;
-                    } else {
-                        x -= 1;
-                    }
-                }
-            }
-
-            let dy_fwd = if y2 >= y { y2 - y } else { y2 + h - y };
-            if dy_fwd <= h - dy_fwd {
-                for _ in 0..dy_fwd {
-                    y += 1;
-                    if y == h {
-                        y = 0;
-                    }
-                    toggle_bit(&mut repaired_h, y * w + x);
-                }
-            } else {
-                for _ in 0..(h - dy_fwd) {
-                    toggle_bit(&mut repaired_h, y * w + x);
-                    if y == 0 {
-                        y = h - 1;
-                    } else {
-                        y -= 1;
-                    }
-                }
-            }
-        }
-        let sol_total_weight = sol.total_weight;
-        let sol_dual_objective_2x = sol.dual_objective_2x;
+        let (repaired_h, repaired_v, repair_cost) =
+            apply_torus_matching_pairs(w, h, (sx, sy), &sol)?;
         drop(sol);
-
-        let mut repair_cost = 0u64;
-        for &word in &repaired_h {
-            repair_cost += u64::from(word.count_ones());
-        }
-        for &word in &repaired_v {
-            repair_cost += u64::from(word.count_ones());
-        }
-        let expected_dual = i64::try_from(repair_cost)
-            .ok()
-            .and_then(|len| len.checked_mul(2))
-            .ok_or_else(|| "matching repair size overflow".to_string())?;
-        if repair_cost != sol_total_weight || sol_dual_objective_2x != expected_dual {
-            return Err("matching cost differs from the solver dual bound".into());
-        }
+        let cost =
+            usize::try_from(repair_cost).map_err(|_| "matching repair size overflow".to_string())?;
         Ok((
             PackedRepair {
                 h: repaired_h,
                 v: repaired_v,
+                cost,
             },
             warm_opt,
         ))
     }
 
-    fn candidate(
-        &self,
-        repaired_h: &[u64],
-        repaired_v: &[u64],
-    ) -> Result<AttemptResult, String> {
+    fn candidate(&self, repair: &PackedRepair) -> Result<AttemptResult, String> {
         let w = self.width;
         let h = self.height;
         let n = w * h;
         let n_words = n.div_ceil(64);
+        let repaired_h = repair.h.as_slice();
+        let repaired_v = repair.v.as_slice();
         if repaired_h.len() != n_words || repaired_v.len() != n_words {
             return Err("wrong number of repair edges".into());
         }
-        let mut cost = 0usize;
-        for &word in repaired_h {
-            cost += word.count_ones() as usize;
-        }
-        for &word in repaired_v {
-            cost += word.count_ones() as usize;
-        }
+        let cost = repair.cost;
         if !check_zero_face_parity_xor(
             w,
             h,
@@ -714,21 +708,13 @@ impl Grid {
         ) {
             return Err("matching failed a face parity check".into());
         }
-        let mut horizontal = false;
-        for x in 0..w {
-            horizontal ^= get_bit(&self.prefer_cut_h, x) ^ get_bit(repaired_h, x);
-        }
-        let mut vertical = false;
-        for y in 0..h {
-            let u = y * w;
-            vertical ^= get_bit(&self.prefer_cut_v, u) ^ get_bit(repaired_v, u);
-        }
+        let winding = torus_winding_xor(w, h, &self.prefer_cut_h, repaired_h, &self.prefer_cut_v, repaired_v);
         let mut result = AttemptResult {
             matching_cost: cost,
-            winding: [horizontal, vertical],
+            winding,
             cut: None,
         };
-        if horizontal || vertical {
+        if winding[0] || winding[1] {
             return Ok(result);
         }
 
@@ -793,6 +779,7 @@ pub fn certify_torus_graph_with_dims(
     let mut last_repaired_v = Vec::new();
     let mut last_winding = [false, false];
     let mut last_warm: Option<WarmState> = None;
+    let mut shifted_scratch: Vec<NodeId> = Vec::new();
 
     for index in 0..attempts {
         let shift = if index == 0 {
@@ -812,8 +799,9 @@ pub fn certify_torus_graph_with_dims(
             && attempts == 1
             && grid.width >= 4
             && grid.height >= 4;
-        let (repair_bits, warm_opt) = grid.minimum_repair(shift, threads, want_warm)?;
-        let attempt = grid.candidate(&repair_bits.h, &repair_bits.v)?;
+        let (repair_bits, warm_opt) =
+            grid.minimum_repair(shift, threads, want_warm, &mut shifted_scratch)?;
+        let attempt = grid.candidate(&repair_bits)?;
         let upper = grid.positive - attempt.matching_cost as i64;
         if index > 0 && upper != result.upper_bound {
             return Err("matching upper bound changed across attempts".into());
@@ -844,6 +832,7 @@ pub fn certify_torus_graph_with_dims(
         }
     }
 
+    drop(shifted_scratch);
     let Grid {
         width,
         height,
@@ -1212,5 +1201,49 @@ mod tests {
             true,
         );
         assert!(bad.verify_matches_graph(&g_csr).is_err());
+    }
+
+    #[test]
+    fn shift_defects_linear_matches_sorted_reference_across_all_shifts() {
+        let mut scratch = Vec::new();
+        for &(w, h, seed) in &[
+            (3usize, 3usize, 1u64),
+            (4usize, 5usize, 2u64),
+            (5usize, 4usize, 3u64),
+            (7usize, 9usize, 4u64),
+            (8usize, 6usize, 5u64),
+        ] {
+            let mut rng = ChaCha8Rng::seed_from_u64(seed);
+            let n = w * h;
+            let mut defects = Vec::new();
+            for u in 0..n {
+                if rng.random_bool(0.45) {
+                    defects.push(NodeId(u as u32));
+                }
+            }
+            for sy in 0..h {
+                for sx in 0..w {
+                    let mut expected = Vec::with_capacity(defects.len());
+                    for &node in &defects {
+                        let f = node.index();
+                        let fy0 = f / w;
+                        let fx0 = f - fy0 * w;
+                        let fx = (fx0 + sx) % w;
+                        let fy = (fy0 + sy) % h;
+                        expected.push(NodeId((fy * w + fx) as u32));
+                    }
+                    expected.sort_unstable();
+                    shift_defects_linear_into(&defects, w, h, sx, sy, &mut scratch);
+                    assert_eq!(
+                        scratch, expected,
+                        "shift mismatch on {}x{} shift ({}, {})",
+                        w, h, sx, sy
+                    );
+                }
+            }
+        }
+        let empty: Vec<NodeId> = Vec::new();
+        shift_defects_linear_into(&empty, 5, 7, 3, 4, &mut scratch);
+        assert!(scratch.is_empty());
     }
 }

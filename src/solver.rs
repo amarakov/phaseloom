@@ -217,6 +217,7 @@ pub struct PreparedSolver {
     pub general_metro_graph: Option<GeneralMetropolisGraph>,
     pub torus_repair: Option<TorusMatchingRepair>,
     pub kw_seed_bits: Option<Vec<u64>>,
+    pub kw_seed_cut: Option<i64>,
 }
 
 impl PreparedSolver {
@@ -300,6 +301,7 @@ impl PreparedSolver {
             general_metro_graph,
             torus_repair,
             kw_seed_bits: None,
+            kw_seed_cut: None,
         })
     }
 
@@ -548,9 +550,50 @@ impl PreparedSolver {
         }
     }
 
-    pub fn with_kw_seed(mut self, kw_seed_bits: Option<Vec<u64>>) -> Self {
-        self.kw_seed_bits = kw_seed_bits.map(|bits| self.permute_old_bits_to_internal(&bits));
+    pub fn with_kw_seed(self, kw_seed_bits: Option<Vec<u64>>) -> Self {
+        self.with_kw_seed_and_cut(kw_seed_bits, None)
+    }
+
+    pub fn with_kw_seed_and_cut(
+        mut self,
+        kw_seed_bits: Option<Vec<u64>>,
+        kw_seed_cut: Option<i64>,
+    ) -> Self {
+        match kw_seed_bits {
+            Some(bits) => {
+                let internal = self.permute_old_bits_to_internal(&bits);
+                let cut = match kw_seed_cut {
+                    Some(c) => {
+                        debug_assert_eq!(c, self.graph.calculate_cut_bits(&internal));
+                        c
+                    }
+                    None => self.graph.calculate_cut_bits(&internal),
+                };
+                self.kw_seed_bits = Some(internal);
+                self.kw_seed_cut = Some(cut);
+            }
+            None => {
+                self.kw_seed_bits = None;
+                self.kw_seed_cut = None;
+            }
+        }
         self
+    }
+
+    fn initial_kw_incumbent(&self, num_words: usize) -> (i64, Vec<u64>) {
+        if let Some(kw_bits) = self.kw_seed_bits.as_deref() {
+            let mut bits = kw_bits.to_vec();
+            if let Some(last) = bits.last_mut() {
+                *last &= self.graph.last_word_mask();
+            }
+            let cut = self
+                .kw_seed_cut
+                .unwrap_or_else(|| self.graph.calculate_cut_bits(&bits));
+            debug_assert_eq!(cut, self.graph.calculate_cut_bits(&bits));
+            (cut, bits)
+        } else {
+            (i64::MIN, vec![0u64; num_words])
+        }
     }
 
     pub fn executed_kernel_name(&self, cfg: &SolveConfig) -> &'static str {
@@ -1158,15 +1201,7 @@ fn run_s1_trial(
         let mut checkpoints = Vec::new();
         let mut first_hit: Option<FirstHit> = None;
         let (mut best_cut_overall, mut best_bits_overall) =
-            if let Some(kw_bits) = prepared.kw_seed_bits.as_deref() {
-                let mut bits = kw_bits.to_vec();
-                if let Some(last) = bits.last_mut() {
-                    *last &= graph.last_word_mask();
-                }
-                (graph.calculate_cut_bits(&bits), bits)
-            } else {
-                (i64::MIN, vec![0u64; num_words])
-            };
+            prepared.initial_kw_incumbent(num_words);
 
         let mut sweep = 0usize;
         let total_sweeps = cfg.sweeps;
@@ -1579,16 +1614,7 @@ fn run_s1_trial(
     let mut pass_stats = RgcxPassStats::default();
     let mut checkpoints = Vec::new();
     let mut first_hit: Option<FirstHit> = None;
-    let (mut best_cut_overall, mut best_bits_overall) =
-        if let Some(kw_bits) = prepared.kw_seed_bits.as_deref() {
-            let mut bits = kw_bits.to_vec();
-            if let Some(last) = bits.last_mut() {
-                *last &= graph.last_word_mask();
-            }
-            (graph.calculate_cut_bits(&bits), bits)
-        } else {
-            (i64::MIN, vec![0u64; num_words])
-        };
+    let (mut best_cut_overall, mut best_bits_overall) = prepared.initial_kw_incumbent(num_words);
     let mut rgcx_calls = 0usize;
 
     let mut sweep = 0usize;
@@ -1955,16 +1981,7 @@ fn run_s3_f32_w8_trial(
     let mut pass_stats = RgcxPassStats::default();
     let mut checkpoints = Vec::new();
     let mut first_hit: Option<FirstHit> = None;
-    let (mut best_cut_overall, mut best_bits_overall) =
-        if let Some(kw_bits) = prepared.kw_seed_bits.as_deref() {
-            let mut bits = kw_bits.to_vec();
-            if let Some(last) = bits.last_mut() {
-                *last &= graph.last_word_mask();
-            }
-            (graph.calculate_cut_bits(&bits), bits)
-        } else {
-            (i64::MIN, vec![0u64; num_words])
-        };
+    let (mut best_cut_overall, mut best_bits_overall) = prepared.initial_kw_incumbent(num_words);
     let mut rgcx_calls = 0usize;
 
     let mut sweep = 0usize;
@@ -2439,15 +2456,7 @@ fn run_s3_f64_trial(
         let mut checkpoints = Vec::new();
         let mut first_hit: Option<FirstHit> = None;
         let (mut best_cut_overall, mut best_bits_overall) =
-            if let Some(kw_bits) = prepared.kw_seed_bits.as_deref() {
-                let mut bits = kw_bits.to_vec();
-                if let Some(last) = bits.last_mut() {
-                    *last &= graph.last_word_mask();
-                }
-                (graph.calculate_cut_bits(&bits), bits)
-            } else {
-                (i64::MIN, vec![0u64; num_words])
-            };
+            prepared.initial_kw_incumbent(num_words);
 
         let mut sweep = 0usize;
         let total_sweeps = cfg.sweeps;
@@ -2706,16 +2715,7 @@ fn run_s3_f64_trial(
     let mut pass_stats = RgcxPassStats::default();
     let mut checkpoints = Vec::new();
     let mut first_hit: Option<FirstHit> = None;
-    let (mut best_cut_overall, mut best_bits_overall) =
-        if let Some(kw_bits) = prepared.kw_seed_bits.as_deref() {
-            let mut bits = kw_bits.to_vec();
-            if let Some(last) = bits.last_mut() {
-                *last &= graph.last_word_mask();
-            }
-            (graph.calculate_cut_bits(&bits), bits)
-        } else {
-            (i64::MIN, vec![0u64; num_words])
-        };
+    let (mut best_cut_overall, mut best_bits_overall) = prepared.initial_kw_incumbent(num_words);
     let mut rgcx_calls = 0usize;
 
     let mut sweep = 0usize;
@@ -3067,15 +3067,7 @@ fn run_msc_trial_no_rgcx(
     let pass_stats = RgcxPassStats::default();
     let mut checkpoints = Vec::new();
     let mut first_hit: Option<FirstHit> = None;
-    let (mut best_cut_overall, mut best_bits_overall) = if let Some(kw_bits) = kw_seed_opt {
-        let mut bits = kw_bits.to_vec();
-        if let Some(last) = bits.last_mut() {
-            *last &= last_mask;
-        }
-        (graph.calculate_cut_bits(&bits), bits)
-    } else {
-        (i64::MIN, vec![0u64; num_words])
-    };
+    let (mut best_cut_overall, mut best_bits_overall) = prepared.initial_kw_incumbent(num_words);
 
     let mut sweep = 0usize;
     let total_sweeps = cfg.sweeps;
@@ -3360,16 +3352,7 @@ fn run_msc_trial(
     let mut pass_stats = RgcxPassStats::default();
     let mut checkpoints = Vec::new();
     let mut first_hit: Option<FirstHit> = None;
-    let (mut best_cut_overall, mut best_bits_overall) =
-        if let Some(kw_bits) = prepared.kw_seed_bits.as_deref() {
-            let mut bits = kw_bits.to_vec();
-            if let Some(last) = bits.last_mut() {
-                *last &= last_mask;
-            }
-            (graph.calculate_cut_bits(&bits), bits)
-        } else {
-            (i64::MIN, vec![0u64; num_words])
-        };
+    let (mut best_cut_overall, mut best_bits_overall) = prepared.initial_kw_incumbent(num_words);
     let mut rgcx_calls = 0usize;
 
     let mut sweep = 0usize;
@@ -3606,7 +3589,45 @@ fn run_general_metropolis_trial(
     let last_mask = graph.last_word_mask();
     let temp = cfg.temperature;
 
+    let warm_repair = if cfg.warm_start_mwpm {
+        prepared.torus_repair.as_ref()
+    } else {
+        None
+    };
+    let n_warm = warm_repair.map_or(0, |_| {
+        let rand_frac = cfg.warm_start_random_frac.clamp(0.0, 1.0);
+        (((1.0 - rand_frac) * (r as f64)).round() as usize).min(r)
+    });
+    let kw_seed_opt = prepared.kw_seed_bits.as_deref();
+    let kw_cut_cached = prepared.kw_seed_cut;
+
     let make_replica = |idx: usize| {
+        if idx == 0 {
+            if let Some(kw_bits) = kw_seed_opt {
+                let mut bits = kw_bits.to_vec();
+                if let Some(last) = bits.last_mut() {
+                    *last &= last_mask;
+                }
+                let cut = kw_cut_cached.unwrap_or_else(|| graph.calculate_cut_bits(&bits));
+                debug_assert_eq!(cut, graph.calculate_cut_bits(&bits));
+                return RgcxReplica::new(bits, cut, ());
+            }
+        }
+        if idx < n_warm {
+            if let Some(repair) = warm_repair {
+                let (sx, sy) = warm_start_seam_coords(
+                    repair.width(),
+                    repair.height(),
+                    repair.winding(),
+                    idx,
+                    n_warm,
+                );
+                let raw_bits = project_mwpm_seam_spins(repair, sx, sy);
+                let bits = prepared.permute_old_bits_to_internal(&raw_bits);
+                let cut = graph.calculate_cut_bits(&bits);
+                return RgcxReplica::new(bits, cut, ());
+            }
+        }
         let mut rng = FastXoshiro256Pp::seed_from_u64(seed.wrapping_add(idx as u64));
         let mut bits = vec![0u64; num_words];
         for w in &mut bits {
@@ -3624,44 +3645,6 @@ fn run_general_metropolis_trial(
         (0..r).map(make_replica).collect()
     };
 
-    if cfg.warm_start_mwpm {
-        if let Some(repair) = prepared.torus_repair.as_ref() {
-            let rand_frac = cfg.warm_start_random_frac.clamp(0.0, 1.0);
-            let n_warm = (((1.0 - rand_frac) * (r as f64)).round() as usize).min(r);
-            let init_warm = |(idx, rep): (usize, &mut RgcxReplica<()>)| {
-                let (sx, sy) = warm_start_seam_coords(
-                    repair.width(),
-                    repair.height(),
-                    repair.winding(),
-                    idx,
-                    n_warm,
-                );
-                let raw_bits = project_mwpm_seam_spins(repair, sx, sy);
-                let bits = prepared.permute_old_bits_to_internal(&raw_bits);
-                rep.cut = graph.calculate_cut_bits(&bits);
-                rep.bits = bits;
-            };
-            if parallel && n_warm > 1 {
-                replicas[..n_warm]
-                    .par_iter_mut()
-                    .enumerate()
-                    .for_each(init_warm);
-            } else {
-                for pair in replicas[..n_warm].iter_mut().enumerate() {
-                    init_warm(pair);
-                }
-            }
-        }
-    }
-    if let Some(kw_bits) = prepared.kw_seed_bits.as_deref() {
-        let mut bits = kw_bits.to_vec();
-        if let Some(last) = bits.last_mut() {
-            *last &= last_mask;
-        }
-        replicas[0].cut = graph.calculate_cut_bits(&bits);
-        replicas[0].bits = bits;
-    }
-
     let mut rngs: Vec<FastXoshiro256Pp> = (0..r)
         .map(|idx| {
             FastXoshiro256Pp::seed_from_u64(
@@ -3677,16 +3660,7 @@ fn run_general_metropolis_trial(
     let mut pass_stats = RgcxPassStats::default();
     let mut checkpoints = Vec::new();
     let mut first_hit: Option<FirstHit> = None;
-    let (mut best_cut_overall, mut best_bits_overall) =
-        if let Some(kw_bits) = prepared.kw_seed_bits.as_deref() {
-            let mut bits = kw_bits.to_vec();
-            if let Some(last) = bits.last_mut() {
-                *last &= last_mask;
-            }
-            (graph.calculate_cut_bits(&bits), bits)
-        } else {
-            (i64::MIN, vec![0u64; num_words])
-        };
+    let (mut best_cut_overall, mut best_bits_overall) = prepared.initial_kw_incumbent(num_words);
     let mut rgcx_calls = 0usize;
 
     let workers = if parallel {
@@ -4148,6 +4122,7 @@ pub fn run_solve_batch_with_ram_policy(
     let mut cert_summary: Option<CertificationSummary> = None;
     let mut repair_opt: Option<TorusMatchingRepair> = None;
     let mut kw_seed_opt: Option<Vec<u64>> = None;
+    let mut kw_seed_cut_opt: Option<i64> = None;
     let requested_target = opts.target_cut;
     let mut effective_stop_target = opts.target_cut;
     let mut effective_stop = opts.stop_on_target;
@@ -4332,6 +4307,7 @@ pub fn run_solve_batch_with_ram_policy(
             }
             if config.kw_windows > 0 {
                 kw_seed_opt = Some(kw.best_bits);
+                kw_seed_cut_opt = Some(kw.best_cut);
             }
             cert_summary = Some(summary);
             if config.warm_start_mwpm && config.kernel != KernelKind::S3 {
@@ -4351,7 +4327,7 @@ pub fn run_solve_batch_with_ram_policy(
         repair_opt,
         config.enable_rcm_reorder,
     )?
-    .with_kw_seed(kw_seed_opt);
+    .with_kw_seed_and_cut(kw_seed_opt, kw_seed_cut_opt);
     let warm_start_replicas = prepared.warm_start_replicas(&config);
     if let Some(ref mut cs) = cert_summary {
         cs.warm_start_replicas = warm_start_replicas;
@@ -5926,5 +5902,79 @@ mod tests {
             }
         }
         panic!("failed to find non-direct 3x3 torus");
+    }
+
+    #[test]
+    fn general_metropolis_warm_start_and_kw_seed_cut_cache_parity() {
+        let (n, edges) = generate_torus_edges(TorusDim::D2, 8, 17).unwrap();
+        let g = Graph::from_edges_csr(n, edges).unwrap();
+        assert!(!g.uses_unit_deg4_storage());
+        let (dec, repair) = certify_torus_graph(&g, 1, 17, true).unwrap().unwrap();
+        let vc = VertexColoring::compute(&g);
+        let prof = GraphProfile::analyze(&g, &vc);
+        let kw_bits = project_mwpm_seam_spins(&repair, 2, 3);
+        let kw_cut = g.calculate_cut_bits(&kw_bits);
+
+        let prep_no_cut = PreparedSolver::build_with_rcm(
+            g.clone(),
+            vc.clone(),
+            prof.clone(),
+            KernelKind::MetropolisMsc,
+            Some(repair.clone()),
+            false,
+        )
+        .unwrap()
+        .with_kw_seed(Some(kw_bits.clone()));
+        let prep_with_cut = PreparedSolver::build_with_rcm(
+            g.clone(),
+            vc.clone(),
+            prof.clone(),
+            KernelKind::MetropolisMsc,
+            Some(repair),
+            false,
+        )
+        .unwrap()
+        .with_kw_seed_and_cut(Some(kw_bits), Some(kw_cut));
+        assert_eq!(prep_no_cut.kw_seed_cut, Some(kw_cut));
+        assert_eq!(prep_with_cut.kw_seed_cut, Some(kw_cut));
+
+        let mut cfg = SolveConfig::auto_for(&prof, false);
+        cfg.kernel = KernelKind::MetropolisMsc;
+        cfg.replicas = 8;
+        cfg.sweeps = 16;
+        cfg.interval = 4;
+        cfg.warmup_sweeps = 4;
+        cfg.temperature = 0.8;
+        cfg.warm_start_mwpm = true;
+        cfg.warm_start_random_frac = 0.5;
+        cfg.certify_torus = false;
+
+        let r_no_cut = run_single_trial(&prep_no_cut, &cfg, 0, 99, None, false, false);
+        let r_with_cut = run_single_trial(&prep_with_cut, &cfg, 0, 99, None, false, false);
+        assert_eq!(r_no_cut.best_cut, r_with_cut.best_cut);
+        assert_eq!(r_no_cut.best_bits, r_with_cut.best_bits);
+        assert_eq!(r_no_cut.state_fingerprint, r_with_cut.state_fingerprint);
+        assert!(r_with_cut.best_cut >= kw_cut);
+        assert!(r_with_cut.best_cut <= dec.upper_bound);
+        assert_eq!(r_with_cut.best_cut, g.calculate_cut_bits(&r_with_cut.best_bits));
+
+        let mut cfg_cold = cfg;
+        cfg_cold.warm_start_mwpm = false;
+        let prep_cold = PreparedSolver::build_with_rcm(
+            g.clone(),
+            vc,
+            prof,
+            KernelKind::MetropolisMsc,
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(prep_cold.kw_seed_cut, None);
+        let r_cold_seq = run_single_trial(&prep_cold, &cfg_cold, 0, 99, None, false, false);
+        let r_cold_par = run_single_trial(&prep_cold, &cfg_cold, 0, 99, None, false, true);
+        assert_eq!(r_cold_seq.best_cut, r_cold_par.best_cut);
+        assert_eq!(r_cold_seq.best_bits, r_cold_par.best_bits);
+        assert_eq!(r_cold_seq.state_fingerprint, r_cold_par.state_fingerprint);
+        assert_eq!(r_cold_seq.best_cut, g.calculate_cut_bits(&r_cold_seq.best_bits));
     }
 }

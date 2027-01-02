@@ -208,7 +208,7 @@ fn vectorized_cut_bits_and_odd_faces_match_scalar_across_all_widths_and_heights(
             let n_words = n.div_ceil(64);
 
             let defects_vec = torus.odd_face_defects();
-            let defects_ref = scalar_odd_face_defects(wu, hu, &torus.j_h, &torus.j_v);
+            let defects_ref = scalar_odd_face_defects(wu, hu, torus.j_h(), torus.j_v());
             assert_eq!(defects_vec, defects_ref, "odd_faces mismatch on {}x{}", w, h);
             assert_eq!(
                 defects_vec.capacity(),
@@ -221,11 +221,11 @@ fn vectorized_cut_bits_and_odd_faces_match_scalar_across_all_widths_and_heights(
             let all_one_dirty = vec![u64::MAX; n_words];
             assert_eq!(
                 torus.cut_bits(&all_zero),
-                scalar_cut_bits(wu, hu, &torus.j_h, &torus.j_v, &all_zero)
+                scalar_cut_bits(wu, hu, torus.j_h(), torus.j_v(), &all_zero)
             );
             assert_eq!(
                 torus.cut_bits(&all_one_dirty),
-                scalar_cut_bits(wu, hu, &torus.j_h, &torus.j_v, &all_one_dirty)
+                scalar_cut_bits(wu, hu, torus.j_h(), torus.j_v(), &all_one_dirty)
             );
 
             for trial in 0..4u64 {
@@ -241,7 +241,7 @@ fn vectorized_cut_bits_and_odd_faces_match_scalar_across_all_widths_and_heights(
                         *word = rng.next_u64();
                     }
                 }
-                let expected = scalar_cut_bits(wu, hu, &torus.j_h, &torus.j_v, &spins);
+                let expected = scalar_cut_bits(wu, hu, torus.j_h(), torus.j_v(), &spins);
                 assert_eq!(
                     torus.cut_bits(&spins),
                     expected,
@@ -254,8 +254,8 @@ fn vectorized_cut_bits_and_odd_faces_match_scalar_across_all_widths_and_heights(
                 let rem = n & 63;
                 if rem != 0 {
                     let dirty_mask = !((1u64 << rem) - 1);
-                    let mut dirty_jh = torus.j_h.clone();
-                    let mut dirty_jv = torus.j_v.clone();
+                    let mut dirty_jh = torus.j_h().to_vec();
+                    let mut dirty_jv = torus.j_v().to_vec();
                     let mut dirty_spins = spins.clone();
                     *dirty_jh.last_mut().unwrap() |= dirty_mask;
                     *dirty_jv.last_mut().unwrap() |= dirty_mask;
@@ -275,7 +275,7 @@ fn vectorized_cut_bits_and_odd_faces_match_scalar_across_all_widths_and_heights(
                 single[bit_pos >> 6] |= 1u64 << (bit_pos & 63);
                 assert_eq!(
                     torus.cut_bits(&single),
-                    scalar_cut_bits(wu, hu, &torus.j_h, &torus.j_v, &single),
+                    scalar_cut_bits(wu, hu, torus.j_h(), torus.j_v(), &single),
                     "single-bit mismatch at {} on {}x{}",
                     bit_pos,
                     w,

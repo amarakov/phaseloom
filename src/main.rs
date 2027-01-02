@@ -1,5 +1,5 @@
 use clap::{Parser, Subcommand};
-use phaseloom::bit_torus::{write_cert_bundle, BitPackedTorus, CertBundleSha256};
+use phaseloom::bit_torus::{BitPackedTorus, CertBundleSha256};
 use phaseloom::factorized::{
     format_binary_spins, solve_factorized, FactorizedIsing, FactorizedKernel, FactorizedRgcxStats,
     FactorizedSolveConfig,
@@ -1211,13 +1211,13 @@ fn run() -> Result<(), String> {
         } => {
             let n_cores = cores.unwrap_or_else(num_cpus::get).max(1);
             let torus = BitPackedTorus::generate_pm1(width, height, seed)?;
-            let keep_dual = emit_cert_bundle.is_some();
-            let res = torus.certify_kw(kw_windows, n_cores, keep_dual)?;
-            let (bundle_dir_str, sha256_opt) = if let Some(dir) = emit_cert_bundle {
-                let manifest = write_cert_bundle(&dir, &torus, seed, &res)?;
-                (Some(dir.display().to_string()), Some(manifest.sha256))
+            let (res, bundle_dir_str, sha256_opt) = if let Some(dir) = emit_cert_bundle {
+                let (res, manifest) =
+                    torus.certify_kw_streaming_bundle(kw_windows, n_cores, &dir, seed)?;
+                (res, Some(dir.display().to_string()), Some(manifest.sha256))
             } else {
-                (None, None)
+                let res = torus.certify_kw(kw_windows, n_cores, false)?;
+                (res, None, None)
             };
             let out = TorusCertOutput {
                 width: res.width,

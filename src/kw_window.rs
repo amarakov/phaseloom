@@ -1,5 +1,5 @@
 use crate::bit_torus::{
-    build_kw_window_defects_packed, cut_bits_packed, last_word_mask, toggle_bit,
+    apply_kw_window_matching, build_kw_window_defects_packed, cut_bits_packed, last_word_mask,
     write_kw_window_spins_packed,
 };
 #[cfg(test)]
@@ -90,6 +90,7 @@ fn solve_window_packed_into(
     vert_prefer_cut: &[u64],
     spins: &mut [u64],
     prefer_cut_eff_h: &mut [u64],
+    face_odd: &mut [u64],
     x0: usize,
     y0: usize,
     solver: &mut WarpBlossomSolver,
@@ -126,6 +127,7 @@ fn solve_window_packed_into(
         ax,
         ay,
         prefer_cut_eff_h,
+        face_odd,
     );
     let odd_faces = defects.len();
 
@@ -144,41 +146,8 @@ fn solve_window_packed_into(
     };
     drop(defects);
 
-    let mut path_len = 0u64;
-    for pair in &sol.pairs {
-        let f1 = pair.u.index();
-        let f2 = pair
-            .v
-            .ok_or_else(|| "unexpected virtual matching on open planar window".to_string())?
-            .index();
-        let y1 = f1 / dw;
-        let x1 = f1 - y1 * dw;
-        let y2 = f2 / dw;
-        let x2 = f2 - y2 * dw;
-        path_len += (x1.abs_diff(x2) + y1.abs_diff(y2)) as u64;
-        let (y_lo, y_hi) = if y1 <= y2 { (y1, y2) } else { (y2, y1) };
-        let mut idx = y_lo * dw + x2;
-        for _ in y_lo..y_hi {
-            toggle_bit(prefer_cut_eff_h, idx);
-            idx += dw;
-        }
-    }
-    let sol_total_weight = sol.total_weight;
-    let sol_dual_objective_2x = sol.dual_objective_2x;
+    let repair_cost = apply_kw_window_matching(dw, &sol, prefer_cut_eff_h)?;
     drop(sol);
-
-    let repair_cost =
-        usize::try_from(path_len).map_err(|_| "window repair size overflow".to_string())?;
-    let expected_dual = i64::try_from(path_len)
-        .ok()
-        .and_then(|c| c.checked_mul(2))
-        .ok_or_else(|| "window repair size overflow".to_string())?;
-    if path_len != sol_total_weight || sol_dual_objective_2x != expected_dual {
-        return Err(format!(
-            "planar window matching mismatch: path_len={}, sol_total_weight={}, expected_dual_2x={}, sol_dual_objective_2x={}",
-            path_len, sol_total_weight, expected_dual, sol_dual_objective_2x
-        ));
-    }
 
     write_kw_window_spins_packed(w, h, ax, ay, prefer_cut_eff_h, spins);
 
@@ -293,7 +262,9 @@ impl TorusWindowGrid {
         }
         let dw = w - 1;
         let ih = h - 2;
+        let dh = ih + 1;
         let mut prefer_cut_eff_h = vec![0u64; (dw * ih).div_ceil(64)];
+        let mut face_odd = vec![0u64; (dw * dh).div_ceil(64)];
         let mut new_spins = spins[..n_words].to_vec();
         if let Some(last) = new_spins.last_mut() {
             *last &= last_word_mask(n);
@@ -305,6 +276,7 @@ impl TorusWindowGrid {
             &self.vert_prefer_cut,
             &mut new_spins,
             &mut prefer_cut_eff_h,
+            &mut face_odd,
             x0,
             y0,
             solver,
@@ -312,6 +284,7 @@ impl TorusWindowGrid {
             None,
         )?;
         drop(prefer_cut_eff_h);
+        drop(face_odd);
         debug_assert_eq!(step.cut, graph.calculate_cut_bits(&new_spins));
         Ok((
             WindowSolveResult {
@@ -475,7 +448,9 @@ pub fn solve_kw_from_repair_with_warm(
 
     let dw = w - 1;
     let ih = h - 2;
+    let dh = ih + 1;
     let mut prefer_cut_eff_h = vec![0u64; (dw * ih).div_ceil(64)];
+    let mut face_odd = vec![0u64; (dw * dh).div_ceil(64)];
     let mut cur_cut = init_cut;
     let mut records = Vec::with_capacity(kw_windows);
 
@@ -490,6 +465,7 @@ pub fn solve_kw_from_repair_with_warm(
             repair.prefer_cut_v(),
             &mut cur_spins,
             &mut prefer_cut_eff_h,
+            &mut face_odd,
             ax,
             ay,
             &mut solver,
@@ -524,6 +500,7 @@ pub fn solve_kw_from_repair_with_warm(
         }
     }
     drop(prefer_cut_eff_h);
+    drop(face_odd);
     drop(cur_warm);
     drop(solver);
 
@@ -912,6 +889,7 @@ mod tests {
         let h = repair.height();
         let dw = w - 1;
         let ih = h - 2;
+        let dh = ih + 1;
         let topo = Topology::PlanarGrid2D {
             width: dw as u32,
             height: (h - 1) as u32,
@@ -930,6 +908,8 @@ mod tests {
         let mut spins_b = spins_a.clone();
         let mut eff_a = vec![0u64; (dw * ih).div_ceil(64)];
         let mut eff_b = vec![0u64; (dw * ih).div_ceil(64)];
+        let mut face_odd_a = vec![0u64; (dw * dh).div_ceil(64)];
+        let mut face_odd_b = vec![0u64; (dw * dh).div_ceil(64)];
         let mut warm_a = None;
         let mut warm_b = None;
         let mut cur_cut = g.calculate_cut_bits(&spins_a);
@@ -943,6 +923,7 @@ mod tests {
                 repair.prefer_cut_v(),
                 &mut spins_a,
                 &mut eff_a,
+                &mut face_odd_a,
                 ax,
                 ay,
                 &mut solver_a,
@@ -957,6 +938,7 @@ mod tests {
                 repair.prefer_cut_v(),
                 &mut spins_b,
                 &mut eff_b,
+                &mut face_odd_b,
                 ax,
                 ay,
                 &mut solver_b,
