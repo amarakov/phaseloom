@@ -193,6 +193,158 @@ mod arch {
 
     #[derive(Clone, Copy)]
     #[repr(transparent)]
+    pub struct F32x1(pub f32);
+
+    impl VecF32 for F32x1 {
+        const LANES: usize = 1;
+        type LaneArray = [f32; 1];
+
+        #[inline(always)]
+        fn splat(x: f32) -> Self {
+            Self(x)
+        }
+
+        #[inline(always)]
+        fn load_array(a: &[f32; 1]) -> Self {
+            Self(a[0])
+        }
+
+        #[inline(always)]
+        fn store_array(self, out: &mut [f32; 1]) {
+            out[0] = self.0;
+        }
+
+        #[inline(always)]
+        fn sub(self, rhs: Self) -> Self {
+            Self(self.0 - rhs.0)
+        }
+
+        #[inline(always)]
+        fn mul(self, rhs: Self) -> Self {
+            Self(self.0 * rhs.0)
+        }
+
+        #[inline(always)]
+        fn fma(self, a: Self, b: Self) -> Self {
+            Self(a.0.mul_add(b.0, self.0))
+        }
+
+        #[inline(always)]
+        fn fms(self, a: Self, b: Self) -> Self {
+            Self((-a.0).mul_add(b.0, self.0))
+        }
+
+        #[inline(always)]
+        fn rsqrt_nr1(self) -> Self {
+            unsafe {
+                let v = vdup_n_f32(self.0);
+                let est = vrsqrte_f32(v);
+                let est2 = vmul_f32(est, est);
+                let step = vrsqrts_f32(v, est2);
+                Self(vget_lane_f32::<0>(vmul_f32(est, step)))
+            }
+        }
+
+        #[inline(always)]
+        fn rsqrt_nr2(self) -> Self {
+            unsafe {
+                let v = vdup_n_f32(self.0);
+                let est0 = vrsqrte_f32(v);
+                let step0 = vrsqrts_f32(v, vmul_f32(est0, est0));
+                let est1 = vmul_f32(est0, step0);
+                let step1 = vrsqrts_f32(v, vmul_f32(est1, est1));
+                Self(vget_lane_f32::<0>(vmul_f32(est1, step1)))
+            }
+        }
+
+        #[inline(always)]
+        fn select_gt(lhs: Self, rhs: Self, a: Self, b: Self) -> Self {
+            if lhs.0 > rhs.0 {
+                a
+            } else {
+                b
+            }
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    #[repr(transparent)]
+    pub struct F32x2(pub float32x2_t);
+
+    unsafe impl Send for F32x2 {}
+    unsafe impl Sync for F32x2 {}
+
+    impl VecF32 for F32x2 {
+        const LANES: usize = 2;
+        type LaneArray = [f32; 2];
+
+        #[inline(always)]
+        fn splat(x: f32) -> Self {
+            unsafe { Self(vdup_n_f32(x)) }
+        }
+
+        #[inline(always)]
+        fn load_array(a: &[f32; 2]) -> Self {
+            unsafe { Self(vld1_f32(a.as_ptr())) }
+        }
+
+        #[inline(always)]
+        fn store_array(self, out: &mut [f32; 2]) {
+            unsafe { vst1_f32(out.as_mut_ptr(), self.0) }
+        }
+
+        #[inline(always)]
+        fn sub(self, rhs: Self) -> Self {
+            unsafe { Self(vsub_f32(self.0, rhs.0)) }
+        }
+
+        #[inline(always)]
+        fn mul(self, rhs: Self) -> Self {
+            unsafe { Self(vmul_f32(self.0, rhs.0)) }
+        }
+
+        #[inline(always)]
+        fn fma(self, a: Self, b: Self) -> Self {
+            unsafe { Self(vfma_f32(self.0, a.0, b.0)) }
+        }
+
+        #[inline(always)]
+        fn fms(self, a: Self, b: Self) -> Self {
+            unsafe { Self(vfms_f32(self.0, a.0, b.0)) }
+        }
+
+        #[inline(always)]
+        fn rsqrt_nr1(self) -> Self {
+            unsafe {
+                let est = vrsqrte_f32(self.0);
+                let est2 = vmul_f32(est, est);
+                let step = vrsqrts_f32(self.0, est2);
+                Self(vmul_f32(est, step))
+            }
+        }
+
+        #[inline(always)]
+        fn rsqrt_nr2(self) -> Self {
+            unsafe {
+                let est0 = vrsqrte_f32(self.0);
+                let step0 = vrsqrts_f32(self.0, vmul_f32(est0, est0));
+                let est1 = vmul_f32(est0, step0);
+                let step1 = vrsqrts_f32(self.0, vmul_f32(est1, est1));
+                Self(vmul_f32(est1, step1))
+            }
+        }
+
+        #[inline(always)]
+        fn select_gt(lhs: Self, rhs: Self, a: Self, b: Self) -> Self {
+            unsafe {
+                let m = vcgt_f32(lhs.0, rhs.0);
+                Self(vbsl_f32(m, a.0, b.0))
+            }
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    #[repr(transparent)]
     pub struct F32x4(pub float32x4_t);
 
     unsafe impl Send for F32x4 {}
@@ -507,6 +659,137 @@ mod arch {
     }
 
     #[derive(Clone, Copy)]
+    #[repr(transparent)]
+    pub struct F32x1(pub f32);
+
+    impl VecF32 for F32x1 {
+        const LANES: usize = 1;
+        type LaneArray = [f32; 1];
+
+        #[inline(always)]
+        fn splat(x: f32) -> Self {
+            Self(x)
+        }
+
+        #[inline(always)]
+        fn load_array(a: &[f32; 1]) -> Self {
+            Self(a[0])
+        }
+
+        #[inline(always)]
+        fn store_array(self, out: &mut [f32; 1]) {
+            out[0] = self.0;
+        }
+
+        #[inline(always)]
+        fn sub(self, rhs: Self) -> Self {
+            Self(self.0 - rhs.0)
+        }
+
+        #[inline(always)]
+        fn mul(self, rhs: Self) -> Self {
+            Self(self.0 * rhs.0)
+        }
+
+        #[inline(always)]
+        fn fma(self, a: Self, b: Self) -> Self {
+            Self(a.0.mul_add(b.0, self.0))
+        }
+
+        #[inline(always)]
+        fn fms(self, a: Self, b: Self) -> Self {
+            Self((-a.0).mul_add(b.0, self.0))
+        }
+
+        #[inline(always)]
+        fn rsqrt_nr1(self) -> Self {
+            Self(1.0_f32 / self.0.sqrt())
+        }
+
+        #[inline(always)]
+        fn rsqrt_nr2(self) -> Self {
+            self.rsqrt_nr1()
+        }
+
+        #[inline(always)]
+        fn select_gt(lhs: Self, rhs: Self, a: Self, b: Self) -> Self {
+            if lhs.0 > rhs.0 {
+                a
+            } else {
+                b
+            }
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    #[repr(C, align(8))]
+    pub struct F32x2(pub [f32; 2]);
+
+    impl VecF32 for F32x2 {
+        const LANES: usize = 2;
+        type LaneArray = [f32; 2];
+
+        #[inline(always)]
+        fn splat(x: f32) -> Self {
+            Self([x, x])
+        }
+
+        #[inline(always)]
+        fn load_array(a: &[f32; 2]) -> Self {
+            Self(*a)
+        }
+
+        #[inline(always)]
+        fn store_array(self, out: &mut [f32; 2]) {
+            *out = self.0;
+        }
+
+        #[inline(always)]
+        fn sub(self, rhs: Self) -> Self {
+            Self([self.0[0] - rhs.0[0], self.0[1] - rhs.0[1]])
+        }
+
+        #[inline(always)]
+        fn mul(self, rhs: Self) -> Self {
+            Self([self.0[0] * rhs.0[0], self.0[1] * rhs.0[1]])
+        }
+
+        #[inline(always)]
+        fn fma(self, a: Self, b: Self) -> Self {
+            Self([
+                a.0[0].mul_add(b.0[0], self.0[0]),
+                a.0[1].mul_add(b.0[1], self.0[1]),
+            ])
+        }
+
+        #[inline(always)]
+        fn fms(self, a: Self, b: Self) -> Self {
+            Self([
+                (-a.0[0]).mul_add(b.0[0], self.0[0]),
+                (-a.0[1]).mul_add(b.0[1], self.0[1]),
+            ])
+        }
+
+        #[inline(always)]
+        fn rsqrt_nr1(self) -> Self {
+            Self([1.0_f32 / self.0[0].sqrt(), 1.0_f32 / self.0[1].sqrt()])
+        }
+
+        #[inline(always)]
+        fn rsqrt_nr2(self) -> Self {
+            self.rsqrt_nr1()
+        }
+
+        #[inline(always)]
+        fn select_gt(lhs: Self, rhs: Self, a: Self, b: Self) -> Self {
+            Self([
+                if lhs.0[0] > rhs.0[0] { a.0[0] } else { b.0[0] },
+                if lhs.0[1] > rhs.0[1] { a.0[1] } else { b.0[1] },
+            ])
+        }
+    }
+
+    #[derive(Clone, Copy)]
     #[repr(C, align(16))]
     pub struct F32x4(pub [f32; 4]);
 
@@ -669,7 +952,7 @@ mod arch {
     }
 }
 
-pub use arch::{F32x4, F32x8, F64x2, F64x4};
+pub use arch::{F32x1, F32x2, F32x4, F32x8, F64x2, F64x4};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -2111,41 +2394,41 @@ pub fn align_and_binarize_s3_emergent_plane_f32(
     rep.cont_flipped = false;
 }
 
-struct BatchBitsTask<'a> {
-    phases: &'a [[F32x8; 4]],
+struct BatchBitsTask<'a, V: VecF32> {
+    phases: &'a [[V; 4]],
     bits: [&'a mut [u64]; 8],
 }
 
-struct BatchV1U16Task<'a> {
-    phases: &'a [[F32x8; 4]],
+struct BatchV1U16Task<'a, V: VecF32> {
+    phases: &'a [[V; 4]],
     bits: [&'a mut [u64]; 8],
     packed: [&'a mut [u16]; 8],
 }
 
-struct BatchV1U64Task<'a> {
-    phases: &'a [[F32x8; 4]],
+struct BatchV1U64Task<'a, V: VecF32> {
+    phases: &'a [[V; 4]],
     bits: [&'a mut [u64]; 8],
     cand: [&'a mut [u64]; 8],
 }
 
-struct BatchU16Task<'a> {
-    phases: &'a [[F32x8; 4]],
+struct BatchU16Task<'a, V: VecF32> {
+    phases: &'a [[V; 4]],
     out: [&'a mut [u16]; 8],
 }
 
-struct BatchU8Task<'a> {
-    phases: &'a [[F32x8; 4]],
+struct BatchU8Task<'a, V: VecF32> {
+    phases: &'a [[V; 4]],
     out: [&'a mut [u8]; 8],
 }
 
-struct BatchU64Task<'a> {
-    phases: &'a [[F32x8; 4]],
+struct BatchU64Task<'a, V: VecF32> {
+    phases: &'a [[V; 4]],
     out: [&'a mut [u64]; 8],
 }
 
-pub(crate) fn align_and_binarize_s3_f32_batch_ro(
+pub(crate) fn align_and_binarize_s3_f32_batch_ro<V: VecF32>(
     graph: &Graph,
-    state: &S3StateF32W8,
+    state: &S3StateF32<V>,
     rep_chunk: &mut [RgcxReplica<()>],
     seeds: &[u64],
     num_random_cuts: usize,
@@ -2156,7 +2439,7 @@ pub(crate) fn align_and_binarize_s3_f32_batch_ro(
     const CHUNK_NODES: usize = CHUNK_WORDS * 64;
 
     let count = rep_chunk.len();
-    assert!(count > 0 && count <= 8);
+    assert!(count > 0 && count <= V::LANES && count <= 8);
     assert_eq!(seeds.len(), count);
     assert!(scratches.len() >= count);
 
@@ -2173,7 +2456,7 @@ pub(crate) fn align_and_binarize_s3_f32_batch_ro(
             .iter_mut()
             .map(|rep| rep.bits[..num_words].chunks_mut(CHUNK_WORDS))
             .collect();
-        let mut tasks: Vec<BatchBitsTask<'_>> = Vec::with_capacity(num_chunks);
+        let mut tasks: Vec<BatchBitsTask<'_, V>> = Vec::with_capacity(num_chunks);
         for p_chunk in state.phases.chunks(CHUNK_NODES) {
             let mut b_arr: [&mut [u64]; 8] = Default::default();
             for (l, iter) in bits_iters.iter_mut().enumerate() {
@@ -2184,7 +2467,7 @@ pub(crate) fn align_and_binarize_s3_f32_batch_ro(
                 bits: b_arr,
             });
         }
-        let run_fields = |task: &mut BatchBitsTask<'_>| {
+        let run_fields = |task: &mut BatchBitsTask<'_, V>| {
             let chunk_nodes = task.phases.len();
             let chunk_words = task.bits[0].len();
             for w in 0..chunk_words {
@@ -2192,10 +2475,11 @@ pub(crate) fn align_and_binarize_s3_f32_batch_ro(
                 let end = (base + 64).min(chunk_nodes);
                 let mut words = [0u64; 8];
                 for (bit_pos, node) in task.phases[base..end].iter().enumerate() {
-                    let mut a0 = [0.0_f32; 8];
+                    let mut a0 = V::LaneArray::default();
                     node[0].store_array(&mut a0);
+                    let s0 = a0.as_ref();
                     for (l, word) in words.iter_mut().take(count).enumerate() {
-                        *word |= u64::from(a0[l] >= 0.0_f32) << bit_pos;
+                        *word |= u64::from(s0[l] >= 0.0_f32) << bit_pos;
                     }
                 }
                 for (dst_bits, &word) in task.bits.iter_mut().take(count).zip(words.iter()) {
@@ -2252,7 +2536,7 @@ pub(crate) fn align_and_binarize_s3_f32_batch_ro(
             .iter_mut()
             .map(|rep| rep.bits[..num_words].chunks_mut(CHUNK_WORDS))
             .collect();
-        let mut tasks: Vec<BatchV1U16Task<'_>> = Vec::with_capacity(num_chunks);
+        let mut tasks: Vec<BatchV1U16Task<'_, V>> = Vec::with_capacity(num_chunks);
         for p_chunk in state.phases.chunks(CHUNK_NODES) {
             let mut b_arr: [&mut [u64]; 8] = Default::default();
             let mut u_arr: [&mut [u16]; 8] = Default::default();
@@ -2266,7 +2550,7 @@ pub(crate) fn align_and_binarize_s3_f32_batch_ro(
                 packed: u_arr,
             });
         }
-        let run_v1 = |task: &mut BatchV1U16Task<'_>| -> [[f64; 10]; 8] {
+        let run_v1 = |task: &mut BatchV1U16Task<'_, V>| -> [[f64; 10]; 8] {
             let mut cov10 = [[0.0_f64; 10]; 8];
             let chunk_nodes = task.phases.len();
             let chunk_words = task.bits[0].len();
@@ -2276,20 +2560,24 @@ pub(crate) fn align_and_binarize_s3_f32_batch_ro(
                 let mut e0_words = [0u64; 8];
                 for local_i in base..end {
                     let node = &task.phases[local_i];
-                    let mut a0 = [0.0_f32; 8];
-                    let mut a1 = [0.0_f32; 8];
-                    let mut a2 = [0.0_f32; 8];
-                    let mut a3 = [0.0_f32; 8];
+                    let mut a0 = V::LaneArray::default();
+                    let mut a1 = V::LaneArray::default();
+                    let mut a2 = V::LaneArray::default();
+                    let mut a3 = V::LaneArray::default();
                     node[0].store_array(&mut a0);
                     node[1].store_array(&mut a1);
                     node[2].store_array(&mut a2);
                     node[3].store_array(&mut a3);
+                    let s0 = a0.as_ref();
+                    let s1 = a1.as_ref();
+                    let s2 = a2.as_ref();
+                    let s3 = a3.as_ref();
                     let bit_pos = local_i - base;
                     for l in 0..count {
-                        let v0 = f64::from(a0[l]);
-                        let v1 = f64::from(a1[l]);
-                        let v2 = f64::from(a2[l]);
-                        let v3 = f64::from(a3[l]);
+                        let v0 = f64::from(s0[l]);
+                        let v1 = f64::from(s1[l]);
+                        let v2 = f64::from(s2[l]);
+                        let v3 = f64::from(s3[l]);
                         let cv = &mut cov10[l];
                         cv[0] += v0 * v0;
                         cv[1] += v0 * v1;
@@ -2354,7 +2642,7 @@ pub(crate) fn align_and_binarize_s3_f32_batch_ro(
             .iter_mut()
             .map(|rep| rep.bits[..num_words].chunks_mut(CHUNK_WORDS))
             .collect();
-        let mut tasks: Vec<BatchV1U64Task<'_>> = Vec::with_capacity(num_chunks);
+        let mut tasks: Vec<BatchV1U64Task<'_, V>> = Vec::with_capacity(num_chunks);
         for p_chunk in state.phases.chunks(CHUNK_NODES) {
             let mut b_arr: [&mut [u64]; 8] = Default::default();
             let mut c_arr: [&mut [u64]; 8] = Default::default();
@@ -2368,7 +2656,7 @@ pub(crate) fn align_and_binarize_s3_f32_batch_ro(
                 cand: c_arr,
             });
         }
-        let run_v1 = |task: &mut BatchV1U64Task<'_>| -> [[f64; 10]; 8] {
+        let run_v1 = |task: &mut BatchV1U64Task<'_, V>| -> [[f64; 10]; 8] {
             let mut cov10 = [[0.0_f64; 10]; 8];
             let chunk_nodes = task.phases.len();
             let chunk_words = task.bits[0].len();
@@ -2378,20 +2666,24 @@ pub(crate) fn align_and_binarize_s3_f32_batch_ro(
                 let mut e0_words = [0u64; 8];
                 for local_i in base..end {
                     let node = &task.phases[local_i];
-                    let mut a0 = [0.0_f32; 8];
-                    let mut a1 = [0.0_f32; 8];
-                    let mut a2 = [0.0_f32; 8];
-                    let mut a3 = [0.0_f32; 8];
+                    let mut a0 = V::LaneArray::default();
+                    let mut a1 = V::LaneArray::default();
+                    let mut a2 = V::LaneArray::default();
+                    let mut a3 = V::LaneArray::default();
                     node[0].store_array(&mut a0);
                     node[1].store_array(&mut a1);
                     node[2].store_array(&mut a2);
                     node[3].store_array(&mut a3);
+                    let s0 = a0.as_ref();
+                    let s1 = a1.as_ref();
+                    let s2 = a2.as_ref();
+                    let s3 = a3.as_ref();
                     let bit_pos = local_i - base;
                     for l in 0..count {
-                        let v0 = f64::from(a0[l]);
-                        let v1 = f64::from(a1[l]);
-                        let v2 = f64::from(a2[l]);
-                        let v3 = f64::from(a3[l]);
+                        let v0 = f64::from(s0[l]);
+                        let v1 = f64::from(s1[l]);
+                        let v2 = f64::from(s2[l]);
+                        let v3 = f64::from(s3[l]);
                         let cv = &mut cov10[l];
                         cv[0] += v0 * v0;
                         cv[1] += v0 * v1;
@@ -2467,7 +2759,7 @@ pub(crate) fn align_and_binarize_s3_f32_batch_ro(
             .take(count)
             .map(|sc| sc.plane_cand_u16[..n].chunks_mut(CHUNK_NODES))
             .collect();
-        let mut tasks: Vec<BatchU16Task<'_>> = Vec::with_capacity(num_chunks);
+        let mut tasks: Vec<BatchU16Task<'_, V>> = Vec::with_capacity(num_chunks);
         for p_chunk in state.phases.chunks(CHUNK_NODES) {
             let mut u_arr: [&mut [u16]; 8] = Default::default();
             for l in 0..count {
@@ -2478,22 +2770,26 @@ pub(crate) fn align_and_binarize_s3_f32_batch_ro(
                 out: u_arr,
             });
         }
-        let run_v2 = |task: &mut BatchU16Task<'_>| {
+        let run_v2 = |task: &mut BatchU16Task<'_, V>| {
             for (local_i, node) in task.phases.iter().enumerate() {
-                let mut a0 = [0.0_f32; 8];
-                let mut a1 = [0.0_f32; 8];
-                let mut a2 = [0.0_f32; 8];
-                let mut a3 = [0.0_f32; 8];
+                let mut a0 = V::LaneArray::default();
+                let mut a1 = V::LaneArray::default();
+                let mut a2 = V::LaneArray::default();
+                let mut a3 = V::LaneArray::default();
                 node[0].store_array(&mut a0);
                 node[1].store_array(&mut a1);
                 node[2].store_array(&mut a2);
                 node[3].store_array(&mut a3);
+                let s0 = a0.as_ref();
+                let s1 = a1.as_ref();
+                let s2 = a2.as_ref();
+                let s3 = a3.as_ref();
                 for l in 0..count {
                     let p = [
-                        f64::from(a0[l]),
-                        f64::from(a1[l]),
-                        f64::from(a2[l]),
-                        f64::from(a3[l]),
+                        f64::from(s0[l]),
+                        f64::from(s1[l]),
+                        f64::from(s2[l]),
+                        f64::from(s3[l]),
                     ];
                     let entry = encode_plane_entry(p, v1s[l], v2s[l]);
                     task.out[l][local_i] |= u16::from(entry) << 8;
@@ -2513,7 +2809,7 @@ pub(crate) fn align_and_binarize_s3_f32_batch_ro(
             .take(count)
             .map(|sc| sc.k_flip[..n].chunks_mut(CHUNK_NODES))
             .collect();
-        let mut tasks: Vec<BatchU8Task<'_>> = Vec::with_capacity(num_chunks);
+        let mut tasks: Vec<BatchU8Task<'_, V>> = Vec::with_capacity(num_chunks);
         for p_chunk in state.phases.chunks(CHUNK_NODES) {
             let mut k_arr: [&mut [u8]; 8] = Default::default();
             for l in 0..count {
@@ -2524,22 +2820,26 @@ pub(crate) fn align_and_binarize_s3_f32_batch_ro(
                 out: k_arr,
             });
         }
-        let run_v2 = |task: &mut BatchU8Task<'_>| {
+        let run_v2 = |task: &mut BatchU8Task<'_, V>| {
             for (local_i, node) in task.phases.iter().enumerate() {
-                let mut a0 = [0.0_f32; 8];
-                let mut a1 = [0.0_f32; 8];
-                let mut a2 = [0.0_f32; 8];
-                let mut a3 = [0.0_f32; 8];
+                let mut a0 = V::LaneArray::default();
+                let mut a1 = V::LaneArray::default();
+                let mut a2 = V::LaneArray::default();
+                let mut a3 = V::LaneArray::default();
                 node[0].store_array(&mut a0);
                 node[1].store_array(&mut a1);
                 node[2].store_array(&mut a2);
                 node[3].store_array(&mut a3);
+                let s0 = a0.as_ref();
+                let s1 = a1.as_ref();
+                let s2 = a2.as_ref();
+                let s3 = a3.as_ref();
                 for l in 0..count {
                     let p = [
-                        f64::from(a0[l]),
-                        f64::from(a1[l]),
-                        f64::from(a2[l]),
-                        f64::from(a3[l]),
+                        f64::from(s0[l]),
+                        f64::from(s1[l]),
+                        f64::from(s2[l]),
+                        f64::from(s3[l]),
                     ];
                     task.out[l][local_i] = encode_plane_entry(p, v1s[l], v2s[l]);
                 }
@@ -2592,7 +2892,7 @@ pub(crate) fn align_and_binarize_s3_f32_batch_ro(
                 sc.tmp_bits[..num_words].chunks_mut(CHUNK_WORDS)
             })
             .collect();
-        let mut tasks: Vec<BatchBitsTask<'_>> = Vec::with_capacity(num_chunks);
+        let mut tasks: Vec<BatchBitsTask<'_, V>> = Vec::with_capacity(num_chunks);
         for p_chunk in state.phases.chunks(CHUNK_NODES) {
             let mut t_arr: [&mut [u64]; 8] = Default::default();
             for (l, iter) in tmp_iters.iter_mut().enumerate() {
@@ -2603,7 +2903,7 @@ pub(crate) fn align_and_binarize_s3_f32_batch_ro(
                 bits: t_arr,
             });
         }
-        let run_v3 = |task: &mut BatchBitsTask<'_>| {
+        let run_v3 = |task: &mut BatchBitsTask<'_, V>| {
             let chunk_nodes = task.phases.len();
             let chunk_words = task.bits[0].len();
             for w in 0..chunk_words {
@@ -2611,20 +2911,24 @@ pub(crate) fn align_and_binarize_s3_f32_batch_ro(
                 let end = (base + 64).min(chunk_nodes);
                 let mut words = [0u64; 8];
                 for (bit_pos, node) in task.phases[base..end].iter().enumerate() {
-                    let mut a0 = [0.0_f32; 8];
-                    let mut a1 = [0.0_f32; 8];
-                    let mut a2 = [0.0_f32; 8];
-                    let mut a3 = [0.0_f32; 8];
+                    let mut a0 = V::LaneArray::default();
+                    let mut a1 = V::LaneArray::default();
+                    let mut a2 = V::LaneArray::default();
+                    let mut a3 = V::LaneArray::default();
                     node[0].store_array(&mut a0);
                     node[1].store_array(&mut a1);
                     node[2].store_array(&mut a2);
                     node[3].store_array(&mut a3);
+                    let s0 = a0.as_ref();
+                    let s1 = a1.as_ref();
+                    let s2 = a2.as_ref();
+                    let s3 = a3.as_ref();
                     for (l, en_opt) in eval_ns.iter().take(count).enumerate() {
                         if let Some(en) = en_opt {
-                            let dot = f64::from(a0[l]) * en[0]
-                                + f64::from(a1[l]) * en[1]
-                                + f64::from(a2[l]) * en[2]
-                                + f64::from(a3[l]) * en[3];
+                            let dot = f64::from(s0[l]) * en[0]
+                                + f64::from(s1[l]) * en[1]
+                                + f64::from(s2[l]) * en[2]
+                                + f64::from(s3[l]) * en[3];
                             if dot >= 0.0 {
                                 words[l] |= 1u64 << bit_pos;
                             }
@@ -2699,7 +3003,7 @@ pub(crate) fn align_and_binarize_s3_f32_batch_ro(
                 rand_refs[l] = &sc.rand_normals[offset..offset + chunk_len];
                 cand_iters.push(sc.cand_u64[..n].chunks_mut(CHUNK_NODES));
             }
-            let mut tasks: Vec<BatchU64Task<'_>> = Vec::with_capacity(num_chunks);
+            let mut tasks: Vec<BatchU64Task<'_, V>> = Vec::with_capacity(num_chunks);
             for p_chunk in state.phases.chunks(CHUNK_NODES) {
                 let mut c_arr: [&mut [u64]; 8] = Default::default();
                 for l in 0..count {
@@ -2710,21 +3014,25 @@ pub(crate) fn align_and_binarize_s3_f32_batch_ro(
                     out: c_arr,
                 });
             }
-            let run_tail = |task: &mut BatchU64Task<'_>| {
+            let run_tail = |task: &mut BatchU64Task<'_, V>| {
                 for (local_i, node) in task.phases.iter().enumerate() {
-                    let mut a0 = [0.0_f32; 8];
-                    let mut a1 = [0.0_f32; 8];
-                    let mut a2 = [0.0_f32; 8];
-                    let mut a3 = [0.0_f32; 8];
+                    let mut a0 = V::LaneArray::default();
+                    let mut a1 = V::LaneArray::default();
+                    let mut a2 = V::LaneArray::default();
+                    let mut a3 = V::LaneArray::default();
                     node[0].store_array(&mut a0);
                     node[1].store_array(&mut a1);
                     node[2].store_array(&mut a2);
                     node[3].store_array(&mut a3);
+                    let s0 = a0.as_ref();
+                    let s1 = a1.as_ref();
+                    let s2 = a2.as_ref();
+                    let s3 = a3.as_ref();
                     for l in 0..count {
-                        let v0 = f64::from(a0[l]);
-                        let v1 = f64::from(a1[l]);
-                        let v2 = f64::from(a2[l]);
-                        let v3 = f64::from(a3[l]);
+                        let v0 = f64::from(s0[l]);
+                        let v1 = f64::from(s1[l]);
+                        let v2 = f64::from(s2[l]);
+                        let v3 = f64::from(s3[l]);
                         let mut mask = 0u64;
                         for (k, nr) in rand_refs[l].iter().enumerate() {
                             let dot = v0 * nr[0] + v1 * nr[1] + v2 * nr[2] + v3 * nr[3];
@@ -2808,7 +3116,7 @@ pub(crate) fn align_and_binarize_s3_f32_batch_ro(
             .iter_mut()
             .map(|rep| rep.bits[..num_words].chunks_mut(CHUNK_WORDS))
             .collect();
-        let mut tasks: Vec<BatchBitsTask<'_>> = Vec::with_capacity(num_chunks);
+        let mut tasks: Vec<BatchBitsTask<'_, V>> = Vec::with_capacity(num_chunks);
         for p_chunk in state.phases.chunks(CHUNK_NODES) {
             let mut b_arr: [&mut [u64]; 8] = Default::default();
             for (l, iter) in bits_iters.iter_mut().enumerate() {
@@ -2819,7 +3127,7 @@ pub(crate) fn align_and_binarize_s3_f32_batch_ro(
                 bits: b_arr,
             });
         }
-        let run_v4 = |task: &mut BatchBitsTask<'_>| {
+        let run_v4 = |task: &mut BatchBitsTask<'_, V>| {
             let chunk_nodes = task.phases.len();
             let chunk_words = task.bits[0].len();
             for w in 0..chunk_words {
@@ -2827,26 +3135,30 @@ pub(crate) fn align_and_binarize_s3_f32_batch_ro(
                 let end = (base + 64).min(chunk_nodes);
                 let mut words = [0u64; 8];
                 for (bit_pos, node) in task.phases[base..end].iter().enumerate() {
-                    let mut a0 = [0.0_f32; 8];
-                    let mut a1 = [0.0_f32; 8];
-                    let mut a2 = [0.0_f32; 8];
-                    let mut a3 = [0.0_f32; 8];
+                    let mut a0 = V::LaneArray::default();
+                    let mut a1 = V::LaneArray::default();
+                    let mut a2 = V::LaneArray::default();
+                    let mut a3 = V::LaneArray::default();
                     node[0].store_array(&mut a0);
                     node[1].store_array(&mut a1);
                     node[2].store_array(&mut a2);
                     node[3].store_array(&mut a3);
+                    let s0 = a0.as_ref();
+                    let s1 = a1.as_ref();
+                    let s2 = a2.as_ref();
+                    let s3 = a3.as_ref();
                     for (l, op_opt) in ops.iter().take(count).enumerate() {
                         match op_opt {
                             Some(HouseholderOp::Negate) => {
-                                if -f64::from(a0[l]) >= 0.0 {
+                                if -f64::from(s0[l]) >= 0.0 {
                                     words[l] |= 1u64 << bit_pos;
                                 }
                             }
                             Some(HouseholderOp::Reflect { w: hw, inv_half_w2 }) => {
-                                let v0 = f64::from(a0[l]);
-                                let v1 = f64::from(a1[l]);
-                                let v2 = f64::from(a2[l]);
-                                let v3 = f64::from(a3[l]);
+                                let v0 = f64::from(s0[l]);
+                                let v1 = f64::from(s1[l]);
+                                let v2 = f64::from(s2[l]);
+                                let v3 = f64::from(s3[l]);
                                 let dot =
                                     hw[0] * v0 + hw[1] * v1 + hw[2] * v2 + hw[3] * v3;
                                 let r0 = v0 - (dot * inv_half_w2) * hw[0];
@@ -3788,6 +4100,8 @@ pub struct S3StateF32<V: VecF32> {
     sweep_idx: usize,
 }
 
+pub type S3StateF32W1 = S3StateF32<F32x1>;
+pub type S3StateF32W2 = S3StateF32<F32x2>;
 pub type S3StateF32W4 = S3StateF32<F32x4>;
 pub type S3StateF32W8 = S3StateF32<F32x8>;
 
@@ -4487,6 +4801,156 @@ struct S3FastLoopOutput {
     rgcx_s: f64,
 }
 
+pub(crate) fn s3_f32_max_batch_width(replicas: usize) -> usize {
+    if replicas >= 8 {
+        8
+    } else if replicas >= 4 {
+        4
+    } else if replicas >= 2 {
+        2
+    } else {
+        replicas
+    }
+}
+
+fn decompose_s3_f32_batches(replicas: usize) -> Vec<(usize, usize)> {
+    let mut specs = Vec::new();
+    let mut start = 0usize;
+    let n8 = replicas / 8;
+    for _ in 0..n8 {
+        specs.push((start, 8));
+        start += 8;
+    }
+    let rem = replicas & 7;
+    if (rem & 4) != 0 {
+        specs.push((start, 4));
+        start += 4;
+    }
+    if (rem & 2) != 0 {
+        specs.push((start, 2));
+        start += 2;
+    }
+    if (rem & 1) != 0 {
+        specs.push((start, 1));
+    }
+    specs
+}
+
+enum S3F32Batch {
+    W1(S3StateF32W1),
+    W2(S3StateF32W2),
+    W4(S3StateF32W4),
+    W8(S3StateF32W8),
+}
+
+impl S3F32Batch {
+    fn new_with_width(width: usize, num_nodes: usize, seeds: &[u64]) -> Self {
+        match width {
+            1 => Self::W1(S3StateF32W1::new(num_nodes, seeds)),
+            2 => Self::W2(S3StateF32W2::new(num_nodes, seeds)),
+            4 => Self::W4(S3StateF32W4::new(num_nodes, seeds)),
+            8 => Self::W8(S3StateF32W8::new(num_nodes, seeds)),
+            _ => unreachable!("unsupported S3-f32 batch width {}", width),
+        }
+    }
+
+    fn step_sweeps(
+        &mut self,
+        graph: &Graph,
+        coloring: Option<&VertexColoring>,
+        s3_graph: &S3ColorGraph,
+        step_len: usize,
+        alpha_rad: f64,
+        mode: S3RetractionMode,
+    ) {
+        match (self, coloring) {
+            (Self::W1(b), Some(vc)) => {
+                b.step_sweeps_with_mode_and_graph(s3_graph, graph, vc, step_len, alpha_rad, mode)
+            }
+            (Self::W2(b), Some(vc)) => {
+                b.step_sweeps_with_mode_and_graph(s3_graph, graph, vc, step_len, alpha_rad, mode)
+            }
+            (Self::W4(b), Some(vc)) => {
+                b.step_sweeps_with_mode_and_graph(s3_graph, graph, vc, step_len, alpha_rad, mode)
+            }
+            (Self::W8(b), Some(vc)) => {
+                b.step_sweeps_with_mode_and_graph(s3_graph, graph, vc, step_len, alpha_rad, mode)
+            }
+            (Self::W1(b), None) => b.step_sweeps_with_mode(s3_graph, step_len, alpha_rad, mode),
+            (Self::W2(b), None) => b.step_sweeps_with_mode(s3_graph, step_len, alpha_rad, mode),
+            (Self::W4(b), None) => b.step_sweeps_with_mode(s3_graph, step_len, alpha_rad, mode),
+            (Self::W8(b), None) => b.step_sweeps_with_mode(s3_graph, step_len, alpha_rad, mode),
+        }
+    }
+
+    fn align_ro(
+        &self,
+        graph: &Graph,
+        rep_chunk: &mut [RgcxReplica<()>],
+        seeds: &[u64],
+        num_random_cuts: usize,
+        scratches: &mut [S3AlignScratch],
+        parallel: bool,
+    ) {
+        match self {
+            Self::W1(b) => align_and_binarize_s3_f32_batch_ro(
+                graph,
+                b,
+                rep_chunk,
+                seeds,
+                num_random_cuts,
+                scratches,
+                parallel,
+            ),
+            Self::W2(b) => align_and_binarize_s3_f32_batch_ro(
+                graph,
+                b,
+                rep_chunk,
+                seeds,
+                num_random_cuts,
+                scratches,
+                parallel,
+            ),
+            Self::W4(b) => align_and_binarize_s3_f32_batch_ro(
+                graph,
+                b,
+                rep_chunk,
+                seeds,
+                num_random_cuts,
+                scratches,
+                parallel,
+            ),
+            Self::W8(b) => align_and_binarize_s3_f32_batch_ro(
+                graph,
+                b,
+                rep_chunk,
+                seeds,
+                num_random_cuts,
+                scratches,
+                parallel,
+            ),
+        }
+    }
+
+    fn unpack_into_f32(&self, dst: &mut [&mut [[f32; 4]]]) {
+        match self {
+            Self::W1(b) => b.unpack_into_f32(dst),
+            Self::W2(b) => b.unpack_into_f32(dst),
+            Self::W4(b) => b.unpack_into_f32(dst),
+            Self::W8(b) => b.unpack_into_f32(dst),
+        }
+    }
+
+    fn pack_from_f32(&mut self, src: &[&[[f32; 4]]]) {
+        match self {
+            Self::W1(b) => b.pack_from_f32(src),
+            Self::W2(b) => b.pack_from_f32(src),
+            Self::W4(b) => b.pack_from_f32(src),
+            Self::W8(b) => b.pack_from_f32(src),
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_s3_f32_w8_loop(
     graph: &Graph,
@@ -4501,27 +4965,23 @@ fn run_s3_f32_w8_loop(
     let n = graph.num_nodes();
     let r = cfg.replicas;
     let alpha_rad = cfg.alpha_deg.to_radians();
-    let num_batches = r.div_ceil(8);
-    let make_batch = |b: usize| {
+    let batch_specs = decompose_s3_f32_batches(r);
+    let num_batches = batch_specs.len();
+    let make_batch = |&(start, width): &(usize, usize)| {
         let mut s = [0u64; 8];
-        for (l, slot) in s.iter_mut().enumerate() {
-            let rep_idx = (b * 8 + l).min(r - 1);
-            *slot = cfg.seed.wrapping_add(rep_idx as u64);
+        for (l, slot) in s.iter_mut().take(width).enumerate() {
+            *slot = cfg.seed.wrapping_add((start + l) as u64);
         }
-        S3StateF32W8::new(n, &s)
+        S3F32Batch::new_with_width(width, n, &s[..width])
     };
-    let mut batches: Vec<S3StateF32W8> = if parallel && num_batches > 1 {
-        (0..num_batches).into_par_iter().map(make_batch).collect()
+    let mut batches: Vec<S3F32Batch> = if parallel && num_batches > 1 {
+        batch_specs.par_iter().map(make_batch).collect()
     } else {
-        (0..num_batches).map(make_batch).collect()
+        batch_specs.iter().map(make_batch).collect()
     };
 
-    let step_batch = |b: &mut S3StateF32W8, step_len: usize| {
-        if let Some(vc) = coloring {
-            b.step_sweeps_with_mode_and_graph(s3_graph, graph, vc, step_len, alpha_rad, cfg.retraction);
-        } else {
-            b.step_sweeps_with_mode(s3_graph, step_len, alpha_rad, cfg.retraction);
-        }
+    let step_batch = |b: &mut S3F32Batch, step_len: usize| {
+        b.step_sweeps(graph, coloring, s3_graph, step_len, alpha_rad, cfg.retraction);
     };
 
     let mut best_cut_overall = i64::MIN;
@@ -4541,8 +5001,9 @@ fn run_s3_f32_w8_loop(
         let mut replicas: Vec<RgcxReplica<()>> = (0..r)
             .map(|_| RgcxReplica::new(vec![0u64; graph.num_words()], i64::MIN, ()))
             .collect();
+        let max_w = s3_f32_max_batch_width(r);
         let mut batch_scratches: Vec<S3AlignScratch> =
-            (0..r.min(8)).map(|_| S3AlignScratch::default()).collect();
+            (0..max_w).map(|_| S3AlignScratch::default()).collect();
 
         while sweep < cfg.sweeps {
             let step_len = if first_chunk {
@@ -4566,21 +5027,17 @@ fn run_s3_f32_w8_loop(
             dynamics_s += t0.elapsed().as_secs_f64();
 
             let t1 = Instant::now();
-            for (b_idx, (batch, rep_chunk)) in
-                batches.iter().zip(replicas.chunks_mut(8)).enumerate()
-            {
-                let count = rep_chunk.len();
+            for (batch, &(start, width)) in batches.iter().zip(batch_specs.iter()) {
                 let mut seeds = [0u64; 8];
-                for (l, slot) in seeds.iter_mut().take(count).enumerate() {
-                    *slot = derive_s3_fast_align_seed(cfg.seed, pass_idx, b_idx * 8 + l);
+                for (l, slot) in seeds.iter_mut().take(width).enumerate() {
+                    *slot = derive_s3_fast_align_seed(cfg.seed, pass_idx, start + l);
                 }
-                align_and_binarize_s3_f32_batch_ro(
+                batch.align_ro(
                     graph,
-                    batch,
-                    rep_chunk,
-                    &seeds[..count],
+                    &mut replicas[start..start + width],
+                    &seeds[..width],
                     s3_rc,
-                    &mut batch_scratches[..count],
+                    &mut batch_scratches[..width],
                     parallel,
                 );
             }
@@ -4667,23 +5124,33 @@ fn run_s3_f32_w8_loop(
         dynamics_s += t0.elapsed().as_secs_f64();
 
         let t1 = Instant::now();
-        let unpack_batch =
-            |(batch, rep_chunk): (&S3StateF32W8, &mut [RgcxReplica<S3ReplicaF32>])| {
-                let mut dst: [&mut [[f32; 4]]; 8] = Default::default();
-                let count = rep_chunk.len();
-                for (slot, rep) in dst.iter_mut().zip(rep_chunk.iter_mut()) {
-                    *slot = rep.cont.0.as_mut_slice();
+        {
+            let mut rem = replicas.as_mut_slice();
+            let mut rep_slices: Vec<&mut [RgcxReplica<S3ReplicaF32>]> =
+                Vec::with_capacity(num_batches);
+            for &(_, width) in &batch_specs {
+                let (head, tail) = rem.split_at_mut(width);
+                rep_slices.push(head);
+                rem = tail;
+            }
+            let unpack_batch =
+                |(batch, rep_chunk): (&S3F32Batch, &mut &mut [RgcxReplica<S3ReplicaF32>])| {
+                    let mut dst: [&mut [[f32; 4]]; 8] = Default::default();
+                    let count = rep_chunk.len();
+                    for (slot, rep) in dst.iter_mut().zip(rep_chunk.iter_mut()) {
+                        *slot = rep.cont.0.as_mut_slice();
+                    }
+                    batch.unpack_into_f32(&mut dst[..count]);
+                };
+            if parallel && batches.len() > 1 {
+                batches
+                    .par_iter()
+                    .zip(rep_slices.par_iter_mut())
+                    .for_each(unpack_batch);
+            } else {
+                for pair in batches.iter().zip(rep_slices.iter_mut()) {
+                    unpack_batch(pair);
                 }
-                batch.unpack_into_f32(&mut dst[..count]);
-            };
-        if parallel && batches.len() > 1 {
-            batches
-                .par_iter()
-                .zip(replicas.par_chunks_mut(8))
-                .for_each(unpack_batch);
-        } else {
-            for pair in batches.iter().zip(replicas.chunks_mut(8)) {
-                unpack_batch(pair);
             }
         }
 
@@ -4738,28 +5205,38 @@ fn run_s3_f32_w8_loop(
 
         if sweep < cfg.sweeps && cur_pass.exchanged_clusters > 0 {
             let t3 = Instant::now();
-            let pack_batch =
-                |((b, batch), rep_chunk): ((usize, &mut S3StateF32W8), &[RgcxReplica<S3ReplicaF32>])| {
-                    let lo = b * 8;
-                    let count = rep_chunk.len();
-                    if !dirty[lo..lo + count].iter().any(|&d| d) {
-                        return;
-                    }
-                    let mut src: [&[[f32; 4]]; 8] = [&[]; 8];
-                    for (slot, rep) in src.iter_mut().zip(rep_chunk.iter()) {
-                        *slot = rep.cont.0.as_slice();
-                    }
-                    batch.pack_from_f32(&src[..count]);
-                };
+            let rep_slices: Vec<&[RgcxReplica<S3ReplicaF32>]> = batch_specs
+                .iter()
+                .map(|&(start, width)| &replicas[start..start + width])
+                .collect();
+            let pack_batch = |batch: &mut S3F32Batch,
+                              start: usize,
+                              width: usize,
+                              rep_chunk: &[RgcxReplica<S3ReplicaF32>]| {
+                if !dirty[start..start + width].iter().any(|&d| d) {
+                    return;
+                }
+                let mut src: [&[[f32; 4]]; 8] = [&[]; 8];
+                for (slot, rep) in src.iter_mut().zip(rep_chunk.iter()) {
+                    *slot = rep.cont.0.as_slice();
+                }
+                batch.pack_from_f32(&src[..width]);
+            };
             if parallel && batches.len() > 1 {
                 batches
                     .par_iter_mut()
-                    .enumerate()
-                    .zip(replicas.par_chunks(8))
-                    .for_each(pack_batch);
+                    .zip(batch_specs.par_iter())
+                    .zip(rep_slices.par_iter())
+                    .for_each(|((batch, &(start, width)), rep_chunk)| {
+                        pack_batch(batch, start, width, rep_chunk);
+                    });
             } else {
-                for pair in batches.iter_mut().enumerate().zip(replicas.chunks(8)) {
-                    pack_batch(pair);
+                for ((batch, &(start, width)), rep_chunk) in batches
+                    .iter_mut()
+                    .zip(batch_specs.iter())
+                    .zip(rep_slices.iter())
+                {
+                    pack_batch(batch, start, width, rep_chunk);
                 }
             }
             align_s += t3.elapsed().as_secs_f64();
@@ -5610,6 +6087,208 @@ mod tests {
             assert_eq!(a.cut, b.cut);
             assert_eq!(a.bits, b.bits);
             assert_eq!(a.cut, g_multi.calculate_cut_bits(&a.bits));
+        }
+    }
+
+    #[test]
+    fn adaptive_s3_f32_matches_w8_reference_end_to_end_r1_to_15() {
+        let (n, edges) = generate_torus_edges(TorusDim::D2, 8, 44_901).unwrap();
+        let graph = Graph::from_edges(n, edges).unwrap();
+        let vc = VertexColoring::compute(&graph);
+        let s3_graph = S3ColorGraph::from_graph_ref(&graph, &vc);
+        let num_words = graph.num_words();
+
+        for no_rgcx in [true, false] {
+            for r in 1usize..=15usize {
+                let cfg = S3FastConfig {
+                    replicas: r,
+                    sweeps: 32,
+                    warmup_sweeps: 8,
+                    interval: 8,
+                    alpha_deg: 2.5,
+                    retraction: S3RetractionMode::Projective,
+                    no_rgcx,
+                    pair_schedule: PairSchedule::Butterfly2,
+                    s3_random_cuts: 4,
+                    seed: 44_950,
+                    cores: 1,
+                };
+                let adaptive =
+                    solve_s3_f32_w8_with_ref_and_target(&graph, &vc, &s3_graph, &cfg, None, false)
+                        .expect("adaptive s3 solve");
+
+                let alpha_rad = cfg.alpha_deg.to_radians();
+                let ref_specs: Vec<(usize, usize)> = if no_rgcx || r < 2 {
+                    let nb_w8 = r.div_ceil(8);
+                    (0..nb_w8)
+                        .map(|b| (b * 8, (r - b * 8).min(8)))
+                        .collect()
+                } else {
+                    decompose_s3_f32_batches(r)
+                };
+                let mut ref_batches: Vec<S3StateF32W8> = ref_specs
+                    .iter()
+                    .map(|&(start, width)| {
+                        let mut s = [0u64; 8];
+                        for (l, slot) in s.iter_mut().enumerate() {
+                            let rep_idx = start + l.min(width - 1);
+                            *slot = cfg.seed.wrapping_add(rep_idx as u64);
+                        }
+                        S3StateF32W8::new(n, &s)
+                    })
+                    .collect();
+
+                let mut best_cut = i64::MIN;
+                let mut best_bits = vec![0u64; num_words];
+                let mut ref_stats = RgcxPassStats::default();
+                let mut sweep = 0usize;
+                let mut first = true;
+                let mut pass_idx = 0usize;
+
+                let ref_cuts: Vec<i64> = if no_rgcx || r < 2 {
+                    let mut reps: Vec<RgcxReplica<()>> = (0..r)
+                        .map(|_| RgcxReplica::new(vec![0u64; num_words], i64::MIN, ()))
+                        .collect();
+                    let mut scratches: Vec<S3AlignScratch> =
+                        (0..r.min(8)).map(|_| S3AlignScratch::default()).collect();
+                    while sweep < cfg.sweeps {
+                        let step_len = if first {
+                            first = false;
+                            cfg.warmup_sweeps.max(cfg.interval).min(cfg.sweeps - sweep)
+                        } else {
+                            cfg.interval.min(cfg.sweeps - sweep)
+                        };
+                        sweep += step_len;
+                        for b in &mut ref_batches {
+                            b.step_sweeps_with_mode_and_graph(
+                                &s3_graph,
+                                &graph,
+                                &vc,
+                                step_len,
+                                alpha_rad,
+                                cfg.retraction,
+                            );
+                        }
+                        for (b_idx, (batch, chunk)) in
+                            ref_batches.iter().zip(reps.chunks_mut(8)).enumerate()
+                        {
+                            let count = chunk.len();
+                            let mut seeds = [0u64; 8];
+                            for (l, slot) in seeds.iter_mut().take(count).enumerate() {
+                                *slot = derive_s3_fast_align_seed(cfg.seed, pass_idx, b_idx * 8 + l);
+                            }
+                            align_and_binarize_s3_f32_batch_ro(
+                                &graph,
+                                batch,
+                                chunk,
+                                &seeds[..count],
+                                cfg.s3_random_cuts,
+                                &mut scratches[..count],
+                                false,
+                            );
+                        }
+                        for rep in &reps {
+                            if rep.cut > best_cut {
+                                best_cut = rep.cut;
+                                best_bits.clone_from(&rep.bits);
+                            }
+                        }
+                        pass_idx += 1;
+                    }
+                    reps.iter().map(|rep| rep.cut).collect()
+                } else {
+                    let mut reps: Vec<RgcxReplica<S3ReplicaF32>> = (0..r)
+                        .map(|_| {
+                            RgcxReplica::new(
+                                vec![0u64; num_words],
+                                i64::MIN,
+                                S3ReplicaF32(vec![[0.0_f32; 4]; n]),
+                            )
+                        })
+                        .collect();
+                    let mut engine = RgcxEngine::<S3ReplicaF32>::new(&graph, r, false);
+                    let mut scratch = S3AlignScratch::default();
+                    while sweep < cfg.sweeps {
+                        let step_len = if first {
+                            first = false;
+                            cfg.warmup_sweeps.max(cfg.interval).min(cfg.sweeps - sweep)
+                        } else {
+                            cfg.interval.min(cfg.sweeps - sweep)
+                        };
+                        sweep += step_len;
+                        for b in &mut ref_batches {
+                            b.step_sweeps_with_mode_and_graph(
+                                &s3_graph,
+                                &graph,
+                                &vc,
+                                step_len,
+                                alpha_rad,
+                                cfg.retraction,
+                            );
+                        }
+                        for (batch, &(start, count)) in ref_batches.iter().zip(ref_specs.iter()) {
+                            let chunk = &mut reps[start..start + count];
+                            let mut dst: [&mut [[f32; 4]]; 8] = Default::default();
+                            for (slot, rep) in dst.iter_mut().zip(chunk.iter_mut()) {
+                                *slot = rep.cont.0.as_mut_slice();
+                            }
+                            batch.unpack_into_f32(&mut dst[..count]);
+                        }
+                        for (rep_idx, rep) in reps.iter_mut().enumerate() {
+                            let mut rng = ChaCha8Rng::seed_from_u64(derive_s3_fast_align_seed(
+                                cfg.seed, pass_idx, rep_idx,
+                            ));
+                            align_and_binarize_s3_emergent_plane_f32(
+                                &graph,
+                                rep,
+                                cfg.s3_random_cuts,
+                                &mut rng,
+                                &mut scratch,
+                            );
+                        }
+                        for rep in &reps {
+                            if rep.cut > best_cut {
+                                best_cut = rep.cut;
+                                best_bits.clone_from(&rep.bits);
+                            }
+                        }
+                        let (cur_pass, dirty) =
+                            engine.run_pass(&graph, &mut reps, false, cfg.pair_schedule);
+                        ref_stats.accumulate(cur_pass);
+                        for rep in &reps {
+                            if rep.cut > best_cut {
+                                best_cut = rep.cut;
+                                best_bits.clone_from(&rep.bits);
+                            }
+                        }
+                        if sweep < cfg.sweeps && cur_pass.exchanged_clusters > 0 {
+                            for (batch, &(lo, count)) in ref_batches.iter_mut().zip(ref_specs.iter())
+                            {
+                                let chunk = &reps[lo..lo + count];
+                                if !dirty[lo..lo + count].iter().any(|&d| d) {
+                                    continue;
+                                }
+                                let mut src: [&[[f32; 4]]; 8] = [&[]; 8];
+                                for (slot, rep) in src.iter_mut().zip(chunk.iter()) {
+                                    *slot = rep.cont.0.as_slice();
+                                }
+                                batch.pack_from_f32(&src[..count]);
+                            }
+                        }
+                        pass_idx += 1;
+                    }
+                    reps.iter().map(|rep| rep.cut).collect()
+                };
+
+                assert_eq!(
+                    adaptive.best_cut, best_cut,
+                    "S3 W8 parity best_cut no_rgcx={} r={}",
+                    no_rgcx, r
+                );
+                assert_eq!(adaptive.cuts, ref_cuts);
+                assert_eq!(adaptive.best_bits, best_bits);
+                assert_eq!(adaptive.pass_stats, ref_stats);
+            }
         }
     }
 }
