@@ -210,7 +210,7 @@ pub struct PreparedSolver {
     pub graph: Graph,
     pub coloring: VertexColoring,
     pub profile: GraphProfile,
-    pub new_to_old: Option<Vec<usize>>,
+    pub new_to_old: Option<Vec<u32>>,
     pub s1_graph: Option<S1ColorGraph>,
     pub s3_graph: Option<S3ColorGraph>,
     pub msc_graph: Option<MscBipartiteGraph>,
@@ -254,8 +254,9 @@ impl PreparedSolver {
             let (maybe_reordered, map) =
                 graph.into_reordered_color_contiguous_rcm_guarded(&coloring);
             if let Some(map) = map {
+                let reordered_coloring =
+                    coloring.to_rcm_contiguous_ranges(maybe_reordered.graph_id());
                 drop(coloring);
-                let reordered_coloring = VertexColoring::compute(&maybe_reordered);
                 (maybe_reordered, reordered_coloring, Some(map))
             } else {
                 (maybe_reordered, coloring, None)
@@ -263,6 +264,7 @@ impl PreparedSolver {
         } else {
             (graph, coloring, None)
         };
+        let coloring = coloring.into_compact_if_contiguous();
 
         let s1_graph = if kernel == KernelKind::S1 {
             Some(S1ColorGraph::from_graph_ref(&graph, &coloring))
@@ -334,11 +336,11 @@ impl PreparedSolver {
     pub fn borrows_graph_coloring(&self) -> bool {
         self.s1_graph
             .as_ref()
-            .is_some_and(S1ColorGraph::is_borrowed_csr)
+            .is_some_and(S1ColorGraph::is_borrowed)
             || self
                 .s3_graph
                 .as_ref()
-                .is_some_and(S3ColorGraph::is_borrowed_csr)
+                .is_some_and(S3ColorGraph::is_borrowed)
             || self
                 .general_metro_graph
                 .as_ref()

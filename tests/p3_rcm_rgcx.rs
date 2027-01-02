@@ -62,13 +62,14 @@ fn verify_contiguous_color_ranges(graph: &Graph, vc: &VertexColoring) {
     }
 }
 
-fn verify_bijection(new_to_old: &[usize], n: usize) {
+fn verify_bijection(new_to_old: &[u32], n: usize) {
     assert_eq!(new_to_old.len(), n);
     let mut seen = vec![false; n];
     for &old_u in new_to_old {
-        assert!(old_u < n);
-        assert!(!seen[old_u]);
-        seen[old_u] = true;
+        let idx = old_u as usize;
+        assert!(idx < n);
+        assert!(!seen[idx]);
+        seen[idx] = true;
     }
 }
 
@@ -233,12 +234,41 @@ fn rcm_guards_skip_tiny_and_already_contiguous_tight_graphs() {
     assert!(prep_off.new_to_old.is_none());
 
     let prep_on =
-        PreparedSolver::build_with_rcm(g_big, vc_big, prof_big, KernelKind::S1, None, true)
+        PreparedSolver::build_with_rcm(g_big.clone(), vc_big.clone(), prof_big.clone(), KernelKind::S1, None, true)
             .unwrap();
     assert!(prep_on.new_to_old.is_some());
+    assert!(prep_on.coloring.is_stored_contiguous());
+    assert!(prep_on.borrows_graph_coloring());
+    assert_eq!(prep_on.s1_graph.as_ref().unwrap().heap_bytes(), 0);
     assert!(prep_on.coloring.is_contiguous(n_big));
     assert!(prep_on.graph.is_color_contiguous_and_tight(&prep_on.coloring));
     assert!(!prep_on.graph.should_rcm_reorder(&prep_on.coloring));
+
+    let prep_s3 =
+        PreparedSolver::build_with_rcm(g_big, vc_big, prof_big, KernelKind::S3, None, true)
+            .unwrap();
+    assert!(prep_s3.new_to_old.is_some());
+    assert!(prep_s3.coloring.is_stored_contiguous());
+    assert!(prep_s3.borrows_graph_coloring());
+    assert_eq!(prep_s3.s3_graph.as_ref().unwrap().heap_bytes(), 0);
+
+    let g_odd_metro = build_general_sparse_graph(260, 77, true);
+    let vc_odd_metro = VertexColoring::compute(&g_odd_metro);
+    let prof_odd_metro = GraphProfile::analyze(&g_odd_metro, &vc_odd_metro);
+    let prep_metro = PreparedSolver::build_with_rcm(
+        g_odd_metro,
+        vc_odd_metro,
+        prof_odd_metro,
+        KernelKind::MetropolisMsc,
+        None,
+        true,
+    )
+    .unwrap();
+    assert!(prep_metro.general_metro_graph.is_some());
+    assert!(prep_metro.coloring.is_stored_contiguous());
+    assert!(prep_metro.borrows_graph_coloring());
+    assert!(prep_metro.coloring.is_contiguous(260));
+    assert!(prep_metro.coloring.heap_bytes() <= 64);
 }
 
 #[test]

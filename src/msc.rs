@@ -1,4 +1,4 @@
-use crate::graph::{Adjacency, Graph, VertexColoring, INDEX_MASK_U32, SIGN_BIT_U32};
+use crate::graph::{Adjacency, ColorClassRef, Graph, VertexColoring, INDEX_MASK_U32, SIGN_BIT_U32};
 use crate::rgcx::RgcxReplica;
 use rayon::prelude::*;
 use std::collections::VecDeque;
@@ -476,17 +476,16 @@ impl MscBipartiteGraph {
                     .to_string(),
             );
         }
-        let classes = coloring.colors();
-        if classes.len() != 2 {
+        if coloring.num_colors() != 2 {
             return Err(
                 "graph is non-bipartite; metropolis-msc requires a bipartite 4-regular +-1 graph"
                     .to_string(),
             );
         }
-        let even_nodes = &classes[0];
-        let odd_nodes = &classes[1];
-        let even_len = even_nodes.len();
-        let odd_len = odd_nodes.len();
+        let even_class = coloring.color_class(0);
+        let odd_class = coloring.color_class(1);
+        let even_len = even_class.len();
+        let odd_len = odd_class.len();
         if even_len.saturating_add(odd_len) != n
             || even_len > INDEX_MASK_U32 as usize
             || odd_len > INDEX_MASK_U32 as usize
@@ -497,27 +496,38 @@ impl MscBipartiteGraph {
         }
 
         let mut orig_to_sub = vec![u32::MAX; n];
+        let mut valid = true;
         let mut prev_u: Option<usize> = None;
-        for (local, &u_u32) in even_nodes.iter().enumerate() {
-            let u = u_u32 as usize;
-            if u >= n || prev_u.is_some_and(|p| u <= p) || orig_to_sub[u] != u32::MAX {
-                return Err(
-                    "invalid bipartite vertex coloring for metropolis-msc".to_string(),
-                );
+        let mut local = 0usize;
+        even_class.for_each_usize(|u| {
+            if !valid || u >= n || prev_u.is_some_and(|p| u <= p) || orig_to_sub[u] != u32::MAX {
+                valid = false;
+                return;
             }
             orig_to_sub[u] = local as u32;
             prev_u = Some(u);
+            local += 1;
+        });
+        if !valid {
+            return Err(
+                "invalid bipartite vertex coloring for metropolis-msc".to_string(),
+            );
         }
         prev_u = None;
-        for (local, &u_u32) in odd_nodes.iter().enumerate() {
-            let u = u_u32 as usize;
-            if u >= n || prev_u.is_some_and(|p| u <= p) || orig_to_sub[u] != u32::MAX {
-                return Err(
-                    "invalid bipartite vertex coloring for metropolis-msc".to_string(),
-                );
+        local = 0;
+        odd_class.for_each_usize(|u| {
+            if !valid || u >= n || prev_u.is_some_and(|p| u <= p) || orig_to_sub[u] != u32::MAX {
+                valid = false;
+                return;
             }
             orig_to_sub[u] = (local as u32) | SIGN_BIT_U32;
             prev_u = Some(u);
+            local += 1;
+        });
+        if !valid {
+            return Err(
+                "invalid bipartite vertex coloring for metropolis-msc".to_string(),
+            );
         }
 
         let storage = build_msc_storage(graph, &orig_to_sub, even_len, odd_len)?;
@@ -1893,6 +1903,59 @@ pub struct GeneralMetropolisGraph {
     storage: GeneralMetropolisStorage,
 }
 
+#[derive(Clone, Copy)]
+enum ColorSource<'a> {
+    Owned(&'a [Vec<u32>]),
+    Coloring(&'a VertexColoring),
+}
+
+impl<'a> ColorSource<'a> {
+    #[inline(always)]
+    fn num_colors(self) -> usize {
+        match self {
+            Self::Owned(classes) => classes.len(),
+            Self::Coloring(coloring) => coloring.num_colors(),
+        }
+    }
+
+    #[inline(always)]
+    fn color_class(self, c: usize) -> ColorClassRef<'a> {
+        match self {
+            Self::Owned(classes) => ColorClassRef::Slice(&classes[c]),
+            Self::Coloring(coloring) => coloring.color_class(c),
+        }
+    }
+
+    #[inline(always)]
+    fn assert_ranges_in_bounds(self, n: usize) {
+        if let Self::Coloring(coloring) = self {
+            for c in 0..coloring.num_colors() {
+                if let ColorClassRef::Range { start, len } = coloring.color_class(c) {
+                    assert!(u64::from(start) + u64::from(len) <= n as u64);
+                }
+            }
+        }
+    }
+}
+
+macro_rules! for_color_source_idx {
+    ($cls:expr, $i:ident, $body:block) => {
+        match $cls {
+            ColorClassRef::Range { start, len } => {
+                let s = start as usize;
+                let e = s + len as usize;
+                for $i in s..e $body
+            }
+            ColorClassRef::Slice(verts) => {
+                for &u_u32 in verts {
+                    let $i = u_u32 as usize;
+                    $body
+                }
+            }
+        }
+    };
+}
+
 impl GeneralMetropolisGraph {
     pub fn from_graph(graph: &Graph, coloring: &VertexColoring) -> Self {
         let n = graph.num_nodes();
@@ -1930,7 +1993,7 @@ impl GeneralMetropolisGraph {
             graph_id: graph.graph_id(),
             num_nodes: n,
             storage: GeneralMetropolisStorage::Owned {
-                colors: coloring.colors().to_vec(),
+                colors: coloring.colors_to_vec(),
                 offsets,
                 nbr_idx,
                 nbr_w,
@@ -2073,7 +2136,7 @@ impl GeneralMetropolisGraph {
     #[allow(clippy::too_many_arguments)]
     fn run_sweeps_csr(
         n: usize,
-        colors: &[Vec<u32>],
+        colors: ColorSource<'_>,
         offsets: &[u32],
         nbr_idx: &[u32],
         nbr_w: &[i32],
@@ -2098,12 +2161,12 @@ impl GeneralMetropolisGraph {
         let inv_temp = if temp > 0.0 { 1.0 / temp } else { 0.0 };
         const U53_SCALE: f64 = 1.0 / ((1u64 << 53) as f64);
         let mut delta_cut = 0i64;
+        colors.assert_ranges_in_bounds(n);
 
         unsafe {
             for _ in 0..num_sweeps {
-                for color_verts in colors {
-                    for &u_u32 in color_verts {
-                        let i = u_u32 as usize;
+                for c in 0..colors.num_colors() {
+                    for_color_source_idx!(colors.color_class(c), i, {
                         let word_idx = i >> 6;
                         let bit_shift = i & 63;
                         let si = (*bits.get_unchecked(word_idx) >> bit_shift) & 1;
@@ -2138,7 +2201,7 @@ impl GeneralMetropolisGraph {
                                 }
                             }
                         }
-                    }
+                    });
                 }
             }
         }
@@ -2148,7 +2211,7 @@ impl GeneralMetropolisGraph {
     #[allow(clippy::too_many_arguments)]
     fn run_sweeps_deg4(
         n: usize,
-        colors: &[Vec<u32>],
+        colors: ColorSource<'_>,
         adj4: &[[u32; 4]],
         bits: &mut [u64],
         h_eff: &mut [i64],
@@ -2166,12 +2229,12 @@ impl GeneralMetropolisGraph {
         let inv_temp = if temp > 0.0 { 1.0 / temp } else { 0.0 };
         const U53_SCALE: f64 = 1.0 / ((1u64 << 53) as f64);
         let mut delta_cut = 0i64;
+        colors.assert_ranges_in_bounds(n);
 
         unsafe {
             for _ in 0..num_sweeps {
-                for color_verts in colors {
-                    for &u_u32 in color_verts {
-                        let i = u_u32 as usize;
+                for c in 0..colors.num_colors() {
+                    for_color_source_idx!(colors.color_class(c), i, {
                         let word_idx = i >> 6;
                         let bit_shift = i & 63;
                         let si = (*bits.get_unchecked(word_idx) >> bit_shift) & 1;
@@ -2213,7 +2276,7 @@ impl GeneralMetropolisGraph {
                                 }
                             }
                         }
-                    }
+                    });
                 }
             }
         }
@@ -2223,7 +2286,7 @@ impl GeneralMetropolisGraph {
     #[allow(clippy::too_many_arguments)]
     fn quench_csr(
         n: usize,
-        colors: &[Vec<u32>],
+        colors: ColorSource<'_>,
         offsets: &[u32],
         nbr_idx: &[u32],
         nbr_w: &[i32],
@@ -2242,12 +2305,12 @@ impl GeneralMetropolisGraph {
         assert!(fields.is_empty() || fields.len() == n);
         let has_fields = !fields.is_empty();
         let mut delta_cut = 0i64;
+        colors.assert_ranges_in_bounds(n);
         unsafe {
             loop {
                 let mut flipped_any = false;
-                for color_verts in colors {
-                    for &u_u32 in color_verts {
-                        let i = u_u32 as usize;
+                for c in 0..colors.num_colors() {
+                    for_color_source_idx!(colors.color_class(c), i, {
                         let word_idx = i >> 6;
                         let bit_shift = i & 63;
                         let si = (*bits.get_unchecked(word_idx) >> bit_shift) & 1;
@@ -2274,7 +2337,7 @@ impl GeneralMetropolisGraph {
                             }
                             flipped_any = true;
                         }
-                    }
+                    });
                 }
                 if !flipped_any {
                     break;
@@ -2286,7 +2349,7 @@ impl GeneralMetropolisGraph {
 
     fn quench_deg4(
         n: usize,
-        colors: &[Vec<u32>],
+        colors: ColorSource<'_>,
         adj4: &[[u32; 4]],
         bits: &mut [u64],
         h_eff: &mut [i64],
@@ -2298,12 +2361,12 @@ impl GeneralMetropolisGraph {
         assert_eq!(h_eff.len(), n);
         assert!(bits.len() >= n.div_ceil(64));
         let mut delta_cut = 0i64;
+        colors.assert_ranges_in_bounds(n);
         unsafe {
             loop {
                 let mut flipped_any = false;
-                for color_verts in colors {
-                    for &u_u32 in color_verts {
-                        let i = u_u32 as usize;
+                for c in 0..colors.num_colors() {
+                    for_color_source_idx!(colors.color_class(c), i, {
                         let word_idx = i >> 6;
                         let bit_shift = i & 63;
                         let si = (*bits.get_unchecked(word_idx) >> bit_shift) & 1;
@@ -2337,7 +2400,7 @@ impl GeneralMetropolisGraph {
                             }
                             flipped_any = true;
                         }
-                    }
+                    });
                 }
                 if !flipped_any {
                     break;
@@ -2436,7 +2499,7 @@ impl GeneralMetropolisGraph {
                 fields,
             } => Self::run_sweeps_csr(
                 self.num_nodes,
-                colors,
+                ColorSource::Owned(colors),
                 offsets,
                 nbr_idx,
                 nbr_w,
@@ -2481,7 +2544,7 @@ impl GeneralMetropolisGraph {
                 fields,
             } => Self::run_sweeps_csr(
                 self.num_nodes,
-                colors,
+                ColorSource::Owned(colors),
                 offsets,
                 nbr_idx,
                 nbr_w,
@@ -2497,7 +2560,7 @@ impl GeneralMetropolisGraph {
                 match graph.adj() {
                     Adjacency::UnitDeg4(adj4) => Self::run_sweeps_deg4(
                         self.num_nodes,
-                        coloring.colors(),
+                        ColorSource::Coloring(coloring),
                         adj4,
                         bits,
                         h_eff,
@@ -2511,7 +2574,7 @@ impl GeneralMetropolisGraph {
                         nbr_w,
                     } => Self::run_sweeps_csr(
                         self.num_nodes,
-                        coloring.colors(),
+                        ColorSource::Coloring(coloring),
                         offsets,
                         nbr_idx,
                         nbr_w,
@@ -2586,7 +2649,7 @@ impl GeneralMetropolisGraph {
                         geometric_schedule_temp(t_init, t_final, start_sweep + k, total_sweeps);
                     delta_cut += Self::run_sweeps_csr(
                         self.num_nodes,
-                        colors,
+                        ColorSource::Owned(colors),
                         offsets,
                         nbr_idx,
                         nbr_w,
@@ -2614,7 +2677,7 @@ impl GeneralMetropolisGraph {
                             );
                             delta_cut += Self::run_sweeps_deg4(
                                 self.num_nodes,
-                                coloring.colors(),
+                                ColorSource::Coloring(coloring),
                                 adj4,
                                 bits,
                                 h_eff,
@@ -2639,7 +2702,7 @@ impl GeneralMetropolisGraph {
                             );
                             delta_cut += Self::run_sweeps_csr(
                                 self.num_nodes,
-                                coloring.colors(),
+                                ColorSource::Coloring(coloring),
                                 offsets,
                                 nbr_idx,
                                 nbr_w,
@@ -2668,7 +2731,7 @@ impl GeneralMetropolisGraph {
                 fields,
             } => Self::quench_csr(
                 self.num_nodes,
-                colors,
+                ColorSource::Owned(colors),
                 offsets,
                 nbr_idx,
                 nbr_w,
@@ -2706,7 +2769,7 @@ impl GeneralMetropolisGraph {
                 fields,
             } => Self::quench_csr(
                 self.num_nodes,
-                colors,
+                ColorSource::Owned(colors),
                 offsets,
                 nbr_idx,
                 nbr_w,
@@ -2717,16 +2780,20 @@ impl GeneralMetropolisGraph {
             GeneralMetropolisStorage::Borrowed => {
                 assert_eq!(graph.num_nodes(), self.num_nodes);
                 match graph.adj() {
-                    Adjacency::UnitDeg4(adj4) => {
-                        Self::quench_deg4(self.num_nodes, coloring.colors(), adj4, bits, h_eff)
-                    }
+                    Adjacency::UnitDeg4(adj4) => Self::quench_deg4(
+                        self.num_nodes,
+                        ColorSource::Coloring(coloring),
+                        adj4,
+                        bits,
+                        h_eff,
+                    ),
                     Adjacency::Csr {
                         offsets,
                         nbr_idx,
                         nbr_w,
                     } => Self::quench_csr(
                         self.num_nodes,
-                        coloring.colors(),
+                        ColorSource::Coloring(coloring),
                         offsets,
                         nbr_idx,
                         nbr_w,
@@ -3448,5 +3515,101 @@ mod tests {
                 assert_eq!(g.calculate_cut_bits(&unpacked), cuts_par[lane]);
             }
         }
+    }
+
+    #[test]
+    fn msc_and_general_metropolis_support_contiguous_ranges_without_materializing_colors() {
+        let (n, edges) = generate_torus_edges(TorusDim::D2, 16, 616).unwrap();
+        let g = Graph::from_edges(n, edges).unwrap();
+        let vc = VertexColoring::compute(&g);
+        let (g_rcm, _) = g.clone().into_reordered_color_contiguous_rcm_guarded(&vc);
+        let vc_idx = VertexColoring::compute(&g_rcm);
+        let vc_rng = vc.to_rcm_contiguous_ranges(g_rcm.graph_id());
+        assert!(vc_rng.is_stored_contiguous());
+        assert!(vc_rng.heap_bytes() <= 64);
+
+        let msc_idx = MscBipartiteGraph::try_from_graph_with_coloring(&g_rcm, &vc_idx).unwrap();
+        let msc_rng = MscBipartiteGraph::try_from_graph_with_coloring(&g_rcm, &vc_rng).unwrap();
+        assert_msc_graphs_identical(&msc_idx, &msc_rng);
+        assert!(vc_rng.heap_bytes() <= 64);
+
+        let mg_ref = GeneralMetropolisGraph::from_graph_ref(&g_rcm, &vc_rng);
+        let mg_owned = GeneralMetropolisGraph::from_graph(&g_rcm, &vc_idx);
+        let mut bits_a = vec![0xAAAA_5555_AAAA_5555u64; g_rcm.num_words()];
+        *bits_a.last_mut().unwrap() &= g_rcm.last_word_mask();
+        let mut bits_b = bits_a.clone();
+        let mut h_a = Vec::new();
+        let mut h_b = Vec::new();
+        mg_owned.init_local_fields(&bits_a, &mut h_a);
+        mg_ref.init_local_fields_with_graph(&g_rcm, &bits_b, &mut h_b);
+        let mut rng_a = FastXoshiro256Pp::seed_from_u64(42);
+        let mut rng_b = FastXoshiro256Pp::seed_from_u64(42);
+        let da = mg_owned.run_sweeps_with_fields(&mut bits_a, &mut h_a, &mut rng_a, 1.2, 8);
+        let db = mg_ref.run_sweeps_with_fields_and_graph(
+            &g_rcm,
+            &vc_rng,
+            &mut bits_b,
+            &mut h_b,
+            &mut rng_b,
+            1.2,
+            8,
+        );
+        assert_eq!(da, db);
+        assert_eq!(bits_a, bits_b);
+        assert_eq!(h_a, h_b);
+        let da2 =
+            mg_owned.run_sweeps_schedule_with_fields(&mut bits_a, &mut h_a, &mut rng_a, 2.0, 0.5, 0, 10, 4);
+        let db2 = mg_ref.run_sweeps_schedule_with_fields_and_graph(
+            &g_rcm,
+            &vc_rng,
+            &mut bits_b,
+            &mut h_b,
+            &mut rng_b,
+            2.0,
+            0.5,
+            0,
+            10,
+            4,
+        );
+        assert_eq!(da2, db2);
+        assert_eq!(bits_a, bits_b);
+        assert_eq!(h_a, h_b);
+        let qa = mg_owned.quench_with_fields(&mut bits_a, &mut h_a);
+        let qb = mg_ref.quench_with_fields_and_graph(&g_rcm, &vc_rng, &mut bits_b, &mut h_b);
+        assert_eq!(qa, qb);
+        assert_eq!(bits_a, bits_b);
+        assert_eq!(h_a, h_b);
+        assert!(vc_rng.heap_bytes() <= 64);
+
+        let (n_odd, e_odd) = generate_torus_edges(TorusDim::D2, 15, 717).unwrap();
+        let g_odd = Graph::from_edges(n_odd, e_odd).unwrap();
+        let vc_odd = VertexColoring::compute(&g_odd);
+        let (g_odd_rcm, _) = g_odd.into_reordered_color_contiguous_rcm_guarded(&vc_odd);
+        let vc_odd_rng = vc_odd.to_rcm_contiguous_ranges(g_odd_rcm.graph_id());
+        let mg_odd_ref = GeneralMetropolisGraph::from_graph_ref(&g_odd_rcm, &vc_odd_rng);
+        let mg_odd_owned = GeneralMetropolisGraph::from_graph(&g_odd_rcm, &vc_odd_rng);
+        let mut bo_a = vec![0x1234_5678_9ABC_DEF0u64; g_odd_rcm.num_words()];
+        *bo_a.last_mut().unwrap() &= g_odd_rcm.last_word_mask();
+        let mut bo_b = bo_a.clone();
+        let mut ho_a = Vec::new();
+        let mut ho_b = Vec::new();
+        mg_odd_owned.init_local_fields(&bo_a, &mut ho_a);
+        mg_odd_ref.init_local_fields_with_graph(&g_odd_rcm, &bo_b, &mut ho_b);
+        let mut ro_a = FastXoshiro256Pp::seed_from_u64(99);
+        let mut ro_b = FastXoshiro256Pp::seed_from_u64(99);
+        let d_oa = mg_odd_owned.run_sweeps_with_fields(&mut bo_a, &mut ho_a, &mut ro_a, 1.5, 6);
+        let d_ob = mg_odd_ref.run_sweeps_with_fields_and_graph(
+            &g_odd_rcm,
+            &vc_odd_rng,
+            &mut bo_b,
+            &mut ho_b,
+            &mut ro_b,
+            1.5,
+            6,
+        );
+        assert_eq!(d_oa, d_ob);
+        assert_eq!(bo_a, bo_b);
+        assert_eq!(ho_a, ho_b);
+        assert!(vc_odd_rng.heap_bytes() <= 64);
     }
 }
