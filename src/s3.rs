@@ -5408,50 +5408,54 @@ mod tests {
 
         st4.step_sweeps(&s3g, 8, 2.0_f64.to_radians());
 
+        let mut shared_scratches: Vec<S3AlignScratch> =
+            (0..4).map(|_| S3AlignScratch::default()).collect();
         for graph in [&g, &gf] {
-            for &rc in &[4usize, 8, 70] {
-                let mut ref_reps: Vec<RgcxReplica<S3ReplicaF64>> = (0..4)
-                    .map(|_| {
-                        RgcxReplica::new(
-                            vec![0u64; graph.num_words()],
-                            i64::MIN,
-                            S3ReplicaF64(vec![[0.0; 4]; n]),
-                        )
-                    })
-                    .collect();
-                {
-                    let mut dst: Vec<&mut [[f64; 4]]> = ref_reps
-                        .iter_mut()
-                        .map(|r| r.cont.0.as_mut_slice())
+            for &count in &[3usize, 4] {
+                for &rc in &[0usize, 4, 8, 70] {
+                    let mut ref_reps: Vec<RgcxReplica<S3ReplicaF64>> = (0..count)
+                        .map(|_| {
+                            RgcxReplica::new(
+                                vec![0u64; graph.num_words()],
+                                i64::MIN,
+                                S3ReplicaF64(vec![[0.0; 4]; n]),
+                            )
+                        })
                         .collect();
-                    st4.unpack_into(&mut dst);
-                }
-                let mut sc_ref = S3AlignScratch::default();
-                let seeds = [501u64, 502, 503, 504];
-                for (rep, &sd) in ref_reps.iter_mut().zip(seeds.iter()) {
-                    let mut rng = ChaCha8Rng::seed_from_u64(sd);
-                    align_and_binarize_s3_emergent_plane(graph, rep, rc, &mut rng, &mut sc_ref);
-                }
+                    {
+                        let mut dst: Vec<&mut [[f64; 4]]> = ref_reps
+                            .iter_mut()
+                            .map(|r| r.cont.0.as_mut_slice())
+                            .collect();
+                        st4.unpack_into(&mut dst);
+                    }
+                    let mut sc_ref = S3AlignScratch::default();
+                    let seeds = [501u64, 502, 503, 504];
+                    for (rep, &sd) in ref_reps.iter_mut().zip(seeds[..count].iter()) {
+                        let mut rng = ChaCha8Rng::seed_from_u64(sd);
+                        align_and_binarize_s3_emergent_plane(graph, rep, rc, &mut rng, &mut sc_ref);
+                    }
 
-                for &par in &[false, true] {
-                    let mut ro_reps: Vec<RgcxReplica<()>> = (0..4)
-                        .map(|_| RgcxReplica::new(vec![0u64; graph.num_words()], i64::MIN, ()))
-                        .collect();
-                    let mut scratches: Vec<S3AlignScratch> =
-                        (0..4).map(|_| S3AlignScratch::default()).collect();
-                    align_and_binarize_s3_f64_batch_ro(
-                        graph,
-                        &st4,
-                        &mut ro_reps,
-                        &seeds,
-                        rc,
-                        &mut scratches,
-                        par,
-                    );
-                    for (rr, rf) in ro_reps.iter().zip(ref_reps.iter()) {
-                        assert_eq!(rr.cut, rf.cut);
-                        assert_eq!(rr.bits, rf.bits);
-                        assert_eq!(rr.cut, graph.calculate_cut_bits(&rr.bits));
+                    for &par in &[false, true] {
+                        let mut ro_reps: Vec<RgcxReplica<()>> = (0..count)
+                            .map(|_| {
+                                RgcxReplica::new(vec![u64::MAX; graph.num_words()], i64::MIN, ())
+                            })
+                            .collect();
+                        align_and_binarize_s3_f64_batch_ro(
+                            graph,
+                            &st4,
+                            &mut ro_reps,
+                            &seeds[..count],
+                            rc,
+                            &mut shared_scratches[..count],
+                            par,
+                        );
+                        for (rr, rf) in ro_reps.iter().zip(ref_reps.iter()) {
+                            assert_eq!(rr.cut, rf.cut);
+                            assert_eq!(rr.bits, rf.bits);
+                            assert_eq!(rr.cut, graph.calculate_cut_bits(&rr.bits));
+                        }
                     }
                 }
             }
@@ -5460,47 +5464,115 @@ mod tests {
         let seeds2 = [71u64, 72];
         let mut st2 = S3StateF64::new(n, &seeds2);
         st2.step_sweeps(&s3g, 8, 2.0_f64.to_radians());
-        let mut ref_reps2: Vec<RgcxReplica<S3ReplicaF64>> = (0..2)
+        let mut shared_scratches2: Vec<S3AlignScratch> =
+            (0..2).map(|_| S3AlignScratch::default()).collect();
+        for &count in &[1usize, 2] {
+            for &rc in &[0usize, 8] {
+                let mut ref_reps2: Vec<RgcxReplica<S3ReplicaF64>> = (0..count)
+                    .map(|_| {
+                        RgcxReplica::new(
+                            vec![0u64; g.num_words()],
+                            i64::MIN,
+                            S3ReplicaF64(vec![[0.0; 4]; n]),
+                        )
+                    })
+                    .collect();
+                {
+                    let mut dst: Vec<&mut [[f64; 4]]> = ref_reps2
+                        .iter_mut()
+                        .map(|r| r.cont.0.as_mut_slice())
+                        .collect();
+                    st2.unpack_into(&mut dst);
+                }
+                let mut sc_ref2 = S3AlignScratch::default();
+                let align_seeds2 = [801u64, 802];
+                for (rep, &sd) in ref_reps2.iter_mut().zip(align_seeds2[..count].iter()) {
+                    let mut rng = ChaCha8Rng::seed_from_u64(sd);
+                    align_and_binarize_s3_emergent_plane(&g, rep, rc, &mut rng, &mut sc_ref2);
+                }
+                for &par in &[false, true] {
+                    let mut ro_reps2: Vec<RgcxReplica<()>> = (0..count)
+                        .map(|_| RgcxReplica::new(vec![u64::MAX; g.num_words()], i64::MIN, ()))
+                        .collect();
+                    align_and_binarize_s3_f64_batch_ro(
+                        &g,
+                        &st2,
+                        &mut ro_reps2,
+                        &align_seeds2[..count],
+                        rc,
+                        &mut shared_scratches2[..count],
+                        par,
+                    );
+                    for (rr, rf) in ro_reps2.iter().zip(ref_reps2.iter()) {
+                        assert_eq!(rr.cut, rf.cut);
+                        assert_eq!(rr.bits, rf.bits);
+                    }
+                }
+            }
+        }
+
+        let g_empty = Graph::from_edges_csr(0, vec![]).unwrap();
+        let st4_empty = S3StateF64W4::new(0, &[1, 2, 3, 4]);
+        let mut empty_reps: Vec<RgcxReplica<()>> = (0..3)
+            .map(|_| RgcxReplica::new(vec![u64::MAX; 1], i64::MIN, ()))
+            .collect();
+        align_and_binarize_s3_f64_batch_ro(
+            &g_empty,
+            &st4_empty,
+            &mut empty_reps,
+            &[11, 12, 13],
+            4,
+            &mut shared_scratches[..3],
+            false,
+        );
+        for rep in &empty_reps {
+            assert_eq!(rep.cut, 0);
+            assert_eq!(rep.bits, vec![0u64]);
+        }
+
+        let n_small = 17usize;
+        let e_small: Vec<(u32, u32, i32)> = (0..n_small)
+            .map(|i| (i as u32, ((i + 1) % n_small) as u32, if i % 2 == 0 { 1 } else { -1 }))
+            .collect();
+        let g_small = Graph::from_edges_csr(n_small, e_small).unwrap();
+        let st4_small = S3StateF64W4::new(n_small, &[21, 22, 23, 24]);
+        let mut ref_sm: Vec<RgcxReplica<S3ReplicaF64>> = (0..4)
             .map(|_| {
                 RgcxReplica::new(
-                    vec![0u64; g.num_words()],
+                    vec![0u64; g_small.num_words()],
                     i64::MIN,
-                    S3ReplicaF64(vec![[0.0; 4]; n]),
+                    S3ReplicaF64(vec![[0.0; 4]; n_small]),
                 )
             })
             .collect();
         {
-            let mut dst: Vec<&mut [[f64; 4]]> = ref_reps2
+            let mut dst: Vec<&mut [[f64; 4]]> = ref_sm
                 .iter_mut()
                 .map(|r| r.cont.0.as_mut_slice())
                 .collect();
-            st2.unpack_into(&mut dst);
+            st4_small.unpack_into(&mut dst);
         }
-        let mut sc_ref2 = S3AlignScratch::default();
-        let align_seeds2 = [801u64, 802];
-        for (rep, &sd) in ref_reps2.iter_mut().zip(align_seeds2.iter()) {
+        let sd_sm = [31u64, 32, 33, 34];
+        let mut sc_sm = S3AlignScratch::default();
+        for (rep, &sd) in ref_sm.iter_mut().zip(sd_sm.iter()) {
             let mut rng = ChaCha8Rng::seed_from_u64(sd);
-            align_and_binarize_s3_emergent_plane(&g, rep, 8, &mut rng, &mut sc_ref2);
+            align_and_binarize_s3_emergent_plane(&g_small, rep, 0, &mut rng, &mut sc_sm);
         }
-        for &par in &[false, true] {
-            let mut ro_reps2: Vec<RgcxReplica<()>> = (0..2)
-                .map(|_| RgcxReplica::new(vec![0u64; g.num_words()], i64::MIN, ()))
-                .collect();
-            let mut scratches2: Vec<S3AlignScratch> =
-                (0..2).map(|_| S3AlignScratch::default()).collect();
-            align_and_binarize_s3_f64_batch_ro(
-                &g,
-                &st2,
-                &mut ro_reps2,
-                &align_seeds2,
-                8,
-                &mut scratches2,
-                par,
-            );
-            for (rr, rf) in ro_reps2.iter().zip(ref_reps2.iter()) {
-                assert_eq!(rr.cut, rf.cut);
-                assert_eq!(rr.bits, rf.bits);
-            }
+        let mut ro_sm: Vec<RgcxReplica<()>> = (0..4)
+            .map(|_| RgcxReplica::new(vec![u64::MAX; g_small.num_words()], i64::MIN, ()))
+            .collect();
+        align_and_binarize_s3_f64_batch_ro(
+            &g_small,
+            &st4_small,
+            &mut ro_sm,
+            &sd_sm,
+            0,
+            &mut shared_scratches,
+            true,
+        );
+        for (rr, rf) in ro_sm.iter().zip(ref_sm.iter()) {
+            assert_eq!(rr.cut, rf.cut);
+            assert_eq!(rr.bits, rf.bits);
         }
 
         let (n_multi, e_multi) = generate_torus_edges(TorusDim::D2, 66, 23).unwrap();
@@ -5508,16 +5580,32 @@ mod tests {
         let g_multi = Graph::from_edges(n_multi, e_multi).unwrap();
         let st4_multi = S3StateF64W4::new(n_multi, &[1, 2, 3, 4]);
         let mut ro_seq: Vec<RgcxReplica<()>> = (0..4)
-            .map(|_| RgcxReplica::new(vec![0u64; g_multi.num_words()], i64::MIN, ()))
+            .map(|_| RgcxReplica::new(vec![u64::MAX; g_multi.num_words()], i64::MIN, ()))
             .collect();
         let mut ro_par: Vec<RgcxReplica<()>> = (0..4)
-            .map(|_| RgcxReplica::new(vec![0u64; g_multi.num_words()], i64::MIN, ()))
+            .map(|_| RgcxReplica::new(vec![u64::MAX; g_multi.num_words()], i64::MIN, ()))
             .collect();
         let mut sc_s: Vec<S3AlignScratch> = (0..4).map(|_| S3AlignScratch::default()).collect();
         let mut sc_p: Vec<S3AlignScratch> = (0..4).map(|_| S3AlignScratch::default()).collect();
         let sd4 = [901u64, 902, 903, 904];
-        align_and_binarize_s3_f64_batch_ro(&g_multi, &st4_multi, &mut ro_seq, &sd4, 10, &mut sc_s, false);
-        align_and_binarize_s3_f64_batch_ro(&g_multi, &st4_multi, &mut ro_par, &sd4, 10, &mut sc_p, true);
+        align_and_binarize_s3_f64_batch_ro(
+            &g_multi,
+            &st4_multi,
+            &mut ro_seq,
+            &sd4,
+            10,
+            &mut sc_s,
+            false,
+        );
+        align_and_binarize_s3_f64_batch_ro(
+            &g_multi,
+            &st4_multi,
+            &mut ro_par,
+            &sd4,
+            10,
+            &mut sc_p,
+            true,
+        );
         for (a, b) in ro_seq.iter().zip(ro_par.iter()) {
             assert_eq!(a.cut, b.cut);
             assert_eq!(a.bits, b.bits);

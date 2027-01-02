@@ -350,13 +350,7 @@ impl PreparedSolver {
                     r.div_ceil(8)
                 };
                 if cfg.no_rgcx || r < 2 {
-                    if cfg.warm_start_mwpm && self.torus_repair.is_some() {
-                        let rand_frac = cfg.warm_start_random_frac.clamp(0.0, 1.0);
-                        let n_warm = (((1.0 - rand_frac) * (r as f64)).round() as usize).min(r);
-                        nb.max(n_warm).max(1)
-                    } else {
-                        nb.max(1)
-                    }
+                    nb.max(1)
                 } else {
                     r
                 }
