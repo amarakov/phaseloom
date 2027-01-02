@@ -71,6 +71,7 @@ pub struct TrialResult {
     pub trial_idx: usize,
     pub seed: u64,
     pub best_cut: i64,
+    pub best_edge_cut: CutValue,
     pub best_bits: Vec<u64>,
     pub state_fingerprint: String,
     pub first_hit: Option<FirstHit>,
@@ -88,8 +89,8 @@ impl TrialResult {
     }
 
     #[inline]
-    pub fn pure_cut(&self, graph: &Graph) -> CutValue {
-        graph.evaluate_edge_cut_bits(&self.best_bits)
+    pub fn pure_cut(&self) -> CutValue {
+        self.best_edge_cut
     }
 
     #[inline]
@@ -976,6 +977,39 @@ impl PreparedSolver {
         }
     }
 
+    #[inline]
+    fn edge_cut_for_internal_bits(&self, objective: i64, internal_bits: &[u64]) -> CutValue {
+        self.graph
+            .cut_value_from_objective(GraphObjective(objective))
+            .unwrap_or_else(|| self.graph.evaluate_edge_cut_bits(internal_bits))
+    }
+
+    pub fn evaluate_old_bits_edge_cut(&self, old_bits: &[u64]) -> CutValue {
+        let num_words = self.graph.num_words();
+        assert!(
+            old_bits.len() >= num_words,
+            "old_bits length {} < required words {}",
+            old_bits.len(),
+            num_words
+        );
+        match &self.new_to_old {
+            Some(map) => {
+                let mut pair_cut = 0i64;
+                for &(u, v, w) in self.graph.edges() {
+                    let ou = map[u as usize] as usize;
+                    let ov = map[v as usize] as usize;
+                    let su = (old_bits[ou >> 6] >> (ou & 63)) & 1;
+                    let sv = (old_bits[ov >> 6] >> (ov & 63)) & 1;
+                    if su != sv {
+                        pair_cut += i64::from(w);
+                    }
+                }
+                CutValue(pair_cut)
+            }
+            None => self.graph.evaluate_edge_cut_bits(old_bits),
+        }
+    }
+
     pub fn into_unpermuted_old_bits(&self, mut internal_bits: Vec<u64>) -> Vec<u64> {
         let num_words = self.graph.num_words();
         let mask = self.graph.last_word_mask();
@@ -1497,6 +1531,7 @@ impl TrialProgress {
         if self.best_cut == i64::MIN {
             self.best_cut = prepared.graph.calculate_cut_bits(&self.best_bits);
         }
+        let best_edge_cut = prepared.edge_cut_for_internal_bits(self.best_cut, &self.best_bits);
         self.timing.total_s = self.t_run.elapsed().as_secs_f64();
         let best_bits_orig = prepared.into_unpermuted_old_bits(self.best_bits);
         let state_fingerprint = compute_state_fingerprint(self.best_cut, cuts, &best_bits_orig);
@@ -1504,6 +1539,7 @@ impl TrialProgress {
             trial_idx: self.trial_idx,
             seed: self.seed,
             best_cut: self.best_cut,
+            best_edge_cut,
             best_bits: best_bits_orig,
             state_fingerprint,
             first_hit: self.first_hit,
@@ -2540,6 +2576,8 @@ fn run_s3_f32_w8_trial(
         if best_cut_overall == i64::MIN {
             best_cut_overall = graph.calculate_cut_bits(&best_bits_overall);
         }
+        let best_edge_cut =
+            prepared.edge_cut_for_internal_bits(best_cut_overall, &best_bits_overall);
         timing.total_s = t_run.elapsed().as_secs_f64();
         let best_bits_orig = prepared.into_unpermuted_old_bits(best_bits_overall);
         let cuts: Vec<i64> = replicas.iter().map(|rep| rep.cut()).collect();
@@ -2549,6 +2587,7 @@ fn run_s3_f32_w8_trial(
             trial_idx,
             seed,
             best_cut: best_cut_overall,
+            best_edge_cut,
             best_bits: best_bits_orig,
             state_fingerprint: fingerprint,
             first_hit,
@@ -2793,6 +2832,7 @@ fn run_s3_f32_w8_trial(
     if best_cut_overall == i64::MIN {
         best_cut_overall = graph.calculate_cut_bits(&best_bits_overall);
     }
+    let best_edge_cut = prepared.edge_cut_for_internal_bits(best_cut_overall, &best_bits_overall);
     timing.total_s = t_run.elapsed().as_secs_f64();
     let best_bits_orig = prepared.into_unpermuted_old_bits(best_bits_overall);
     let cuts: Vec<i64> = replicas.iter().map(|rep| rep.cut()).collect();
@@ -2802,6 +2842,7 @@ fn run_s3_f32_w8_trial(
         trial_idx,
         seed,
         best_cut: best_cut_overall,
+        best_edge_cut,
         best_bits: best_bits_orig,
         state_fingerprint: fingerprint,
         first_hit,
@@ -3057,6 +3098,8 @@ fn run_s3_f64_trial(
         if best_cut_overall == i64::MIN {
             best_cut_overall = graph.calculate_cut_bits(&best_bits_overall);
         }
+        let best_edge_cut =
+            prepared.edge_cut_for_internal_bits(best_cut_overall, &best_bits_overall);
         timing.total_s = t_run.elapsed().as_secs_f64();
         let best_bits_orig = prepared.into_unpermuted_old_bits(best_bits_overall);
         let cuts: Vec<i64> = replicas.iter().map(|rep| rep.cut()).collect();
@@ -3066,6 +3109,7 @@ fn run_s3_f64_trial(
             trial_idx,
             seed,
             best_cut: best_cut_overall,
+            best_edge_cut,
             best_bits: best_bits_orig,
             state_fingerprint: fingerprint,
             first_hit,
@@ -3429,6 +3473,7 @@ fn run_s3_f64_trial(
     if best_cut_overall == i64::MIN {
         best_cut_overall = graph.calculate_cut_bits(&best_bits_overall);
     }
+    let best_edge_cut = prepared.edge_cut_for_internal_bits(best_cut_overall, &best_bits_overall);
     timing.total_s = t_run.elapsed().as_secs_f64();
     let best_bits_orig = prepared.into_unpermuted_old_bits(best_bits_overall);
     let cuts: Vec<i64> = replicas.iter().map(|rep| rep.cut()).collect();
@@ -3438,6 +3483,7 @@ fn run_s3_f64_trial(
         trial_idx,
         seed,
         best_cut: best_cut_overall,
+        best_edge_cut,
         best_bits: best_bits_orig,
         state_fingerprint: fingerprint,
         first_hit,
@@ -4499,7 +4545,7 @@ pub fn run_solve_batch_with_ram_policy(
                     ));
                 }
                 let best_objective = GraphObjective(u);
-                let best_edge_cut = Some(graph.evaluate_edge_cut_bits(&witness));
+                let best_edge_cut = Some(CutValue(u));
                 let objective_convention = graph.objective_convention();
                 let best_ising_energy = graph
                     .ising_energy_from_typed_objective(best_objective)
@@ -4582,7 +4628,7 @@ pub fn run_solve_batch_with_ram_policy(
                     "cert-kw"
                 };
                 let best_objective = GraphObjective(u);
-                let best_edge_cut = Some(graph.evaluate_edge_cut_bits(&witness));
+                let best_edge_cut = Some(CutValue(u));
                 let objective_convention = graph.objective_convention();
                 let best_ising_energy = graph
                     .ising_energy_from_typed_objective(best_objective)
@@ -4721,8 +4767,18 @@ pub fn run_solve_batch_with_ram_policy(
         .map(|i| opts.seed.wrapping_add((i as u64).wrapping_mul(seed_stride)))
         .collect();
 
-    let best_witness: std::sync::Mutex<(i64, usize, Option<Vec<u64>>)> =
-        std::sync::Mutex::new((i64::MIN, usize::MAX, None));
+    struct BestWitnessTracker {
+        best_cut: i64,
+        trial_idx: usize,
+        bits: Option<Vec<u64>>,
+        edge_cut: Option<CutValue>,
+    }
+    let best_witness = std::sync::Mutex::new(BestWitnessTracker {
+        best_cut: i64::MIN,
+        trial_idx: usize::MAX,
+        bits: None,
+        edge_cut: None,
+    });
     let finalize_trial = |mut r: TrialResult| -> BatchTrialRecord {
         let best_spins = if opts.emit_spins {
             Some(bits_to_spin_string(&r.best_bits, num_nodes))
@@ -4730,14 +4786,17 @@ pub fn run_solve_batch_with_ram_policy(
             None
         };
         let trial_objective = r.best_objective();
-        let trial_edge_cut = Some(prepared.graph.evaluate_edge_cut_bits(&r.best_bits));
+        let trial_edge_cut = Some(r.best_edge_cut);
         let trial_convention = prepared.graph.objective_convention();
         {
             let mut guard = best_witness.lock().unwrap_or_else(|e| e.into_inner());
-            if r.best_cut > guard.0 || (r.best_cut == guard.0 && r.trial_idx < guard.1) {
-                guard.0 = r.best_cut;
-                guard.1 = r.trial_idx;
-                guard.2 = Some(std::mem::take(&mut r.best_bits));
+            if r.best_cut > guard.best_cut
+                || (r.best_cut == guard.best_cut && r.trial_idx < guard.trial_idx)
+            {
+                guard.best_cut = r.best_cut;
+                guard.trial_idx = r.trial_idx;
+                guard.bits = Some(std::mem::take(&mut r.best_bits));
+                guard.edge_cut = Some(r.best_edge_cut);
             }
         }
         drop(r.best_bits);
@@ -4816,10 +4875,13 @@ pub fn run_solve_batch_with_ram_policy(
         pool.install(run_trials)?
     };
     let batch_wall_s = t_batch.elapsed().as_secs_f64();
-    let best_witness_bits = best_witness
+    let BestWitnessTracker {
+        bits: best_witness_bits,
+        edge_cut: winning_edge_cut,
+        ..
+    } = best_witness
         .into_inner()
-        .unwrap_or_else(|e| e.into_inner())
-        .2;
+        .unwrap_or_else(|e| e.into_inner());
 
     let best_cut = batch_records
         .iter()
@@ -4893,10 +4955,8 @@ pub fn run_solve_batch_with_ram_policy(
     let resolved_s3_dynamics = prepared.resolved_s3_dynamics();
     let objective_convention = prepared.graph.objective_convention();
     let best_objective = GraphObjective(best_cut);
-    let best_edge_cut = best_witness_bits
-        .as_deref()
-        .map(|bits| prepared.graph.evaluate_edge_cut_bits(bits))
-        .or_else(|| prepared.graph.cut_value_from_objective(best_objective));
+    let best_edge_cut =
+        winning_edge_cut.or_else(|| prepared.graph.cut_value_from_objective(best_objective));
     Ok(SolveBatchReport {
         profile,
         config,

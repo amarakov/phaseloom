@@ -9,7 +9,7 @@ use phaseloom::msc::{FastXoshiro256Pp, GeneralMetropolisGraph, MscBatchState, Ms
 use phaseloom::profile::{GraphProfile, KernelKind, ParallelMode, S3Dynamics, SolveConfig};
 use phaseloom::rgcx::{pair_exchange, PairSchedule, RgcxReplica, RgcxWorkspace};
 use phaseloom::s1::S1StateW8;
-use phaseloom::solver::{run_solve_batch, BatchRunOptions};
+use phaseloom::solver::{run_single_trial, run_solve_batch, BatchRunOptions, PreparedSolver};
 use phaseloom::{
     CutValue as RootCutValue, FactorizedEnergy as RootFactorizedEnergy,
     GraphObjective as RootGraphObjective, IsingEnergy as RootIsingEnergy,
@@ -394,7 +394,7 @@ fn differential_all_kernels_edge_cut_and_field_ising() {
             (KernelKind::S3, S3Dynamics::F64Exp, 8usize),
             (KernelKind::S3, S3Dynamics::F32Cayley, 8usize),
             (KernelKind::S3, S3Dynamics::F32Projective, 8usize),
-            (KernelKind::MetropolisMsc, S3Dynamics::Auto, 8usize),
+            (KernelKind::MetropolisMsc, S3Dynamics::Auto, if with_fields { 8usize } else { 64usize }),
         ];
         for (kernel, dyn_mode, reps) in kernel_matrix {
             let mut cfg = base_config(kernel, dyn_mode, reps);
@@ -564,4 +564,222 @@ fn differential_all_kernels_edge_cut_and_field_ising() {
         model.eval_binary_breakdown(&x).total_energy()
     );
     assert_eq!(cand.typed_energy().raw(), model.eval_binary(&x));
+}
+
+fn scrambled_torus_graph(l: usize, with_fields: bool, seed: u64) -> Graph {
+    let (n, base_edges) = generate_torus_edges(TorusDim::D2, l, seed).expect("torus edges");
+    let mut rng = ChaCha8Rng::seed_from_u64(seed + 1000);
+    let mut perm: Vec<usize> = (0..n).collect();
+    for i in (1..n).rev() {
+        let j = rng.random_range(0..=i);
+        perm.swap(i, j);
+    }
+    let edges: Vec<(u32, u32, i32)> = base_edges
+        .into_iter()
+        .map(|(u, v, w)| {
+            let pu = perm[u as usize] as u32;
+            let pv = perm[v as usize] as u32;
+            if pu < pv {
+                (pu, pv, w)
+            } else {
+                (pv, pu, w)
+            }
+        })
+        .collect();
+    let fields = if with_fields {
+        let mut fs: Vec<i32> = (0..n).map(|_| rng.random_range(-3i32..=3i32)).collect();
+        if fs.iter().all(|&h| h == 0) {
+            fs[0] = 2;
+        }
+        fs
+    } else {
+        Vec::new()
+    };
+    Graph::from_edges_and_fields(n, edges, fields).expect("scrambled torus graph")
+}
+
+fn write_gset_file(path: &std::path::Path, g: &Graph) {
+    let mut text = String::new();
+    let nonzero_fields = g.fields().iter().filter(|&&h| h != 0).count();
+    text.push_str(&format!("{} {}\n", g.num_nodes(), g.edges().len() + nonzero_fields));
+    for &(u, v, w) in g.edges() {
+        text.push_str(&format!("{} {} {}\n", u + 1, v + 1, w));
+    }
+    for (i, &h) in g.fields().iter().enumerate() {
+        if h != 0 {
+            text.push_str(&format!("{} {} {}\n", i + 1, i + 1, h));
+        }
+    }
+    std::fs::write(path, text).expect("write gset file");
+}
+
+#[test]
+fn rcm_reordered_best_edge_cut_matches_original_graph_across_kernels_and_cli() {
+    let exe = env!("CARGO_BIN_EXE_phaseloom");
+    for (tag, with_fields, seed) in [
+        ("rcm_pure", false, 303u64),
+        ("rcm_field", true, 404u64),
+    ] {
+        let g = scrambled_torus_graph(20, with_fields, seed);
+        assert_eq!(g.num_nodes(), 400);
+        let vc = VertexColoring::compute(&g);
+        let prof = GraphProfile::analyze(&g, &vc);
+        let expected_conv = if with_fields {
+            ObjectiveConvention::FieldIsing2x
+        } else {
+            ObjectiveConvention::EdgeCut
+        };
+        assert_eq!(g.objective_convention(), expected_conv);
+
+        for (kernel, dyn_mode, reps) in [
+            (KernelKind::S1, S3Dynamics::Auto, 16usize),
+            (KernelKind::S3, S3Dynamics::F64Exp, 8usize),
+            (KernelKind::S3, S3Dynamics::F32Cayley, 8usize),
+            (KernelKind::S3, S3Dynamics::F32Projective, 8usize),
+            (KernelKind::MetropolisMsc, S3Dynamics::Auto, if with_fields { 8usize } else { 64usize }),
+        ] {
+            let mut cfg = base_config(kernel, dyn_mode, reps);
+            cfg.enable_rcm_reorder = true;
+            cfg.sweeps = 16;
+            cfg.warmup_sweeps = 8;
+            cfg.interval = 8;
+            if kernel == KernelKind::MetropolisMsc {
+                cfg.quench = true;
+            }
+
+            let prep = PreparedSolver::build(g.clone(), vc.clone(), prof.clone(), kernel, None)
+                .expect("prepared solver");
+            assert!(
+                prep.new_to_old().is_some(),
+                "{} kernel={:?} expected RCM reordering to trigger on scrambled 20x20 torus",
+                tag,
+                kernel
+            );
+
+            let tr = run_single_trial(&prep, &cfg, 0, seed + 5, None, false, false)
+                .expect("single trial ok");
+            let orig_tr_cut = g.evaluate_edge_cut_bits(&tr.best_bits);
+            let orig_tr_obj = g.evaluate_objective_bits(&tr.best_bits);
+            assert_eq!(tr.best_objective(), orig_tr_obj);
+            assert_eq!(tr.pure_cut(), orig_tr_cut);
+            assert_eq!(tr.best_edge_cut, orig_tr_cut);
+            assert_eq!(prep.evaluate_old_bits_edge_cut(&tr.best_bits), orig_tr_cut);
+
+            let report = run_solve_batch(
+                g.clone(),
+                vc.clone(),
+                prof.clone(),
+                cfg,
+                BatchRunOptions {
+                    trials: 2,
+                    seed: seed + 9,
+                    cores: 1,
+                    parallel_mode: ParallelMode::Inside,
+                    target_cut: None,
+                    stop_on_target: false,
+                    emit_spins: false,
+                },
+            )
+            .expect("batch solve ok");
+            let witness = report.best_witness_bits.as_deref().expect("witness retained");
+            let orig_cut = g.evaluate_edge_cut_bits(witness);
+            let orig_obj = g.evaluate_objective_bits(witness);
+            let orig_e = g.evaluate_ising_energy_bits(witness);
+            assert_eq!(report.objective_convention, expected_conv);
+            assert_eq!(report.best_objective, orig_obj);
+            assert_eq!(report.best_edge_cut, Some(orig_cut));
+            assert_eq!(report.best_ising_energy_typed(), orig_e);
+            assert_eq!(prep.evaluate_old_bits_edge_cut(witness), orig_cut);
+            let winning_trial_idx = report
+                .trial_records
+                .iter()
+                .filter(|t| t.best_cut == report.best_cut)
+                .map(|t| t.trial_idx)
+                .min()
+                .expect("winning trial");
+            for t in &report.trial_records {
+                assert_eq!(t.objective_convention, expected_conv);
+                assert_eq!(t.best_objective, GraphObjective(t.best_cut));
+                assert!(t.best_edge_cut.is_some());
+                if t.trial_idx == winning_trial_idx {
+                    assert_eq!(t.best_edge_cut, Some(orig_cut));
+                }
+            }
+        }
+
+        let gset_path = unique_tmp_path(tag, "txt");
+        let json_path = unique_tmp_path(tag, "json");
+        write_gset_file(&gset_path, &g);
+        let output = Command::new(exe)
+            .args([
+                "solve",
+                gset_path.to_str().unwrap(),
+                "--kernel",
+                "s1",
+                "-R",
+                "16",
+                "-s",
+                "16",
+                "--warmup",
+                "8",
+                "-k",
+                "8",
+                "--seed",
+                &format!("{}", seed + 9),
+                "--no-certify",
+                "--emit-spins",
+                "--json-out",
+                json_path.to_str().unwrap(),
+            ])
+            .output()
+            .expect("run phaseloom cli");
+        assert!(
+            output.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
+        let val: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&json_path).expect("read json"))
+                .expect("valid json");
+        let best_cut_val = val["best_cut"].as_i64().expect("best_cut");
+        let best_edge_cut_val = val["best_edge_cut"].as_i64().expect("best_edge_cut");
+        let winning_spins = val["trial_records"]
+            .as_array()
+            .expect("trial_records")
+            .iter()
+            .filter(|r| r["best_cut"].as_i64() == Some(best_cut_val))
+            .min_by_key(|r| r["trial_idx"].as_u64().unwrap_or(u64::MAX))
+            .and_then(|r| r["best_spins"].as_str())
+            .expect("winning best_spins");
+        let mut bits = vec![0u64; g.num_words()];
+        for (i, ch) in winning_spins.bytes().enumerate() {
+            if ch == b'1' {
+                bits[i >> 6] |= 1u64 << (i & 63);
+            }
+        }
+        let orig_cut = g.evaluate_edge_cut_bits(&bits).raw();
+        let orig_obj = g.evaluate_objective_bits(&bits).raw();
+        assert_eq!(best_cut_val, orig_obj);
+        assert_eq!(best_edge_cut_val, orig_cut);
+        if with_fields {
+            let expected_tok = format!("best_obj={} cut={}", orig_obj, orig_cut);
+            assert!(
+                stdout.contains(&expected_tok),
+                "expected '{}' in stdout: {}",
+                expected_tok,
+                stdout
+            );
+        } else {
+            let expected_tok = format!("best={}", orig_cut);
+            assert!(
+                stdout.contains(&expected_tok),
+                "expected '{}' in stdout: {}",
+                expected_tok,
+                stdout
+            );
+        }
+        let _ = std::fs::remove_file(&gset_path);
+        let _ = std::fs::remove_file(&json_path);
+    }
 }
