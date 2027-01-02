@@ -1072,15 +1072,12 @@ impl ResourcePlan {
                 let max_inside = prepared.max_inside_parallelism(cfg);
                 let wanted = requested_cores.min(max_inside).max(1);
                 let mut capped = wanted;
-                while capped > 1 {
-                    let cur_ws = prepared.estimate_trial_working_set_bytes(cfg, capped);
-                    if cur_ws.saturating_add(batch_fixed_bytes) <= budget_bytes {
-                        break;
-                    }
-                    let next_ws = prepared.estimate_trial_working_set_bytes(cfg, capped - 1);
-                    if next_ws >= cur_ws {
-                        break;
-                    }
+                while capped > 1
+                    && prepared
+                        .estimate_trial_working_set_bytes(cfg, capped)
+                        .saturating_add(batch_fixed_bytes)
+                        > budget_bytes
+                {
                     capped -= 1;
                 }
                 let per_trial_bytes = prepared.estimate_trial_working_set_bytes(cfg, capped);
@@ -1090,6 +1087,14 @@ impl ResourcePlan {
                     budget_bytes,
                     allow_oversized,
                 )?;
+                if per_trial_bytes.saturating_add(batch_fixed_bytes) > budget_bytes {
+                    capped = wanted;
+                    while capped > 1
+                        && prepared.estimate_trial_working_set_bytes(cfg, capped) > per_trial_bytes
+                    {
+                        capped -= 1;
+                    }
+                }
                 Ok(Self {
                     shared_bytes,
                     retained_output_bytes,
@@ -1169,29 +1174,18 @@ impl ResourcePlan {
                 };
                 let wanted = requested_cores.min(max_work).max(1);
                 let mut capped = wanted;
-                while capped > 1 {
-                    let cur_ws = estimate_s3_f32_working_set_bytes(
+                while capped > 1
+                    && estimate_s3_f32_working_set_bytes(
                         num_nodes,
                         has_fields,
                         replicas,
                         no_rgcx,
                         s3_random_cuts,
                         capped,
-                    );
-                    if cur_ws.saturating_add(batch_fixed_bytes) <= budget_bytes {
-                        break;
-                    }
-                    let next_ws = estimate_s3_f32_working_set_bytes(
-                        num_nodes,
-                        has_fields,
-                        replicas,
-                        no_rgcx,
-                        s3_random_cuts,
-                        capped - 1,
-                    );
-                    if next_ws >= cur_ws {
-                        break;
-                    }
+                    )
+                    .saturating_add(batch_fixed_bytes)
+                        > budget_bytes
+                {
                     capped -= 1;
                 }
                 let per_trial_bytes = estimate_s3_f32_working_set_bytes(
@@ -1208,6 +1202,21 @@ impl ResourcePlan {
                     budget_bytes,
                     allow_oversized,
                 )?;
+                if per_trial_bytes.saturating_add(batch_fixed_bytes) > budget_bytes {
+                    capped = wanted;
+                    while capped > 1
+                        && estimate_s3_f32_working_set_bytes(
+                            num_nodes,
+                            has_fields,
+                            replicas,
+                            no_rgcx,
+                            s3_random_cuts,
+                            capped,
+                        ) > per_trial_bytes
+                    {
+                        capped -= 1;
+                    }
+                }
                 Ok(Self {
                     shared_bytes,
                     retained_output_bytes,

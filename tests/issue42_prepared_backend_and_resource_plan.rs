@@ -515,3 +515,78 @@ fn resource_plan_accounts_for_all_backends_modes_and_budgets() {
     assert_eq!(plan_large_oversized_norgcx.workers_per_trial, 8);
     assert!(plan_large_oversized_norgcx.trial_footprint_bytes() > TRIAL_RAM_BUDGET_BYTES);
 }
+
+#[test]
+fn resource_plan_crosses_upper_plateaus_when_capping_inside_workers() {
+    let (g, vc, prof) = torus_graph(16, 41);
+    let (_, repair) = certify_torus_graph(&g, 1, 41, true).unwrap().unwrap();
+
+    let cfg_s1 = base_cfg(KernelKind::S1, 16, false);
+    let prep_s1 =
+        PreparedSolver::prepare(g.clone(), vc.clone(), prof.clone(), &cfg_s1, None).unwrap();
+    let ws16 = prep_s1.estimate_trial_working_set_bytes(&cfg_s1, 16);
+    let ws8 = prep_s1.estimate_trial_working_set_bytes(&cfg_s1, 8);
+    let ws4 = prep_s1.estimate_trial_working_set_bytes(&cfg_s1, 4);
+    assert_eq!(ws16, ws8);
+    assert!(ws8 > ws4);
+    let batch_fixed =
+        estimate_batch_retained_output_bytes(g.num_nodes(), 1, false) + std::mem::size_of::<u64>();
+    let s1_budget = ws4 + batch_fixed;
+    assert!(ws8 + batch_fixed > s1_budget);
+    let plan_s1 = ResourcePlan::compile(
+        &prep_s1,
+        &cfg_s1,
+        1,
+        16,
+        ParallelMode::Inside,
+        false,
+        s1_budget,
+        false,
+    )
+    .unwrap();
+    assert_eq!(plan_s1.workers_per_trial, 4);
+    assert!(plan_s1.trial_footprint_bytes() <= s1_budget);
+
+    let mut cfg_msc_warm = base_cfg(KernelKind::MetropolisMsc, 128, true);
+    cfg_msc_warm.warm_start_mwpm = true;
+    cfg_msc_warm.warm_start_random_frac = 0.0;
+    let prep_msc_warm =
+        PreparedSolver::prepare(g, vc, prof, &cfg_msc_warm, Some(repair)).unwrap();
+    let msc_ws8 = prep_msc_warm.estimate_trial_working_set_bytes(&cfg_msc_warm, 8);
+    let msc_ws2 = prep_msc_warm.estimate_trial_working_set_bytes(&cfg_msc_warm, 2);
+    let msc_ws1 = prep_msc_warm.estimate_trial_working_set_bytes(&cfg_msc_warm, 1);
+    assert_eq!(msc_ws8, msc_ws2);
+    assert!(msc_ws2 > msc_ws1);
+    let msc_budget = msc_ws1 + batch_fixed;
+    assert!(msc_ws2 + batch_fixed > msc_budget);
+    let plan_msc = ResourcePlan::compile(
+        &prep_msc_warm,
+        &cfg_msc_warm,
+        1,
+        8,
+        ParallelMode::Inside,
+        false,
+        msc_budget,
+        false,
+    )
+    .unwrap();
+    assert_eq!(plan_msc.workers_per_trial, 1);
+    assert!(plan_msc.trial_footprint_bytes() <= msc_budget);
+
+    let plan_s1_oversized = ResourcePlan::compile(
+        &prep_s1,
+        &cfg_s1,
+        1,
+        16,
+        ParallelMode::Inside,
+        false,
+        1,
+        true,
+    )
+    .unwrap();
+    assert_eq!(plan_s1_oversized.workers_per_trial, 1);
+    assert_eq!(
+        plan_s1_oversized.per_trial_bytes,
+        prep_s1.estimate_trial_working_set_bytes(&cfg_s1, 1)
+    );
+}
