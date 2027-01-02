@@ -1,10 +1,12 @@
 use phaseloom::graph::{generate_torus_edges, Graph, TorusDim, VertexColoring};
+use phaseloom::kw_window::{solve_planar_window, TorusWindowGrid};
 use phaseloom::msc::{FastXoshiro256Pp, MscAcceptParams, MscBatchState, MscBipartiteGraph};
 use phaseloom::profile::{
-    BackendCapabilities, GraphFacts, GraphProfile, RecognizedTopology, RoutingPolicy, SolveConfig,
-    TopologyClass,
+    BackendCapabilities, GraphFacts, GraphProfile, KernelKind, ParallelMode, RecognizedTopology,
+    RoutingPolicy, SolveConfig, TopologyClass,
 };
 use phaseloom::rgcx::RgcxReplica;
+use phaseloom::solver::{run_solve_batch, BatchRunOptions};
 use phaseloom::torus_cert::{
     certify_torus_graph, certify_torus_graph_with_dims, detect_signed_torus_dimensions,
     project_mwpm_seam_spins,
@@ -127,6 +129,42 @@ fn profile_decomposition_json_compat_and_routing_policy_guards() {
     let fake_cfg = SolveConfig::auto_for(&fake_profile, true);
     assert!(!fake_cfg.certify_torus);
     assert!(!fake_cfg.warm_start_mwpm);
+
+    for (w, h, num_nodes, num_edges, min_deg, max_deg, unit_weights) in [
+        (2usize, 8usize, 16usize, 32usize, 4usize, 4usize, true),
+        (8usize, 2usize, 16usize, 32usize, 4usize, 4usize, true),
+        (8usize, 8usize, 63usize, 126usize, 4usize, 4usize, true),
+        (8usize, 8usize, 64usize, 127usize, 4usize, 4usize, true),
+        (8usize, 8usize, 64usize, 128usize, 3usize, 4usize, true),
+        (8usize, 8usize, 64usize, 128usize, 4usize, 5usize, true),
+        (8usize, 8usize, 64usize, 128usize, 4usize, 4usize, false),
+    ] {
+        let mut bad_facts = facts.clone();
+        bad_facts.num_nodes = num_nodes;
+        bad_facts.num_edges = num_edges;
+        bad_facts.min_degree = min_deg;
+        bad_facts.max_degree = max_deg;
+        bad_facts.unit_weights = unit_weights;
+        let bad_prof = GraphProfile::from_facts_and_topology(
+            bad_facts.clone(),
+            TopologyClass::SignedTorus2D {
+                width: w,
+                height: h,
+            },
+        );
+        assert_eq!(bad_prof.recognized_topology(), RecognizedTopology::None);
+        let bad_math_caps = BackendCapabilities::mathematical(
+            &bad_facts,
+            RecognizedTopology::SignedTorus2D {
+                width: w,
+                height: h,
+            },
+        );
+        assert!(!bad_math_caps.torus_certification_eligible);
+        let bad_cfg = SolveConfig::auto_for(&bad_prof, true);
+        assert!(!bad_cfg.certify_torus);
+        assert!(!bad_cfg.warm_start_mwpm);
+    }
 }
 
 #[test]
@@ -340,4 +378,141 @@ fn odd_torus_k44_fielded_torus_and_3d_torus_have_storage_independent_capabilitie
     assert_eq!(p3_u.recognized_topology(), RecognizedTopology::None);
     assert!(!p3_u.capabilities(&g3_u).torus_certification_eligible);
     assert!(!p3_c.capabilities(&g3_c).torus_certification_eligible);
+}
+
+#[test]
+fn csr_and_unit_deg4_match_on_kw_window_and_run_solve_batch() {
+    let (n, edges) = generate_torus_edges(TorusDim::D2, 8, 515).unwrap();
+    let g_unit = Graph::from_edges(n, edges.clone()).unwrap();
+    let g_csr = Graph::from_edges_csr(n, edges).unwrap();
+
+    let wg_unit = TorusWindowGrid::from_graph(&g_unit).unwrap();
+    let wg_csr = TorusWindowGrid::from_graph(&g_csr).unwrap();
+    let spins = [0x0F0F_3355_AA00_FF01u64 & g_unit.last_word_mask()];
+
+    for &(x0, y0) in &[(0usize, 0usize), (2, 3), (7, 6)] {
+        let r_grid_u = wg_unit.solve_window(&g_unit, &spins, x0, y0).unwrap();
+        let r_grid_c = wg_csr.solve_window(&g_csr, &spins, x0, y0).unwrap();
+        assert_eq!(r_grid_u, r_grid_c);
+
+        let r_fn_u = solve_planar_window(&g_unit, &spins, x0, y0).unwrap();
+        let r_fn_c = solve_planar_window(&g_csr, &spins, x0, y0).unwrap();
+        assert_eq!(r_fn_u, r_fn_c);
+        assert_eq!(r_grid_u, r_fn_u);
+    }
+
+    for kernel in [KernelKind::S1, KernelKind::MetropolisMsc] {
+        let vc_u = VertexColoring::compute(&g_unit);
+        let vc_c = VertexColoring::compute(&g_csr);
+        let prof_u = GraphProfile::analyze(&g_unit, &vc_u);
+        let prof_c = GraphProfile::analyze(&g_csr, &vc_c);
+
+        let mut cfg_u = SolveConfig::auto_for(&prof_u, true);
+        cfg_u.kernel = kernel;
+        cfg_u.replicas = 64;
+        cfg_u.sweeps = 64;
+        cfg_u.warmup_sweeps = 16;
+        cfg_u.interval = 16;
+        cfg_u.certify_torus = true;
+        cfg_u.certify_attempts = 1;
+        cfg_u.warm_start_mwpm = true;
+        let cfg_c = cfg_u.clone();
+
+        let opts = BatchRunOptions {
+            trials: 1,
+            seed: 42,
+            cores: 1,
+            parallel_mode: ParallelMode::Inside,
+            target_cut: None,
+            stop_on_target: false,
+            emit_spins: true,
+        };
+
+        let rep_u = run_solve_batch(g_unit.clone(), vc_u, prof_u, cfg_u, opts.clone()).unwrap();
+        let rep_c = run_solve_batch(g_csr.clone(), vc_c, prof_c, cfg_c, opts).unwrap();
+
+        assert_eq!(rep_u.executed_kernel, rep_c.executed_kernel);
+        if kernel == KernelKind::MetropolisMsc {
+            assert_eq!(rep_u.executed_kernel, "metropolis-msc");
+        }
+        assert_eq!(rep_u.best_cut, rep_c.best_cut);
+        assert_eq!(rep_u.best_ising_energy, rep_c.best_ising_energy);
+        assert_eq!(rep_u.mean_cut, rep_c.mean_cut);
+        assert_eq!(
+            rep_u.trial_records[0].state_fingerprint,
+            rep_c.trial_records[0].state_fingerprint
+        );
+        assert_eq!(
+            rep_u.trial_records[0].best_spins,
+            rep_c.trial_records[0].best_spins
+        );
+
+        let cs_u = rep_u.certification.as_ref().unwrap();
+        let cs_c = rep_c.certification.as_ref().unwrap();
+        assert!(cs_u.supported_torus);
+        assert!(cs_c.supported_torus);
+        assert_eq!(cs_u.width, cs_c.width);
+        assert_eq!(cs_u.height, cs_c.height);
+        assert_eq!(cs_u.odd_faces, cs_c.odd_faces);
+        assert_eq!(cs_u.upper_bound, cs_c.upper_bound);
+        assert_eq!(cs_u.certified_direct, cs_c.certified_direct);
+        assert_eq!(cs_u.certified_optimal, cs_c.certified_optimal);
+        assert_eq!(cs_u.winding, cs_c.winding);
+        assert_eq!(cs_u.optimality_gap, cs_c.optimality_gap);
+    }
+}
+
+#[test]
+fn csr_negative_cases_reject_torus_window_and_msc_consistently() {
+    let g_empty = Graph::from_edges_csr(0, Vec::new()).unwrap();
+
+    let cycle_edges: Vec<(u32, u32, i32)> = (0..12u32)
+        .map(|i| {
+            let j = (i + 1) % 12;
+            let (a, b) = if i < j { (i, j) } else { (j, i) };
+            (a, b, if i % 2 == 0 { 1 } else { -1 })
+        })
+        .collect();
+    let g_deg2 = Graph::from_edges_csr(12, cycle_edges).unwrap();
+
+    let mut k6_edges = Vec::new();
+    for i in 0..6u32 {
+        for j in (i + 1)..6u32 {
+            k6_edges.push((i, j, if (i + j) % 2 == 0 { 1 } else { -1 }));
+        }
+    }
+    let g_deg5 = Graph::from_edges_csr(6, k6_edges).unwrap();
+
+    let (_, mut w0_edges) = generate_torus_edges(TorusDim::D2, 4, 7).unwrap();
+    w0_edges[0].2 = 0;
+    let g_w0 = Graph::from_edges_csr(16, w0_edges).unwrap();
+
+    let (_, mut w2_edges) = generate_torus_edges(TorusDim::D2, 4, 7).unwrap();
+    w2_edges[0].2 = 2;
+    let g_w2 = Graph::from_edges_csr(16, w2_edges).unwrap();
+
+    for g in [&g_empty, &g_deg2, &g_deg5, &g_w0, &g_w2] {
+        assert!(!g.is_unit_weight_4_regular());
+        assert!(!g.uses_unit_deg4_storage());
+        assert_eq!(detect_signed_torus_dimensions(g), None);
+        assert_eq!(RecognizedTopology::recognize(g), RecognizedTopology::None);
+        assert!(certify_torus_graph(g, 1, 1, true).unwrap().is_none());
+        assert!(TorusWindowGrid::from_graph(g).is_err());
+        assert!(MscBipartiteGraph::try_from_graph(g).is_err());
+
+        let vc = VertexColoring::compute(g);
+        let prof = GraphProfile::analyze(g, &vc);
+        let caps = prof.capabilities(g);
+        assert!(!caps.torus_certification_eligible);
+        assert!(!caps.packed_msc_eligible);
+        assert!(!caps.unit_deg4_fast_path);
+    }
+
+    let (n, edges) = generate_torus_edges(TorusDim::D2, 4, 13).unwrap();
+    let g_t4 = Graph::from_edges_csr(n, edges).unwrap();
+    let prof_t4 = GraphProfile::analyze(&g_t4, &VertexColoring::compute(&g_t4));
+    let mismatch = std::panic::catch_unwind(move || {
+        let _ = prof_t4.capabilities(&g_deg2);
+    });
+    assert!(mismatch.is_err());
 }

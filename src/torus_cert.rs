@@ -453,6 +453,39 @@ pub fn detect_signed_torus_dimensions(graph: &Graph) -> Option<(usize, usize)> {
     }
 }
 
+pub(crate) fn extract_torus_prefer_cuts(
+    graph: &Graph,
+    width: usize,
+    height: usize,
+) -> Option<(Vec<u64>, Vec<u64>, i64)> {
+    let n = width.checked_mul(height)?;
+    if n != graph.num_nodes() {
+        return None;
+    }
+    match graph.adj() {
+        Adjacency::UnitDeg4(adj4) => {
+            if adj4.len() != n {
+                return None;
+            }
+            fill_prefer_cuts(width, height, |u, target| {
+                lookup_prefer_cut(&adj4[u], target)
+            })
+        }
+        Adjacency::Csr {
+            offsets,
+            nbr_idx,
+            nbr_w,
+        } => {
+            if !validate_csr_deg4_buffers(offsets, nbr_idx, nbr_w, n) {
+                return None;
+            }
+            fill_prefer_cuts(width, height, |u, target| {
+                lookup_prefer_cut_csr(offsets, nbr_idx, nbr_w, u, target)
+            })
+        }
+    }
+}
+
 impl Grid {
     fn from_graph_with_dims(graph: &Graph, dims: Option<(usize, usize)>) -> Option<Self> {
         let (width, height) = match dims {
@@ -471,29 +504,8 @@ impl Grid {
             }
             None => detect_signed_torus_dimensions(graph)?,
         };
-        let n = width * height;
-        let (prefer_cut_h, prefer_cut_v, positive) = match graph.adj() {
-            Adjacency::UnitDeg4(adj4) => {
-                if adj4.len() != n {
-                    return None;
-                }
-                fill_prefer_cuts(width, height, |u, target| {
-                    lookup_prefer_cut(&adj4[u], target)
-                })?
-            }
-            Adjacency::Csr {
-                offsets,
-                nbr_idx,
-                nbr_w,
-            } => {
-                if !validate_csr_deg4_buffers(offsets, nbr_idx, nbr_w, n) {
-                    return None;
-                }
-                fill_prefer_cuts(width, height, |u, target| {
-                    lookup_prefer_cut_csr(offsets, nbr_idx, nbr_w, u, target)
-                })?
-            }
-        };
+        let (prefer_cut_h, prefer_cut_v, positive) =
+            extract_torus_prefer_cuts(graph, width, height)?;
         let defects = odd_face_defects_packed(width, height, &prefer_cut_h, &prefer_cut_v);
         Some(Self {
             width,

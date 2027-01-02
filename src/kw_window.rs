@@ -4,10 +4,10 @@ use crate::bit_torus::{
 };
 #[cfg(test)]
 use crate::bit_torus::set_bit;
-use crate::graph::{Adjacency, Graph, INDEX_MASK_U32, SIGN_BIT_U32};
+use crate::graph::Graph;
 use crate::torus_cert::{
-    certify_torus_graph_with_options, detect_signed_torus_dimensions, project_mwpm_seam_spins,
-    TorusMatchingRepair,
+    certify_torus_graph_with_options, detect_signed_torus_dimensions, extract_torus_prefer_cuts,
+    project_mwpm_seam_spins, TorusMatchingRepair,
 };
 use serde::{Deserialize, Serialize};
 use std::time::Instant;
@@ -202,16 +202,6 @@ fn solve_window_packed_into(
     ))
 }
 
-fn lookup_prefer_cut(row: &[u32; 4], target: usize) -> Option<bool> {
-    let t = target as u32;
-    for &entry in row {
-        if (entry & INDEX_MASK_U32) == t {
-            return Some((entry & SIGN_BIT_U32) == 0);
-        }
-    }
-    None
-}
-
 impl TorusWindowGrid {
     pub fn from_graph(graph: &Graph) -> Result<Self, String> {
         let Some((width, height)) = detect_signed_torus_dimensions(graph) else {
@@ -223,31 +213,9 @@ impl TorusWindowGrid {
                 width, height
             ));
         }
-        let Adjacency::UnitDeg4(adj4) = graph.adj() else {
-            return Err("signed 2D torus requires UnitDeg4 adjacency".to_string());
-        };
-        let n = width * height;
-        assert_eq!(adj4.len(), n);
-        let n_words = n.div_ceil(64);
-        let mut horiz_prefer_cut = vec![0u64; n_words];
-        let mut vert_prefer_cut = vec![0u64; n_words];
-        for y in 0..height {
-            let row = y * width;
-            let next_row = if y + 1 == height { 0 } else { row + width };
-            for x in 0..width {
-                let u = row + x;
-                let right = row + if x + 1 == width { 0 } else { x + 1 };
-                let down = next_row + x;
-                let h_pos = lookup_prefer_cut(&adj4[u], right)
-                    .ok_or_else(|| format!("missing horizontal edge from vertex {}", u))?;
-                let v_pos = lookup_prefer_cut(&adj4[u], down)
-                    .ok_or_else(|| format!("missing vertical edge from vertex {}", u))?;
-                let word_idx = u >> 6;
-                let shift = u & 63;
-                horiz_prefer_cut[word_idx] |= u64::from(h_pos) << shift;
-                vert_prefer_cut[word_idx] |= u64::from(v_pos) << shift;
-            }
-        }
+        let (horiz_prefer_cut, vert_prefer_cut, _) =
+            extract_torus_prefer_cuts(graph, width, height)
+                .ok_or_else(|| "graph is not a signed +-1 2D periodic torus".to_string())?;
         Ok(Self {
             graph_id: graph.graph_id(),
             width,

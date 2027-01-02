@@ -150,6 +150,15 @@ impl GraphFacts {
     }
 
     #[inline]
+    pub fn matches_signed_torus_2d(&self, width: usize, height: usize) -> bool {
+        self.is_4_regular_unit_field_free()
+            && width >= 3
+            && height >= 3
+            && width.checked_mul(height) == Some(self.num_nodes)
+            && self.num_nodes.checked_mul(2) == Some(self.num_edges)
+    }
+
+    #[inline]
     pub fn max_abs_weight(&self) -> u32 {
         self.weight_min
             .unsigned_abs()
@@ -174,7 +183,11 @@ pub struct BackendCapabilities {
 impl BackendCapabilities {
     pub fn mathematical(facts: &GraphFacts, recognized: RecognizedTopology) -> Self {
         Self {
-            torus_certification_eligible: recognized.is_validated_periodic() && !facts.has_fields,
+            torus_certification_eligible: matches!(
+                recognized,
+                RecognizedTopology::SignedTorus2D { width, height }
+                    if facts.matches_signed_torus_2d(width, height)
+            ),
             packed_msc_eligible: facts.is_bipartite_4_regular_unit_field_free(),
             unit_deg4_fast_path: false,
         }
@@ -263,7 +276,9 @@ impl GraphProfile {
 
     pub fn recognized_topology(&self) -> RecognizedTopology {
         match self.topology {
-            TopologyClass::SignedTorus2D { width, height } if !self.has_fields => {
+            TopologyClass::SignedTorus2D { width, height }
+                if self.facts().matches_signed_torus_2d(width, height) =>
+            {
                 RecognizedTopology::SignedTorus2D { width, height }
             }
             _ => RecognizedTopology::None,
@@ -277,8 +292,26 @@ impl GraphProfile {
     }
 
     pub fn capabilities(&self, graph: &Graph) -> BackendCapabilities {
+        assert_eq!(
+            self.num_nodes,
+            graph.num_nodes(),
+            "profile num_nodes {} does not match graph num_nodes {}",
+            self.num_nodes,
+            graph.num_nodes()
+        );
+        assert_eq!(
+            self.num_edges,
+            graph.num_edges(),
+            "profile num_edges {} does not match graph num_edges {}",
+            self.num_edges,
+            graph.num_edges()
+        );
+        assert_eq!(self.min_degree, graph.min_degree());
+        assert_eq!(self.max_degree, graph.max_degree());
+        assert_eq!(self.unit_weights, graph.unit_weights());
+        assert_eq!(self.has_fields, graph.has_fields());
         let facts = self.facts();
-        let recognized = RecognizedTopology::recognize(graph);
+        let recognized = self.recognized_topology();
         BackendCapabilities::from_graph(graph, &facts, recognized)
     }
 }
