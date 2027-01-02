@@ -353,7 +353,7 @@ fn general_metropolis_incremental_h_eff_exact_equivalence_500_sweeps_butterfly2_
 
         let mut h_effs: Vec<Vec<i64>> = (0..r).map(|_| vec![0i64; g.num_nodes()]).collect();
         for (rep, h_eff) in reps_inc.iter().zip(h_effs.iter_mut()) {
-            mg.init_local_fields(&rep.bits, h_eff);
+            mg.init_local_fields(rep.bits(), h_eff);
         }
 
         let mut engine_inc = RgcxEngine::new(&g, r, false);
@@ -367,8 +367,9 @@ fn general_metropolis_incremental_h_eff_exact_equivalence_500_sweeps_butterfly2_
         for chunk_idx in 0..(total_sweeps / interval) {
             let sweep_start = chunk_idx * interval;
             for rep_idx in 0..r {
+                let mut bits_inc = reps_inc[rep_idx].bits().to_vec();
                 let d_inc = mg.run_sweeps_schedule_with_fields(
-                    &mut reps_inc[rep_idx].bits,
+                    &mut bits_inc,
                     &mut h_effs[rep_idx],
                     &mut rngs_inc[rep_idx],
                     t_init,
@@ -377,46 +378,53 @@ fn general_metropolis_incremental_h_eff_exact_equivalence_500_sweeps_butterfly2_
                     total_sweeps,
                     interval,
                 );
+                let mut bits_ref = reps_ref[rep_idx].bits().to_vec();
                 let mut d_ref = 0i64;
                 for k in 0..interval {
                     let frac = ((sweep_start + k) as f64) / ((total_sweeps - 1) as f64);
                     let temp = t_init * (t_final / t_init).powf(frac);
                     d_ref += mg.run_sweeps_single_full_recompute(
-                        &mut reps_ref[rep_idx].bits,
+                        &mut bits_ref,
                         &mut rngs_ref[rep_idx],
                         temp,
                         1,
                     );
                 }
                 assert_eq!(d_inc, d_ref);
-                reps_inc[rep_idx].cut += d_inc;
-                reps_ref[rep_idx].cut += d_ref;
-                assert_eq!(reps_inc[rep_idx].bits, reps_ref[rep_idx].bits);
-                assert_eq!(reps_inc[rep_idx].cut, reps_ref[rep_idx].cut);
-                assert_eq!(reps_inc[rep_idx].cut, g.calculate_cut_bits(&reps_inc[rep_idx].bits));
+                let new_cut_inc = reps_inc[rep_idx].cut() + d_inc;
+                let new_cut_ref = reps_ref[rep_idx].cut() + d_ref;
+                reps_inc[rep_idx].set_bits_and_cut(bits_inc, new_cut_inc);
+                reps_ref[rep_idx].set_bits_and_cut(bits_ref, new_cut_ref);
+                assert_eq!(reps_inc[rep_idx].bits(), reps_ref[rep_idx].bits());
+                assert_eq!(reps_inc[rep_idx].cut(), reps_ref[rep_idx].cut());
+                assert_eq!(reps_inc[rep_idx].cut(), g.calculate_cut_bits(reps_inc[rep_idx].bits()));
             }
 
             engine_inc.run_pass(&g, &mut reps_inc, false, PairSchedule::Butterfly2);
             engine_ref.run_pass(&g, &mut reps_ref, false, PairSchedule::Butterfly2);
             for rep_idx in 0..r {
-                assert_eq!(reps_inc[rep_idx].bits, reps_ref[rep_idx].bits);
-                assert_eq!(reps_inc[rep_idx].cut, reps_ref[rep_idx].cut);
-                assert_eq!(reps_inc[rep_idx].cut, g.calculate_cut_bits(&reps_inc[rep_idx].bits));
-                mg.init_local_fields(&reps_inc[rep_idx].bits, &mut h_effs[rep_idx]);
+                assert_eq!(reps_inc[rep_idx].bits(), reps_ref[rep_idx].bits());
+                assert_eq!(reps_inc[rep_idx].cut(), reps_ref[rep_idx].cut());
+                assert_eq!(reps_inc[rep_idx].cut(), g.calculate_cut_bits(reps_inc[rep_idx].bits()));
+                mg.init_local_fields(reps_inc[rep_idx].bits(), &mut h_effs[rep_idx]);
             }
         }
 
         for rep_idx in 0..r {
-            let dq_inc = mg.quench_with_fields(&mut reps_inc[rep_idx].bits, &mut h_effs[rep_idx]);
-            let dq_ref = mg.quench_single_full_recompute(&mut reps_ref[rep_idx].bits);
+            let mut bits_inc = reps_inc[rep_idx].bits().to_vec();
+            let mut bits_ref = reps_ref[rep_idx].bits().to_vec();
+            let dq_inc = mg.quench_with_fields(&mut bits_inc, &mut h_effs[rep_idx]);
+            let dq_ref = mg.quench_single_full_recompute(&mut bits_ref);
             assert_eq!(dq_inc, dq_ref);
-            reps_inc[rep_idx].cut += dq_inc;
-            reps_ref[rep_idx].cut += dq_ref;
-            assert_eq!(reps_inc[rep_idx].bits, reps_ref[rep_idx].bits);
-            assert_eq!(reps_inc[rep_idx].cut, g.calculate_cut_bits(&reps_inc[rep_idx].bits));
+            let new_cut_inc = reps_inc[rep_idx].cut() + dq_inc;
+            let new_cut_ref = reps_ref[rep_idx].cut() + dq_ref;
+            reps_inc[rep_idx].set_bits_and_cut(bits_inc, new_cut_inc);
+            reps_ref[rep_idx].set_bits_and_cut(bits_ref, new_cut_ref);
+            assert_eq!(reps_inc[rep_idx].bits(), reps_ref[rep_idx].bits());
+            assert_eq!(reps_inc[rep_idx].cut(), g.calculate_cut_bits(reps_inc[rep_idx].bits()));
 
-            let base_e = g.ising_energy_from_objective(reps_inc[rep_idx].cut);
-            let mut trial = reps_inc[rep_idx].bits.clone();
+            let base_e = g.ising_energy_from_objective(reps_inc[rep_idx].cut());
+            let mut trial = reps_inc[rep_idx].bits().to_vec();
             for u in 0..g.num_nodes() {
                 trial[u >> 6] ^= 1u64 << (u & 63);
                 let flipped_e = g.ising_energy_from_objective(g.calculate_cut_bits(&trial));

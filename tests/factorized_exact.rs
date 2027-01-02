@@ -1,6 +1,7 @@
 use phaseloom::factorized::{
-    butterfly2_recombine_binary_pair, solve_factorized, ButterflyWorkspace, FactorizedBatchS1F32,
-    FactorizedBatchS3F32, FactorizedIsing, FactorizedKernel, FactorizedSolveConfig,
+    butterfly2_recombine_binary_pair, solve_factorized, BinaryCandidate, ButterflyWorkspace,
+    FactorizedBatchS1F32, FactorizedBatchS3F32, FactorizedIsing, FactorizedKernel,
+    FactorizedSolveConfig,
 };
 use phaseloom::rgcx::PairSchedule;
 use rand::{Rng, SeedableRng};
@@ -352,14 +353,14 @@ fn sa_single_flip_delta_matches_exact_energy_across_500_flips() {
     let mut rng = ChaCha8Rng::seed_from_u64(606);
     let n = model.num_vars();
 
-    let mut x: Vec<u8> = (0..n).map(|_| u8::from(rng.random::<bool>())).collect();
-    let mut res = model.compute_scalar_residual(&x);
-    let mut cur_e = model.eval_binary(&x);
+    let x: Vec<u8> = (0..n).map(|_| u8::from(rng.random::<bool>())).collect();
+    let mut cand = BinaryCandidate::new(&model, x).unwrap();
+    let mut cur_e = cand.energy();
 
     for step in 0..500 {
         let i = rng.random_range(0..n);
-        let de = model.single_flip_delta(&x, &res, i);
-        let mut x_check = x.clone();
+        let de = model.single_flip_delta(&cand, i);
+        let mut x_check = cand.x().to_vec();
         x_check[i] ^= 1;
         let e_after = model.eval_binary(&x_check);
         let exact_de = e_after - cur_e;
@@ -372,17 +373,18 @@ fn sa_single_flip_delta_matches_exact_energy_across_500_flips() {
             exact_de,
             err
         );
-        model.apply_single_flip(&mut x, &mut res, i);
+        model.apply_single_flip(&mut cand, i);
         cur_e += de;
     }
 
-    let fresh_res = model.compute_scalar_residual(&x);
-    for m in 0..model.num_meas() {
-        let err = (res[m] - fresh_res[m]).abs();
+    let fresh_res = model.compute_scalar_residual(cand.x());
+    for (m, (&got, &exp)) in cand.residual().iter().zip(fresh_res.iter()).enumerate() {
+        let err = (got - exp).abs();
         assert!(err < 1e-11, "SA residual drift at m={}: err={}", m, err);
     }
-    let fresh_e = model.eval_binary(&x);
+    let fresh_e = model.eval_binary(cand.x());
     assert!((cur_e - fresh_e).abs() < 1e-10);
+    assert!((cand.energy() - fresh_e).abs() < 1e-10);
 }
 
 #[test]
@@ -394,8 +396,8 @@ fn butterfly2_cluster_delta_and_recombination_exact() {
 
     for _ in 0..25 {
         let x: Vec<u8> = (0..n).map(|_| u8::from(rng.random::<bool>())).collect();
-        let res = model.compute_scalar_residual(&x);
-        let e_before = model.eval_binary(&x);
+        let cand = BinaryCandidate::new(&model, x.clone()).unwrap();
+        let e_before = cand.energy();
 
         let cluster_size = rng.random_range(1..=14);
         let mut cluster = Vec::with_capacity(cluster_size);
@@ -405,7 +407,7 @@ fn butterfly2_cluster_delta_and_recombination_exact() {
                 cluster.push(v);
             }
         }
-        let pred_de = model.eval_cluster_delta(&x, &res, &cluster, &mut ws);
+        let pred_de = model.eval_cluster_delta(&cand, &cluster, &mut ws);
         let mut x_after = x.clone();
         for &v in &cluster {
             x_after[v as usize] ^= 1;
@@ -422,54 +424,44 @@ fn butterfly2_cluster_delta_and_recombination_exact() {
     }
 
     for trial in 0..20 {
-        let mut x_a: Vec<u8> = (0..n).map(|_| u8::from(rng.random::<bool>())).collect();
+        let x_a: Vec<u8> = (0..n).map(|_| u8::from(rng.random::<bool>())).collect();
         let mut x_b = x_a.clone();
         for bit in &mut x_b {
             if rng.random::<f64>() < 0.25 {
                 *bit ^= 1;
             }
         }
-        let mut res_a = model.compute_scalar_residual(&x_a);
-        let mut res_b = model.compute_scalar_residual(&x_b);
-        let mut e_a = model.eval_binary(&x_a);
-        let mut e_b = model.eval_binary(&x_b);
-        let best_before = e_a.min(e_b);
+        let mut cand_a = BinaryCandidate::new(&model, x_a).unwrap();
+        let mut cand_b = BinaryCandidate::new(&model, x_b).unwrap();
+        let best_before = cand_a.energy().min(cand_b.energy());
 
-        let stats = butterfly2_recombine_binary_pair(
-            &model,
-            &mut ws,
-            &mut x_a,
-            &mut res_a,
-            &mut e_a,
-            &mut x_b,
-            &mut res_b,
-            &mut e_b,
-        );
+        let stats =
+            butterfly2_recombine_binary_pair(&model, &mut ws, &mut cand_a, &mut cand_b);
 
-        let exact_ea = model.eval_binary(&x_a);
-        let exact_eb = model.eval_binary(&x_b);
+        let exact_ea = model.eval_binary(cand_a.x());
+        let exact_eb = model.eval_binary(cand_b.x());
         assert!(
-            (e_a - exact_ea).abs() < 1e-10,
+            (cand_a.energy() - exact_ea).abs() < 1e-10,
             "trial {}: e_a mismatch tracked={} exact={}",
             trial,
-            e_a,
+            cand_a.energy(),
             exact_ea
         );
         assert!(
-            (e_b - exact_eb).abs() < 1e-10,
+            (cand_b.energy() - exact_eb).abs() < 1e-10,
             "trial {}: e_b mismatch tracked={} exact={}",
             trial,
-            e_b,
+            cand_b.energy(),
             exact_eb
         );
         assert!(
-            e_a.min(e_b) <= best_before + 1e-12,
+            cand_a.energy().min(cand_b.energy()) <= best_before + 1e-12,
             "trial {}: min energy regressed {} -> {}",
             trial,
             best_before,
-            e_a.min(e_b)
+            cand_a.energy().min(cand_b.energy())
         );
-        let gain_actual = best_before - e_a.min(e_b);
+        let gain_actual = best_before - cand_a.energy().min(cand_b.energy());
         assert!(
             (gain_actual - stats.total_energy_gain).abs() < 1e-10,
             "trial {}: energy gain mismatch tracked={} actual={}",
@@ -478,11 +470,11 @@ fn butterfly2_cluster_delta_and_recombination_exact() {
             gain_actual
         );
 
-        let fresh_ra = model.compute_scalar_residual(&x_a);
-        let fresh_rb = model.compute_scalar_residual(&x_b);
+        let fresh_ra = model.compute_scalar_residual(cand_a.x());
+        let fresh_rb = model.compute_scalar_residual(cand_b.x());
         for m in 0..model.num_meas() {
-            assert!((res_a[m] - fresh_ra[m]).abs() < 1e-11);
-            assert!((res_b[m] - fresh_rb[m]).abs() < 1e-11);
+            assert!((cand_a.residual()[m] - fresh_ra[m]).abs() < 1e-11);
+            assert!((cand_b.residual()[m] - fresh_rb[m]).abs() < 1e-11);
         }
     }
 }
@@ -666,9 +658,9 @@ fn duplicate_csc_rows_coalesced_and_match_explicit_across_all_operators() {
         assert!((e_dup - e_ex_dup).abs() < 1e-10);
         assert!((e_dup - e_ex_canon).abs() < 1e-10);
 
-        let res_dup = model_dup.compute_scalar_residual(&x);
+        let cand_dup = BinaryCandidate::new(&model_dup, x.clone()).unwrap();
         for i in 0..num_vars {
-            let de_pred = model_dup.single_flip_delta(&x, &res_dup, i);
+            let de_pred = model_dup.single_flip_delta(&cand_dup, i);
             let mut x_flip = x.clone();
             x_flip[i] ^= 1;
             let de_exact = model_dup.eval_binary(&x_flip) - e_dup;
@@ -890,29 +882,16 @@ fn butterfly2_total_energy_gain_accounts_for_partner_becoming_new_best() {
     )
     .expect("valid 2-variable model");
 
-    let mut x_a = vec![1u8, 1u8];
-    let mut x_b = vec![0u8, 0u8];
-    let mut res_a = model.compute_scalar_residual(&x_a);
-    let mut res_b = model.compute_scalar_residual(&x_b);
-    let mut e_a = model.eval_binary(&x_a);
-    let mut e_b = model.eval_binary(&x_b);
-    assert!((e_a - 0.49).abs() < 1e-12);
-    assert!((e_b - 0.50).abs() < 1e-12);
+    let mut cand_a = BinaryCandidate::new(&model, vec![1u8, 1u8]).unwrap();
+    let mut cand_b = BinaryCandidate::new(&model, vec![0u8, 0u8]).unwrap();
+    assert!((cand_a.energy() - 0.49).abs() < 1e-12);
+    assert!((cand_b.energy() - 0.50).abs() < 1e-12);
 
     let mut ws = ButterflyWorkspace::new(&model);
-    let stats = butterfly2_recombine_binary_pair(
-        &model,
-        &mut ws,
-        &mut x_a,
-        &mut res_a,
-        &mut e_a,
-        &mut x_b,
-        &mut res_b,
-        &mut e_b,
-    );
+    let stats = butterfly2_recombine_binary_pair(&model, &mut ws, &mut cand_a, &mut cand_b);
 
     assert_eq!(stats.exchanged_clusters, 1);
-    assert!((e_a.min(e_b) - (-0.02)).abs() < 1e-10);
+    assert!((cand_a.energy().min(cand_b.energy()) - (-0.02)).abs() < 1e-10);
     assert!(
         (stats.total_energy_gain - 0.51).abs() < 1e-10,
         "expected total_energy_gain=0.51, got {}",
@@ -986,40 +965,33 @@ fn balanced_bisection_rgcx_pair_and_asymmetric_multicluster_exact() {
         -0.5, 0.5, 0.25, -0.25, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
     ];
     let model_a = build_balanced_model(12, 100.0, reg_a, lin_a);
-    let mut x_t = vec![0u8, 1, 0, 1, 1, 1, 1, 1, 0, 0, 0, 0];
-    let mut x_u = vec![1u8, 0, 1, 0, 1, 1, 1, 1, 0, 0, 0, 0];
-    let mut res_t = model_a.compute_scalar_residual(&x_t);
-    let mut res_u = model_a.compute_scalar_residual(&x_u);
-    let mut e_t = model_a.eval_binary(&x_t);
-    let mut e_u = model_a.eval_binary(&x_u);
-    assert!((e_t - 12.25).abs() < 1e-10);
-    assert!((e_u - 15.75).abs() < 1e-10);
-    let best_before_a = e_t.min(e_u);
+    let mut cand_t =
+        BinaryCandidate::new(&model_a, vec![0u8, 1, 0, 1, 1, 1, 1, 1, 0, 0, 0, 0]).unwrap();
+    let mut cand_u =
+        BinaryCandidate::new(&model_a, vec![1u8, 0, 1, 0, 1, 1, 1, 1, 0, 0, 0, 0]).unwrap();
+    assert!((cand_t.energy() - 12.25).abs() < 1e-10);
+    assert!((cand_u.energy() - 15.75).abs() < 1e-10);
+    let best_before_a = cand_t.energy().min(cand_u.energy());
     let mut ws_a = ButterflyWorkspace::new(&model_a);
 
-    let stats_a = butterfly2_recombine_binary_pair(
-        &model_a,
-        &mut ws_a,
-        &mut x_t,
-        &mut res_t,
-        &mut e_t,
-        &mut x_u,
-        &mut res_u,
-        &mut e_u,
-    );
+    let stats_a =
+        butterfly2_recombine_binary_pair(&model_a, &mut ws_a, &mut cand_t, &mut cand_u);
 
     assert_eq!(stats_a.exchanged_clusters, 2);
-    assert!((e_t - (-0.75)).abs() < 1e-9);
-    assert!((e_u - 28.75).abs() < 1e-9);
-    assert!((e_t - model_a.eval_binary(&x_t)).abs() < 1e-9);
-    assert!((e_u - model_a.eval_binary(&x_u)).abs() < 1e-9);
-    assert_eq!(x_t.iter().map(|&v| v as usize).sum::<usize>(), 6);
-    assert_eq!(x_u.iter().map(|&v| v as usize).sum::<usize>(), 6);
-    let fresh_rt = model_a.compute_scalar_residual(&x_t);
-    let fresh_ru = model_a.compute_scalar_residual(&x_u);
-    assert!((res_t[0] - fresh_rt[0]).abs() < 1e-10);
-    assert!((res_u[0] - fresh_ru[0]).abs() < 1e-10);
-    assert!((stats_a.total_energy_gain - (best_before_a - e_t.min(e_u))).abs() < 1e-9);
+    assert!((cand_t.energy() - (-0.75)).abs() < 1e-9);
+    assert!((cand_u.energy() - 28.75).abs() < 1e-9);
+    assert!((cand_t.energy() - model_a.eval_binary(cand_t.x())).abs() < 1e-9);
+    assert!((cand_u.energy() - model_a.eval_binary(cand_u.x())).abs() < 1e-9);
+    assert_eq!(cand_t.x().iter().map(|&v| v as usize).sum::<usize>(), 6);
+    assert_eq!(cand_u.x().iter().map(|&v| v as usize).sum::<usize>(), 6);
+    let fresh_rt = model_a.compute_scalar_residual(cand_t.x());
+    let fresh_ru = model_a.compute_scalar_residual(cand_u.x());
+    assert!((cand_t.residual()[0] - fresh_rt[0]).abs() < 1e-10);
+    assert!((cand_u.residual()[0] - fresh_ru[0]).abs() < 1e-10);
+    assert!(
+        (stats_a.total_energy_gain - (best_before_a - cand_t.energy().min(cand_u.energy()))).abs()
+            < 1e-9
+    );
 
     let reg_b = vec![
         (0u32, 1u32, 3.0),
@@ -1040,38 +1012,37 @@ fn balanced_bisection_rgcx_pair_and_asymmetric_multicluster_exact() {
     lin_b[2] = -0.25;
     lin_b[3] = -0.25;
     let model_b = build_balanced_model(16, 100.0, reg_b, lin_b);
-    let mut x_bt = vec![0u8, 0, 1, 1, 0, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0];
-    let mut x_bu = vec![1u8, 1, 0, 0, 1, 0, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0];
-    let mut res_bt = model_b.compute_scalar_residual(&x_bt);
-    let mut res_bu = model_b.compute_scalar_residual(&x_bu);
-    let mut e_bt = model_b.eval_binary(&x_bt);
-    let mut e_bu = model_b.eval_binary(&x_bu);
-    assert!(e_bt < e_bu);
-    let best_before_b = e_bt.min(e_bu);
+    let mut cand_bt = BinaryCandidate::new(
+        &model_b,
+        vec![0u8, 0, 1, 1, 0, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0],
+    )
+    .unwrap();
+    let mut cand_bu = BinaryCandidate::new(
+        &model_b,
+        vec![1u8, 1, 0, 0, 1, 0, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0],
+    )
+    .unwrap();
+    assert!(cand_bt.energy() < cand_bu.energy());
+    let best_before_b = cand_bt.energy().min(cand_bu.energy());
     let mut ws_b = ButterflyWorkspace::new(&model_b);
 
-    let stats_b = butterfly2_recombine_binary_pair(
-        &model_b,
-        &mut ws_b,
-        &mut x_bt,
-        &mut res_bt,
-        &mut e_bt,
-        &mut x_bu,
-        &mut res_bu,
-        &mut e_bu,
-    );
+    let stats_b =
+        butterfly2_recombine_binary_pair(&model_b, &mut ws_b, &mut cand_bt, &mut cand_bu);
 
     assert_eq!(stats_b.exchanged_clusters, 3);
-    assert!((e_bt - (best_before_b - 8.0)).abs() < 1e-9);
-    assert!((e_bt - model_b.eval_binary(&x_bt)).abs() < 1e-9);
-    assert!((e_bu - model_b.eval_binary(&x_bu)).abs() < 1e-9);
-    assert_eq!(x_bt.iter().map(|&v| v as usize).sum::<usize>(), 8);
-    assert_eq!(x_bu.iter().map(|&v| v as usize).sum::<usize>(), 8);
-    let fresh_rbt = model_b.compute_scalar_residual(&x_bt);
-    let fresh_rbu = model_b.compute_scalar_residual(&x_bu);
-    assert!((res_bt[0] - fresh_rbt[0]).abs() < 1e-10);
-    assert!((res_bu[0] - fresh_rbu[0]).abs() < 1e-10);
-    assert!((stats_b.total_energy_gain - (best_before_b - e_bt.min(e_bu))).abs() < 1e-9);
+    assert!((cand_bt.energy() - (best_before_b - 8.0)).abs() < 1e-9);
+    assert!((cand_bt.energy() - model_b.eval_binary(cand_bt.x())).abs() < 1e-9);
+    assert!((cand_bu.energy() - model_b.eval_binary(cand_bu.x())).abs() < 1e-9);
+    assert_eq!(cand_bt.x().iter().map(|&v| v as usize).sum::<usize>(), 8);
+    assert_eq!(cand_bu.x().iter().map(|&v| v as usize).sum::<usize>(), 8);
+    let fresh_rbt = model_b.compute_scalar_residual(cand_bt.x());
+    let fresh_rbu = model_b.compute_scalar_residual(cand_bu.x());
+    assert!((cand_bt.residual()[0] - fresh_rbt[0]).abs() < 1e-10);
+    assert!((cand_bu.residual()[0] - fresh_rbu[0]).abs() < 1e-10);
+    assert!(
+        (stats_b.total_energy_gain - (best_before_b - cand_bt.energy().min(cand_bu.energy()))).abs()
+            < 1e-9
+    );
 
     let reg_bridge = vec![
         (0u32, 1u32, 3.0),
@@ -1082,30 +1053,30 @@ fn balanced_bisection_rgcx_pair_and_asymmetric_multicluster_exact() {
         (5, 6, 3.0),
     ];
     let model_bridge = build_balanced_model(16, 100.0, reg_bridge, Vec::new());
-    let mut x_br_t = vec![0u8, 0, 1, 1, 0, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0];
-    let mut x_br_u = vec![1u8, 1, 0, 0, 1, 0, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0];
-    let mut res_br_t = model_bridge.compute_scalar_residual(&x_br_t);
-    let mut res_br_u = model_bridge.compute_scalar_residual(&x_br_u);
-    let mut e_br_t = model_bridge.eval_binary(&x_br_t);
-    let mut e_br_u = model_bridge.eval_binary(&x_br_u);
-    let before_br = e_br_t.min(e_br_u);
+    let mut cand_br_t = BinaryCandidate::new(
+        &model_bridge,
+        vec![0u8, 0, 1, 1, 0, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0],
+    )
+    .unwrap();
+    let mut cand_br_u = BinaryCandidate::new(
+        &model_bridge,
+        vec![1u8, 1, 0, 0, 1, 0, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0],
+    )
+    .unwrap();
+    let before_br = cand_br_t.energy().min(cand_br_u.energy());
     let mut ws_br = ButterflyWorkspace::new(&model_bridge);
     let stats_br = butterfly2_recombine_binary_pair(
         &model_bridge,
         &mut ws_br,
-        &mut x_br_t,
-        &mut res_br_t,
-        &mut e_br_t,
-        &mut x_br_u,
-        &mut res_br_u,
-        &mut e_br_u,
+        &mut cand_br_t,
+        &mut cand_br_u,
     );
     assert_eq!(stats_br.exchanged_clusters, 3);
-    assert!((e_br_t - (before_br - 3.5)).abs() < 1e-9);
-    assert!((e_br_t - model_bridge.eval_binary(&x_br_t)).abs() < 1e-9);
-    assert!((e_br_u - model_bridge.eval_binary(&x_br_u)).abs() < 1e-9);
-    assert_eq!(x_br_t.iter().map(|&v| v as usize).sum::<usize>(), 8);
-    assert_eq!(x_br_u.iter().map(|&v| v as usize).sum::<usize>(), 8);
+    assert!((cand_br_t.energy() - (before_br - 3.5)).abs() < 1e-9);
+    assert!((cand_br_t.energy() - model_bridge.eval_binary(cand_br_t.x())).abs() < 1e-9);
+    assert!((cand_br_u.energy() - model_bridge.eval_binary(cand_br_u.x())).abs() < 1e-9);
+    assert_eq!(cand_br_t.x().iter().map(|&v| v as usize).sum::<usize>(), 8);
+    assert_eq!(cand_br_u.x().iter().map(|&v| v as usize).sum::<usize>(), 8);
 
     let mut rng = ChaCha8Rng::seed_from_u64(4242);
     let n_rand = 32usize;
@@ -1136,32 +1107,42 @@ fn balanced_bisection_rgcx_pair_and_asymmetric_multicluster_exact() {
             xa[perm_a[k]] = 1;
             xb[perm_b[k]] = 1;
         }
-        let mut ra = model_r.compute_scalar_residual(&xa);
-        let mut rb = model_r.compute_scalar_residual(&xb);
-        let mut ea = model_r.eval_binary(&xa);
-        let mut eb = model_r.eval_binary(&xb);
-        let before = ea.min(eb);
-        let st = butterfly2_recombine_binary_pair(
-            &model_r,
-            &mut ws_r,
-            &mut xa,
-            &mut ra,
-            &mut ea,
-            &mut xb,
-            &mut rb,
-            &mut eb,
-        );
+        let mut cand_ra = BinaryCandidate::new(&model_r, xa).unwrap();
+        let mut cand_rb = BinaryCandidate::new(&model_r, xb).unwrap();
+        let before = cand_ra.energy().min(cand_rb.energy());
+        let st =
+            butterfly2_recombine_binary_pair(&model_r, &mut ws_r, &mut cand_ra, &mut cand_rb);
         total_exchanged_rand += st.exchanged_clusters;
-        assert!((ea - model_r.eval_binary(&xa)).abs() < 1e-9, "trial {}", trial);
-        assert!((eb - model_r.eval_binary(&xb)).abs() < 1e-9, "trial {}", trial);
-        assert!(ea.min(eb) <= before + 1e-10, "trial {}", trial);
-        assert_eq!(xa.iter().map(|&v| v as usize).sum::<usize>(), n_rand / 2);
-        assert_eq!(xb.iter().map(|&v| v as usize).sum::<usize>(), n_rand / 2);
-        let fra = model_r.compute_scalar_residual(&xa);
-        let frb = model_r.compute_scalar_residual(&xb);
-        assert!((ra[0] - fra[0]).abs() < 1e-10);
-        assert!((rb[0] - frb[0]).abs() < 1e-10);
-        assert!((st.total_energy_gain - (before - ea.min(eb))).abs() < 1e-9);
+        assert!(
+            (cand_ra.energy() - model_r.eval_binary(cand_ra.x())).abs() < 1e-9,
+            "trial {}",
+            trial
+        );
+        assert!(
+            (cand_rb.energy() - model_r.eval_binary(cand_rb.x())).abs() < 1e-9,
+            "trial {}",
+            trial
+        );
+        assert!(
+            cand_ra.energy().min(cand_rb.energy()) <= before + 1e-10,
+            "trial {}",
+            trial
+        );
+        assert_eq!(
+            cand_ra.x().iter().map(|&v| v as usize).sum::<usize>(),
+            n_rand / 2
+        );
+        assert_eq!(
+            cand_rb.x().iter().map(|&v| v as usize).sum::<usize>(),
+            n_rand / 2
+        );
+        let fra = model_r.compute_scalar_residual(cand_ra.x());
+        let frb = model_r.compute_scalar_residual(cand_rb.x());
+        assert!((cand_ra.residual()[0] - fra[0]).abs() < 1e-10);
+        assert!((cand_rb.residual()[0] - frb[0]).abs() < 1e-10);
+        assert!(
+            (st.total_energy_gain - (before - cand_ra.energy().min(cand_rb.energy()))).abs() < 1e-9
+        );
     }
     assert!(total_exchanged_rand > 0);
 }
@@ -1176,19 +1157,18 @@ fn balanced_bisection_quench_escapes_one_flip_trap_non_adjacent_and_adjacent() {
         }
     }
     let model_nonadj = build_balanced_model(8, 100.0, reg_nonadj, Vec::new());
-    let mut x1 = vec![1u8, 1, 1, 0, 1, 0, 0, 0];
-    let mut res1 = model_nonadj.compute_scalar_residual(&x1);
-    let e1_before = model_nonadj.eval_binary(&x1);
+    let mut c1 = BinaryCandidate::new(&model_nonadj, vec![1u8, 1, 1, 0, 1, 0, 0, 0]).unwrap();
+    let e1_before = c1.energy();
     assert!((e1_before - 12.0).abs() < 1e-10);
     for i in 0..8 {
-        assert!(model_nonadj.single_flip_delta(&x1, &res1, i) > 4990.0);
+        assert!(model_nonadj.single_flip_delta(&c1, i) > 4990.0);
     }
-    let (e1_after, flips1) = model_nonadj.quench_binary(&mut x1, &mut res1, 16);
+    let (e1_after, flips1) = model_nonadj.quench_binary(&mut c1, 16);
     assert!(flips1 >= 2);
     assert!(e1_after < 1e-9, "expected 0.0 cut, got {}", e1_after);
-    assert!((e1_after - model_nonadj.eval_binary(&x1)).abs() < 1e-10);
-    assert_eq!(x1.iter().map(|&v| v as usize).sum::<usize>(), 4);
-    assert!(res1[0].abs() < 1e-10);
+    assert!((e1_after - model_nonadj.eval_binary(c1.x())).abs() < 1e-10);
+    assert_eq!(c1.x().iter().map(|&v| v as usize).sum::<usize>(), 4);
+    assert!(c1.residual()[0].abs() < 1e-10);
 
     let reg_adj = vec![
         (0u32, 1u32, 3.0),
@@ -1200,19 +1180,18 @@ fn balanced_bisection_quench_escapes_one_flip_trap_non_adjacent_and_adjacent() {
         (2, 3, 1.0),
     ];
     let model_adj = build_balanced_model(6, 100.0, reg_adj, Vec::new());
-    let mut x2 = vec![1u8, 1, 0, 1, 0, 0];
-    let mut res2 = model_adj.compute_scalar_residual(&x2);
-    let e2_before = model_adj.eval_binary(&x2);
+    let mut c2 = BinaryCandidate::new(&model_adj, vec![1u8, 1, 0, 1, 0, 0]).unwrap();
+    let e2_before = c2.energy();
     assert!((e2_before - 13.0).abs() < 1e-10);
     for i in 0..6 {
-        assert!(model_adj.single_flip_delta(&x2, &res2, i) > 4990.0);
+        assert!(model_adj.single_flip_delta(&c2, i) > 4990.0);
     }
-    let (e2_after, flips2) = model_adj.quench_binary(&mut x2, &mut res2, 16);
+    let (e2_after, flips2) = model_adj.quench_binary(&mut c2, 16);
     assert!(flips2 >= 2);
     assert!((e2_after - 1.0).abs() < 1e-9, "expected 1.0 cut, got {}", e2_after);
-    assert!((e2_after - model_adj.eval_binary(&x2)).abs() < 1e-10);
-    assert_eq!(x2.iter().map(|&v| v as usize).sum::<usize>(), 3);
-    assert!(res2[0].abs() < 1e-10);
+    assert!((e2_after - model_adj.eval_binary(c2.x())).abs() < 1e-10);
+    assert_eq!(c2.x().iter().map(|&v| v as usize).sum::<usize>(), 3);
+    assert!(c2.residual()[0].abs() < 1e-10);
 
     let model_signed = FactorizedIsing::new(
         1,
@@ -1226,16 +1205,15 @@ fn balanced_bisection_quench_escapes_one_flip_trap_non_adjacent_and_adjacent() {
         vec![-2.0, -2.0, 0.0, 0.0],
     )
     .expect("valid signed equality constraint model");
-    let mut x3 = vec![0u8, 0, 0, 0];
-    let mut res3 = model_signed.compute_scalar_residual(&x3);
+    let mut c3 = BinaryCandidate::new(&model_signed, vec![0u8, 0, 0, 0]).unwrap();
     for i in 0..4 {
-        assert!(model_signed.single_flip_delta(&x3, &res3, i) >= 0.0);
+        assert!(model_signed.single_flip_delta(&c3, i) >= 0.0);
     }
-    let (e3_after, flips3) = model_signed.quench_binary(&mut x3, &mut res3, 16);
+    let (e3_after, flips3) = model_signed.quench_binary(&mut c3, 16);
     assert!(flips3 >= 2);
     assert!((e3_after - (-4.0)).abs() < 1e-9, "expected -4.0, got {}", e3_after);
-    assert_eq!(x3, vec![1u8, 1, 0, 0]);
-    assert!(res3[0].abs() < 1e-10);
+    assert_eq!(c3.x(), &[1u8, 1, 0, 0]);
+    assert!(c3.residual()[0].abs() < 1e-10);
 }
 
 #[test]
@@ -1290,11 +1268,11 @@ fn balanced_graph_bisection_end_to_end_benchmark() {
         assert!((res.best_energy - exact_e).abs() < 1e-9);
         assert_eq!(res.best_x.iter().map(|&v| v as usize).sum::<usize>(), n / 2);
         assert!(res.best_data_energy < 1e-9);
-        let best_res_vec = model.compute_scalar_residual(&res.best_x);
+        let best_cand = BinaryCandidate::new(&model, res.best_x.clone()).unwrap();
         let mut min_pair_de = f64::INFINITY;
         for i in 0..n {
             for j in (i + 1)..n {
-                let d = model.pair_flip_delta(&res.best_x, &best_res_vec, i, j);
+                let d = model.pair_flip_delta(&best_cand, i, j);
                 if d < min_pair_de {
                     min_pair_de = d;
                 }
@@ -1420,9 +1398,9 @@ fn pair_flip_delta_and_apply_pair_flip_match_exact_energy() {
     )
     .expect("valid mixed-sign model");
 
-    let mut x: Vec<u8> = (0..n).map(|_| u8::from(rng.random::<bool>())).collect();
-    let mut res = model.compute_scalar_residual(&x);
-    let mut cur_e = model.eval_binary(&x);
+    let x: Vec<u8> = (0..n).map(|_| u8::from(rng.random::<bool>())).collect();
+    let mut cand = BinaryCandidate::new(&model, x).unwrap();
+    let mut cur_e = cand.energy();
 
     for step in 0..200 {
         let i = rng.random_range(0..n);
@@ -1430,8 +1408,8 @@ fn pair_flip_delta_and_apply_pair_flip_match_exact_energy() {
         while j == i {
             j = rng.random_range(0..n);
         }
-        let pred_de = model.pair_flip_delta(&x, &res, i, j);
-        let mut x_check = x.clone();
+        let pred_de = model.pair_flip_delta(&cand, i, j);
+        let mut x_check = cand.x().to_vec();
         x_check[i] ^= 1;
         x_check[j] ^= 1;
         let exact_de = model.eval_binary(&x_check) - cur_e;
@@ -1442,13 +1420,14 @@ fn pair_flip_delta_and_apply_pair_flip_match_exact_energy() {
             pred_de,
             exact_de
         );
-        model.apply_pair_flip(&mut x, &mut res, i, j);
+        model.apply_pair_flip(&mut cand, i, j);
         cur_e += pred_de;
-        let fresh_res = model.compute_scalar_residual(&x);
-        for m in 0..num_meas {
-            assert!((res[m] - fresh_res[m]).abs() < 1e-10);
+        let fresh_res = model.compute_scalar_residual(cand.x());
+        for (&got, &exp) in cand.residual().iter().zip(fresh_res.iter()) {
+            assert!((got - exp).abs() < 1e-10);
         }
-        assert!((cur_e - model.eval_binary(&x)).abs() < 1e-9);
+        assert!((cur_e - model.eval_binary(cand.x())).abs() < 1e-9);
+        assert!((cand.energy() - cur_e).abs() < 1e-9);
     }
 }
 
@@ -1457,7 +1436,6 @@ fn factorized_f32_w8_fixed_potential_gradient_unit_norm_and_monotone_descent() {
     let model = build_random_factorized(50, 6, 7, 0.9, 0.55, 2027);
     assert!(model.f32_ready());
     let n = model.num_vars();
-    let m = model.num_meas();
     let mut rng = ChaCha8Rng::seed_from_u64(8080);
 
     let diag_offset = 0.125 * model.mu() * model.mu() * model.col_norm_sq().iter().sum::<f64>();
@@ -1512,7 +1490,7 @@ fn factorized_f32_w8_fixed_potential_gradient_unit_norm_and_monotone_descent() {
         }
     }
 
-    let mut b_s1 = FactorizedBatchS1F32::new(n, m, 8, 9001);
+    let mut b_s1 = FactorizedBatchS1F32::new(&model, 8, 9001);
     {
         let refs: Vec<&[[f64; 2]]> = u_lanes.iter().map(|v| v.as_slice()).collect();
         b_s1.pack_from_slices(&model, &refs);
@@ -1616,7 +1594,7 @@ fn factorized_f32_w8_fixed_potential_gradient_unit_norm_and_monotone_descent() {
         }
     }
 
-    let mut b_s3 = FactorizedBatchS3F32::new(n, m, 8, 9002);
+    let mut b_s3 = FactorizedBatchS3F32::new(&model, 8, 9002);
     {
         let refs: Vec<&[[f64; 4]]> = q_lanes.iter().map(|v| v.as_slice()).collect();
         b_s3.pack_from_slices(&model, &refs);
@@ -1764,7 +1742,7 @@ fn factorized_fixed_transverse_potential_eliminates_equatorial_null_space() {
         / ((8 * n) as f64);
     assert!(init_mean_u0 < 0.15);
 
-    let mut b_s1 = FactorizedBatchS1F32::new(n, m, 8, 1234);
+    let mut b_s1 = FactorizedBatchS1F32::new(&model, 8, 1234);
     {
         let refs: Vec<&[[f64; 2]]> = u_lanes.iter().map(|v| v.as_slice()).collect();
         b_s1.pack_from_slices(&model, &refs);
@@ -1807,7 +1785,7 @@ fn factorized_fixed_transverse_potential_eliminates_equatorial_null_space() {
         / ((8 * n) as f64);
     assert!(init_mean_q0 < 0.15);
 
-    let mut b_s3 = FactorizedBatchS3F32::new(n, m, 8, 5678);
+    let mut b_s3 = FactorizedBatchS3F32::new(&model, 8, 5678);
     {
         let refs: Vec<&[[f64; 4]]> = q_lanes.iter().map(|v| v.as_slice()).collect();
         b_s3.pack_from_slices(&model, &refs);
@@ -2018,7 +1996,6 @@ fn f32_w8_rgcx_quench_and_partial_batch_matrix_exact_and_deterministic() {
 fn partial_batch_active_lanes_s1_and_s3_exact_field_and_lazy_chunk_parity() {
     let model = build_random_factorized(40, 5, 6, 0.85, 0.5, 9303);
     let n = model.num_vars();
-    let m = model.num_meas();
     let alpha = 22.0_f64.to_radians();
 
     for active in [1usize, 3, 5] {
@@ -2036,8 +2013,8 @@ fn partial_batch_active_lanes_s1_and_s3_exact_field_and_lazy_chunk_parity() {
             .collect();
         let u_refs: Vec<&[[f64; 2]]> = u_init.iter().map(|v| v.as_slice()).collect();
 
-        let mut b_single = FactorizedBatchS1F32::new(n, m, active, 7001 + active as u64);
-        let mut b_chunked = FactorizedBatchS1F32::new(n, m, active, 7001 + active as u64);
+        let mut b_single = FactorizedBatchS1F32::new(&model, active, 7001 + active as u64);
+        let mut b_chunked = FactorizedBatchS1F32::new(&model, active, 7001 + active as u64);
         b_single.pack_from_slices(&model, &u_refs);
         b_chunked.pack_from_slices(&model, &u_refs);
 
@@ -2100,8 +2077,8 @@ fn partial_batch_active_lanes_s1_and_s3_exact_field_and_lazy_chunk_parity() {
             .collect();
         let q_refs: Vec<&[[f64; 4]]> = q_init.iter().map(|v| v.as_slice()).collect();
 
-        let mut b3_single = FactorizedBatchS3F32::new(n, m, active, 8001 + active as u64);
-        let mut b3_chunked = FactorizedBatchS3F32::new(n, m, active, 8001 + active as u64);
+        let mut b3_single = FactorizedBatchS3F32::new(&model, active, 8001 + active as u64);
+        let mut b3_chunked = FactorizedBatchS3F32::new(&model, active, 8001 + active as u64);
         b3_single.pack_from_slices(&model, &q_refs);
         b3_chunked.pack_from_slices(&model, &q_refs);
 
@@ -2225,26 +2202,24 @@ fn swap_quench_large_n_bounded_candidates_and_mixed_signs_exact() {
     let model = FactorizedIsing::new(1, n, col_offsets, row_idx, values, b, mu, reg_edges, linear)
         .expect("valid 600-var mixed-sign model");
 
-    let mut x = vec![0u8; n];
-    let mut res = model.compute_scalar_residual(&x);
-    let e_before = model.eval_binary(&x);
+    let mut cand = BinaryCandidate::new(&model, vec![0u8; n]).unwrap();
+    let e_before = cand.energy();
     for i in 0..n {
-        assert!(model.single_flip_delta(&x, &res, i) > 4900.0);
+        assert!(model.single_flip_delta(&cand, i) > 4900.0);
     }
-    let (e_after, flips) = model.quench_binary(&mut x, &mut res, 16);
+    let (e_after, flips) = model.quench_binary(&mut cand, 16);
     assert!(flips >= 24);
     assert!(e_after < e_before - 50.0);
-    assert!((e_after - model.eval_binary(&x)).abs() < 1e-9);
-    let fresh_res = model.compute_scalar_residual(&x);
-    assert!((res[0] - fresh_res[0]).abs() < 1e-10);
-    assert!(res[0].abs() < 1e-10);
+    assert!((e_after - model.eval_binary(cand.x())).abs() < 1e-9);
+    let fresh_res = model.compute_scalar_residual(cand.x());
+    assert!((cand.residual()[0] - fresh_res[0]).abs() < 1e-10);
+    assert!(cand.residual()[0].abs() < 1e-10);
 }
 
 #[test]
 fn public_step_sweeps_keeps_ray_res_fresh_and_zeros_inactive_local_field_lanes() {
     let model = build_random_factorized(36, 5, 6, 0.85, 0.45, 9404);
     let n = model.num_vars();
-    let m = model.num_meas();
     let active = 3usize;
     let alpha = 20.0_f64.to_radians();
     let mut rng = ChaCha8Rng::seed_from_u64(9405);
@@ -2260,7 +2235,7 @@ fn public_step_sweeps_keeps_ray_res_fresh_and_zeros_inactive_local_field_lanes()
                 .collect()
         })
         .collect();
-    let mut b_s1 = FactorizedBatchS1F32::new(n, m, active, 9406);
+    let mut b_s1 = FactorizedBatchS1F32::new(&model, active, 9406);
     assert!(b_s1.ray_res_stale());
     {
         let refs: Vec<&[[f64; 2]]> = u_lanes.iter().map(|v| v.as_slice()).collect();
@@ -2308,7 +2283,7 @@ fn public_step_sweeps_keeps_ray_res_fresh_and_zeros_inactive_local_field_lanes()
                 .collect()
         })
         .collect();
-    let mut b_s3 = FactorizedBatchS3F32::new(n, m, active, 9407);
+    let mut b_s3 = FactorizedBatchS3F32::new(&model, active, 9407);
     assert!(b_s3.ray_res_stale());
     {
         let refs: Vec<&[[f64; 4]]> = q_lanes.iter().map(|v| v.as_slice()).collect();
@@ -2345,7 +2320,7 @@ fn public_step_sweeps_keeps_ray_res_fresh_and_zeros_inactive_local_field_lanes()
 #[should_panic(expected = "ray_res is stale")]
 fn local_field_lanes_panics_when_ray_res_is_stale_s1() {
     let model = build_random_factorized(12, 3, 3, 0.8, 0.3, 9408);
-    let b_s1 = FactorizedBatchS1F32::new(model.num_vars(), model.num_meas(), 3, 1);
+    let b_s1 = FactorizedBatchS1F32::new(&model, 3, 1);
     assert!(b_s1.ray_res_stale());
     let _ = b_s1.local_field_lanes(&model, 0);
 }
@@ -2354,7 +2329,7 @@ fn local_field_lanes_panics_when_ray_res_is_stale_s1() {
 #[should_panic(expected = "ray_res is stale")]
 fn local_field_lanes_panics_when_ray_res_is_stale_s3() {
     let model = build_random_factorized(12, 3, 3, 0.8, 0.3, 9409);
-    let b_s3 = FactorizedBatchS3F32::new(model.num_vars(), model.num_meas(), 3, 2);
+    let b_s3 = FactorizedBatchS3F32::new(&model, 3, 2);
     assert!(b_s3.ray_res_stale());
     let _ = b_s3.local_field_lanes(&model, 0);
 }

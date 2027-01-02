@@ -107,24 +107,24 @@ fn ref_unfused_align_and_binarize_f64(
 ) {
     const K: usize = 64;
     const RAD_TO_U16_F64: f64 = 65536.0 / (2.0 * std::f64::consts::PI);
-    let vecs = &mut rep.cont.0;
     let n = graph.num_nodes();
-    assert_eq!(vecs.len(), n);
     let mut tmp_bits = vec![0u64; graph.num_words()];
+    let mut bits = vec![0u64; graph.num_words()];
+    let vecs = rep.state().0.clone();
+    assert_eq!(vecs.len(), n);
 
-    rep.bits.fill(0);
     for (i, v) in vecs.iter().enumerate() {
         if v[0] >= 0.0 {
-            rep.bits[i >> 6] |= 1u64 << (i & 63);
+            bits[i >> 6] |= 1u64 << (i & 63);
         }
     }
     if graph.has_fields() {
-        rep.cut = graph.calculate_cut_bits(&rep.bits);
-        rep.cont_flipped = false;
+        let cut = graph.calculate_cut_bits(&bits);
+        rep.set_bits_and_cut(bits, cut);
         return;
     }
 
-    let mut best_cut = graph.calculate_cut_bits(&rep.bits);
+    let mut best_cut = graph.calculate_cut_bits(&bits);
     let mut best_normal = [1.0_f64, 0.0, 0.0, 0.0];
     let mut need_householder = false;
 
@@ -258,19 +258,21 @@ fn ref_unfused_align_and_binarize_f64(
         }
     }
 
+    let mut vecs = vecs;
     if need_householder {
-        householder_align_to_e0_f64(vecs, best_normal);
-        rep.bits.fill(0);
+        householder_align_to_e0_f64(&mut vecs, best_normal);
+        bits.fill(0);
         for (i, v) in vecs.iter().enumerate() {
             if v[0] >= 0.0 {
-                rep.bits[i >> 6] |= 1u64 << (i & 63);
+                bits[i >> 6] |= 1u64 << (i & 63);
             }
         }
-        rep.cut = graph.calculate_cut_bits(&rep.bits);
+        let cut = graph.calculate_cut_bits(&bits);
+        *rep.state_mut() = S3ReplicaF64(vecs);
+        rep.set_bits_and_cut(bits, cut);
     } else {
-        rep.cut = best_cut;
+        rep.set_bits_and_cut(bits, best_cut);
     }
-    rep.cont_flipped = false;
 }
 
 #[test]
@@ -460,19 +462,19 @@ fn fused_align_and_binarize_s3_matches_unfused_reference_for_f64_and_f32() {
             assert_eq!(next_ref, rng_f64.next_u64());
             assert_eq!(next_ref, rng_f32.next_u64());
 
-            assert_eq!(rep_f64.cut, rep_ref.cut);
-            assert_eq!(rep_f64.bits, rep_ref.bits);
-            assert_eq!(rep_f64.cont.0, rep_ref.cont.0);
-            assert_eq!(rep_f64.cut, graph.calculate_cut_bits(&rep_f64.bits));
+            assert_eq!(rep_f64.cut(), rep_ref.cut());
+            assert_eq!(rep_f64.bits(), rep_ref.bits());
+            assert_eq!(rep_f64.state().0, rep_ref.state().0);
+            assert_eq!(rep_f64.cut(), graph.calculate_cut_bits(rep_f64.bits()));
 
-            assert_eq!(rep_f32.cut, graph.calculate_cut_bits(&rep_f32.bits));
-            assert_eq!(rep_f32.cut, rep_ref.cut);
-            assert_eq!(rep_f32.bits, rep_ref.bits);
+            assert_eq!(rep_f32.cut(), graph.calculate_cut_bits(rep_f32.bits()));
+            assert_eq!(rep_f32.cut(), rep_ref.cut());
+            assert_eq!(rep_f32.bits(), rep_ref.bits());
             for i in 0..n {
-                let bit = ((rep_f32.bits[i >> 6] >> (i & 63)) & 1) != 0;
-                assert_eq!(bit, rep_f32.cont.0[i][0] >= 0.0_f32);
+                let bit = ((rep_f32.bits()[i >> 6] >> (i & 63)) & 1) != 0;
+                assert_eq!(bit, rep_f32.state().0[i][0] >= 0.0_f32);
                 for c in 0..4 {
-                    assert_eq!(rep_f32.cont.0[i][c], rep_ref.cont.0[i][c] as f32);
+                    assert_eq!(rep_f32.state().0[i][c], rep_ref.state().0[i][c] as f32);
                 }
             }
         }
@@ -488,8 +490,8 @@ fn fused_align_and_binarize_s3_matches_unfused_reference_for_f64_and_f32() {
     let mut rng = ChaCha8Rng::seed_from_u64(77);
     let mut scratch = S3AlignScratch::default();
     align_and_binarize_s3_emergent_plane_f32(&g_neg, &mut rep_neg, 4, &mut rng, &mut scratch);
-    assert_eq!(rep_neg.cut, 1);
-    assert_eq!(rep_neg.cut, g_neg.calculate_cut_bits(&rep_neg.bits));
+    assert_eq!(rep_neg.cut(), 1);
+    assert_eq!(rep_neg.cut(), g_neg.calculate_cut_bits(rep_neg.bits()));
 }
 
 #[test]
@@ -643,7 +645,7 @@ fn solve_s3_f32_w8_handles_no_rgcx_single_thread_partial_batches_and_dirty_gatin
             for (batch, rep_chunk) in manual_batches.iter().zip(manual_reps.chunks_mut(8)) {
                 let mut dst: Vec<&mut [[f64; 4]]> = rep_chunk
                     .iter_mut()
-                    .map(|rep| rep.cont.0.as_mut_slice())
+                    .map(|rep| rep.state_mut().0.as_mut_slice())
                     .collect();
                 batch.unpack_into(&mut dst);
             }
@@ -661,13 +663,14 @@ fn solve_s3_f32_w8_handles_no_rgcx_single_thread_partial_batches_and_dirty_gatin
                     cfg_no_rgcx_1.s3_random_cuts,
                     &mut rng,
                 );
-                if rep.cut > manual_best_cut {
-                    manual_best_cut = rep.cut;
-                    manual_best_bits.clone_from(&rep.bits);
+                if rep.cut() > manual_best_cut {
+                    manual_best_cut = rep.cut();
+                    manual_best_bits.clear();
+                    manual_best_bits.extend_from_slice(rep.bits());
                 }
             }
         }
-        let manual_cuts: Vec<i64> = manual_reps.iter().map(|r| r.cut).collect();
+        let manual_cuts: Vec<i64> = manual_reps.iter().map(|r| r.cut()).collect();
         assert_eq!(res_no_rgcx_1.best_cut, manual_best_cut);
         assert_eq!(res_no_rgcx_1.best_bits, manual_best_bits);
         assert_eq!(res_no_rgcx_1.cuts, manual_cuts);
@@ -769,7 +772,7 @@ fn solve_s3_f32_w8_handles_no_rgcx_single_thread_partial_batches_and_dirty_gatin
                 for (batch, rep_chunk) in f_batches.iter().zip(f_reps.chunks_mut(8)) {
                     let mut dst: Vec<&mut [[f64; 4]]> = rep_chunk
                         .iter_mut()
-                        .map(|rep| rep.cont.0.as_mut_slice())
+                        .map(|rep| rep.state_mut().0.as_mut_slice())
                         .collect();
                     batch.unpack_into(&mut dst);
                 }
@@ -782,13 +785,14 @@ fn solve_s3_f32_w8_handles_no_rgcx_single_thread_partial_batches_and_dirty_gatin
                         ^ 0x517C_C1B7_2722_0A95;
                     let mut rng = ChaCha8Rng::seed_from_u64(align_seed);
                     ref_unfused_align_and_binarize_f64(&g_field, rep, cfg1.s3_random_cuts, &mut rng);
-                    if rep.cut > f_best_cut {
-                        f_best_cut = rep.cut;
-                        f_best_bits.clone_from(&rep.bits);
+                    if rep.cut() > f_best_cut {
+                        f_best_cut = rep.cut();
+                        f_best_bits.clear();
+                        f_best_bits.extend_from_slice(rep.bits());
                     }
                 }
             }
-            let f_cuts: Vec<i64> = f_reps.iter().map(|r| r.cut).collect();
+            let f_cuts: Vec<i64> = f_reps.iter().map(|r| r.cut()).collect();
             assert_eq!(rf1.best_cut, f_best_cut);
             assert_eq!(rf1.best_bits, f_best_bits);
             assert_eq!(rf1.cuts, f_cuts);
@@ -896,7 +900,7 @@ fn s3_replica_f32_direct_trait_ops_and_rgcx_all_schedule() {
             RgcxReplica::new_for_graph(&g, bits, cut, S3ReplicaF32(vecs))
         })
         .collect();
-    let sum_before: i64 = reps.iter().map(|r| r.cut).sum();
+    let sum_before: i64 = reps.iter().map(|r| r.cut()).sum();
     let mut reps_par = reps.clone();
 
     let mut eng_seq = RgcxEngine::new(&g, 12, false);
@@ -905,12 +909,12 @@ fn s3_replica_f32_direct_trait_ops_and_rgcx_all_schedule() {
     let (st_par, d_par) = eng_par.run_pass(&g, &mut reps_par, true, PairSchedule::All);
     assert_eq!(st_seq, st_par);
     assert_eq!(d_seq, d_par);
-    let sum_after: i64 = reps.iter().map(|r| r.cut).sum();
+    let sum_after: i64 = reps.iter().map(|r| r.cut()).sum();
     assert_eq!(sum_before, sum_after);
     for (ra, rb) in reps.iter().zip(reps_par.iter()) {
-        assert_eq!(ra.cut, g.calculate_cut_bits(&ra.bits));
-        assert_eq!(ra.cut, rb.cut);
-        assert_eq!(ra.bits, rb.bits);
-        assert_eq!(ra.cont, rb.cont);
+        assert_eq!(ra.cut(), g.calculate_cut_bits(ra.bits()));
+        assert_eq!(ra.cut(), rb.cut());
+        assert_eq!(ra.bits(), rb.bits());
+        assert_eq!(ra.state(), rb.state());
     }
 }

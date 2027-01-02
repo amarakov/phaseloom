@@ -273,7 +273,7 @@ fn csr_and_unit_deg4_expose_identical_torus_recognition_certification_and_msc() 
             .collect();
         let mut reps_csr: Vec<RgcxReplica<()>> = reps_unit
             .iter()
-            .map(|r| RgcxReplica::new_for_graph(&g_csr, r.bits.clone(), r.cut, ()))
+            .map(|r| RgcxReplica::new_for_graph(&g_csr, r.bits().to_vec(), r.cut(), ()))
             .collect();
 
         let mut batch_unit = MscBatchState::new(&msc_unit, 777);
@@ -292,7 +292,7 @@ fn csr_and_unit_deg4_expose_identical_torus_recognition_certification_and_msc() 
         batch_unit.unpack_to_replicas(&msc_unit, g_unit.num_words(), &mut reps_unit);
         batch_csr.unpack_to_replicas(&msc_csr, g_csr.num_words(), &mut reps_csr);
         for (ru, rc) in reps_unit.iter().zip(reps_csr.iter()) {
-            assert_eq!(ru.bits, rc.bits);
+            assert_eq!(ru.bits(), rc.bits());
         }
 
         let mut single_unit = [0x0123_4567_89AB_CDEFu64 & g_unit.last_word_mask()];

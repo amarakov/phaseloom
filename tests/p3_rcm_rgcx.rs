@@ -397,7 +397,7 @@ fn reference_butterfly2_seq(
         order.clear();
         order.extend(0..r);
         order.sort_unstable_by(|&a, &b| {
-            replicas[b].cut.cmp(&replicas[a].cut).then_with(|| a.cmp(&b))
+            replicas[b].cut().cmp(&replicas[a].cut()).then_with(|| a.cmp(&b))
         });
         let rounds = build_butterfly_rounds(r, coarse_to_fine);
         for round in rounds {
@@ -496,18 +496,20 @@ fn zero_move_rgcx_matches_reference_bit_for_bit_and_tracks_exact_dirty_mask() {
 
         let (st_seq, dirty_seq) = eng_seq.run_pass(g, &mut seq_reps, false, PairSchedule::Butterfly2);
         let (st_par, dirty_par) = eng_par.run_pass(g, &mut par_reps, true, PairSchedule::Butterfly2);
+        let dirty_seq: Vec<bool> = dirty_seq.into_iter().map(|e| e.needs_repack()).collect();
+        let dirty_par: Vec<bool> = dirty_par.into_iter().map(|e| e.needs_repack()).collect();
 
         assert_eq!(st_seq, ref_stats);
         assert_eq!(st_par, ref_stats);
         assert_eq!(dirty_seq, ref_dirty);
         assert_eq!(dirty_par, ref_dirty);
         for i in 0..r {
-            assert_eq!(seq_reps[i].cut, ref_reps[i].cut);
-            assert_eq!(seq_reps[i].bits, ref_reps[i].bits);
-            assert_eq!(seq_reps[i].cont, ref_reps[i].cont);
-            assert_eq!(par_reps[i].cut, ref_reps[i].cut);
-            assert_eq!(par_reps[i].bits, ref_reps[i].bits);
-            assert_eq!(par_reps[i].cont, ref_reps[i].cont);
+            assert_eq!(seq_reps[i].cut(), ref_reps[i].cut());
+            assert_eq!(seq_reps[i].bits(), ref_reps[i].bits());
+            assert_eq!(seq_reps[i].state(), ref_reps[i].state());
+            assert_eq!(par_reps[i].cut(), ref_reps[i].cut());
+            assert_eq!(par_reps[i].bits(), ref_reps[i].bits());
+            assert_eq!(par_reps[i].state(), ref_reps[i].state());
         }
 
         let mut all_seq_reps = base_s1.clone();
@@ -519,9 +521,9 @@ fn zero_move_rgcx_matches_reference_bit_for_bit_and_tracks_exact_dirty_mask() {
         assert_eq!(all_st_seq, all_st_par);
         assert_eq!(all_dirty_seq, all_dirty_par);
         for i in 0..r {
-            assert_eq!(all_seq_reps[i].cut, all_par_reps[i].cut);
-            assert_eq!(all_seq_reps[i].bits, all_par_reps[i].bits);
-            assert_eq!(all_seq_reps[i].cont, all_par_reps[i].cont);
+            assert_eq!(all_seq_reps[i].cut(), all_par_reps[i].cut());
+            assert_eq!(all_seq_reps[i].bits(), all_par_reps[i].bits());
+            assert_eq!(all_seq_reps[i].state(), all_par_reps[i].state());
         }
     }
 
@@ -537,9 +539,9 @@ fn zero_move_rgcx_matches_reference_bit_for_bit_and_tracks_exact_dirty_mask() {
     assert_eq!(s3_st_seq, s3_st_par);
     assert_eq!(s3_dirty_seq, s3_dirty_par);
     for i in 0..16 {
-        assert_eq!(s3_seq[i].cut, s3_par[i].cut);
-        assert_eq!(s3_seq[i].bits, s3_par[i].bits);
-        assert_eq!(s3_seq[i].cont, s3_par[i].cont);
+        assert_eq!(s3_seq[i].cut(), s3_par[i].cut());
+        assert_eq!(s3_seq[i].bits(), s3_par[i].bits());
+        assert_eq!(s3_seq[i].state(), s3_par[i].state());
     }
 
     let single = make_random_s1_replicas(&g_unit, 1, 555).pop().unwrap();
@@ -552,7 +554,7 @@ fn zero_move_rgcx_matches_reference_bit_for_bit_and_tracks_exact_dirty_mask() {
         let (st_p, d_p) = eng_id_par.run_pass(&g_unit, &mut identical_par, true, schedule);
         assert_eq!(st_s, st_p);
         assert_eq!(st_s.exchanged_clusters, 0);
-        assert!(d_s.iter().all(|&d| !d));
+        assert!(d_s.iter().all(|e| !e.is_modified()));
         assert_eq!(d_s, d_p);
     }
 }
@@ -626,4 +628,82 @@ fn rcm_span_inflation_guard_skips_tight_multicolor_and_reorders_scrambled_copy()
     .unwrap();
     assert!(prep_scram.new_to_old.is_some());
     assert!(prep_scram.coloring.is_contiguous(n));
+}
+
+#[test]
+fn issue48_packed_rgcx_estimate_and_general_metropolis_global_flip_parity() {
+    use phaseloom::rgcx::{estimate_rgcx_workspace_bytes, ReplicaEffect};
+    use phaseloom::solver::{estimate_s3_f32_working_set_bytes, run_single_trial};
+
+    let n_big = 100_000_000usize;
+    let old_ws_nf = n_big.div_ceil(64) * 8 + n_big * 2 + (n_big / 2) * 4;
+    let new_ws_nf = estimate_rgcx_workspace_bytes(n_big, false);
+    assert_eq!(old_ws_nf - new_ws_nf, 187_500_000);
+
+    let ws_s3_rgcx = estimate_s3_f32_working_set_bytes(n_big, false, 16, false, 4, 8);
+    let ws_s3_no_rgcx = estimate_s3_f32_working_set_bytes(n_big, false, 16, true, 4, 8);
+    let chunk_desc_ro = n_big.div_ceil(4096) * (272 + 640);
+    assert!(ws_s3_rgcx > ws_s3_no_rgcx);
+    assert_eq!(
+        ws_s3_rgcx - ws_s3_no_rgcx + chunk_desc_ro,
+        16 * n_big * 16 + 8 * new_ws_nf
+    );
+
+    let n_disc = 131usize;
+    let mut edges = Vec::new();
+    for i in 0..64usize {
+        edges.push((i as u32, ((i + 1) % 64) as u32, 1));
+    }
+    for i in 64..n_disc {
+        let j = 64 + ((i - 64 + 1) % (n_disc - 64));
+        edges.push((i as u32, j as u32, -1));
+    }
+    let g_disc = Graph::from_edges_csr(n_disc, edges).unwrap();
+    let vc_disc = VertexColoring::compute(&g_disc);
+    let prof_disc = GraphProfile::analyze(&g_disc, &vc_disc);
+
+    let mut cfg = SolveConfig::auto_for(&prof_disc, false);
+    cfg.kernel = KernelKind::MetropolisMsc;
+    cfg.replicas = 16;
+    cfg.sweeps = 64;
+    cfg.warmup_sweeps = 8;
+    cfg.interval = 8;
+    cfg.no_rgcx = false;
+    cfg.pair_schedule = PairSchedule::Butterfly2;
+
+    let prep = PreparedSolver::build_with_rcm(
+        g_disc.clone(),
+        vc_disc,
+        prof_disc,
+        KernelKind::MetropolisMsc,
+        None,
+        false,
+    )
+    .unwrap();
+    let r_seq = run_single_trial(&prep, &cfg, 0, 777, None, false, false);
+    let r_par = run_single_trial(&prep, &cfg, 0, 777, None, false, true);
+    assert_eq!(r_seq.best_cut, r_par.best_cut);
+    assert_eq!(r_seq.best_bits, r_par.best_bits);
+    assert_eq!(r_seq.best_cut, g_disc.calculate_cut_bits(&r_seq.best_bits));
+    assert_eq!(r_seq.state_fingerprint, r_par.state_fingerprint);
+    assert_eq!(r_seq.checkpoints.len(), r_par.checkpoints.len());
+    assert!(r_seq.rgcx_calls > 0);
+
+    let mut reps = make_random_s1_replicas(&g_disc, 4, 909);
+    let mut comp_bits = reps[0].bits().to_vec();
+    for w in &mut comp_bits {
+        *w = !*w;
+    }
+    if let Some(last) = comp_bits.last_mut() {
+        *last &= g_disc.last_word_mask();
+    }
+    let comp_phases: Vec<u16> = reps[0].state().0.iter().map(|&p| p ^ U16_HALF_TURN).collect();
+    let comp_cut = g_disc.calculate_cut_bits(&comp_bits);
+    reps[1] = RgcxReplica::new_for_graph(&g_disc, comp_bits, comp_cut, S1Replica(comp_phases));
+    let mut eng = RgcxEngine::new(&g_disc, 4, false);
+    let (_, effects) = eng.run_pass_with_continuous(&g_disc, &mut reps, false, PairSchedule::Butterfly2, false);
+    assert!(effects.iter().any(|e| matches!(e, ReplicaEffect::GlobalFlip | ReplicaEffect::ClusterExchange)));
+    for rep in &reps {
+        assert_eq!(rep.cut(), g_disc.calculate_cut_bits(rep.bits()));
+    }
 }

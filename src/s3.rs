@@ -2383,24 +2383,23 @@ pub fn align_and_binarize_s3_emergent_plane(
     rng: &mut ChaCha8Rng,
     scratch: &mut S3AlignScratch,
 ) {
+    let (bits, cont) = rep.bits_and_state_mut();
     let sel = align_select_s3_emergent_plane(
         graph,
-        rep.cont.0.as_slice(),
-        &mut rep.bits,
+        cont.0.as_slice(),
+        bits,
         num_random_cuts,
         rng,
         scratch,
     );
-    if sel.need_householder {
+    let new_cut = if sel.need_householder {
         let n = graph.num_nodes();
         let num_words = graph.num_words();
         match prepare_householder_op(sel.best_normal) {
-            HouseholderOp::Identity => {
-                rep.cut = sel.e0_cut;
-            }
+            HouseholderOp::Identity => sel.e0_cut,
             HouseholderOp::Negate => {
-                let vecs = &mut rep.cont.0;
-                for (w, word_slot) in rep.bits.iter_mut().take(num_words).enumerate() {
+                let vecs = &mut cont.0;
+                for (w, word_slot) in bits.iter_mut().take(num_words).enumerate() {
                     let base = w << 6;
                     let end = (base + 64).min(n);
                     let mut word = 0u64;
@@ -2415,11 +2414,11 @@ pub fn align_and_binarize_s3_emergent_plane(
                     }
                     *word_slot = word;
                 }
-                rep.cut = graph.calculate_cut_bits(&rep.bits);
+                graph.calculate_cut_bits(bits)
             }
             HouseholderOp::Reflect { w, inv_half_w2 } => {
-                let vecs = &mut rep.cont.0;
-                for (word_idx, word_slot) in rep.bits.iter_mut().take(num_words).enumerate() {
+                let vecs = &mut cont.0;
+                for (word_idx, word_slot) in bits.iter_mut().take(num_words).enumerate() {
                     let base = word_idx << 6;
                     let end = (base + 64).min(n);
                     let mut word = 0u64;
@@ -2436,13 +2435,14 @@ pub fn align_and_binarize_s3_emergent_plane(
                     }
                     *word_slot = word;
                 }
-                rep.cut = graph.calculate_cut_bits(&rep.bits);
+                graph.calculate_cut_bits(bits)
             }
         }
     } else {
-        rep.cut = sel.best_cut;
-    }
-    rep.cont_flipped = false;
+        sel.best_cut
+    };
+    *rep.bits_cut_mut().1 = new_cut;
+    rep.clear_lazy_flip();
 }
 
 pub fn align_and_binarize_s3_emergent_plane_f32(
@@ -2452,24 +2452,23 @@ pub fn align_and_binarize_s3_emergent_plane_f32(
     rng: &mut ChaCha8Rng,
     scratch: &mut S3AlignScratch,
 ) {
+    let (bits, cont) = rep.bits_and_state_mut();
     let sel = align_select_s3_emergent_plane(
         graph,
-        rep.cont.0.as_slice(),
-        &mut rep.bits,
+        cont.0.as_slice(),
+        bits,
         num_random_cuts,
         rng,
         scratch,
     );
-    if sel.need_householder {
+    let new_cut = if sel.need_householder {
         let n = graph.num_nodes();
         let num_words = graph.num_words();
         match prepare_householder_op(sel.best_normal) {
-            HouseholderOp::Identity => {
-                rep.cut = sel.e0_cut;
-            }
+            HouseholderOp::Identity => sel.e0_cut,
             HouseholderOp::Negate => {
-                let vecs = &mut rep.cont.0;
-                for (w, word_slot) in rep.bits.iter_mut().take(num_words).enumerate() {
+                let vecs = &mut cont.0;
+                for (w, word_slot) in bits.iter_mut().take(num_words).enumerate() {
                     let base = w << 6;
                     let end = (base + 64).min(n);
                     let mut word = 0u64;
@@ -2484,11 +2483,11 @@ pub fn align_and_binarize_s3_emergent_plane_f32(
                     }
                     *word_slot = word;
                 }
-                rep.cut = graph.calculate_cut_bits(&rep.bits);
+                graph.calculate_cut_bits(bits)
             }
             HouseholderOp::Reflect { w, inv_half_w2 } => {
-                let vecs = &mut rep.cont.0;
-                for (word_idx, word_slot) in rep.bits.iter_mut().take(num_words).enumerate() {
+                let vecs = &mut cont.0;
+                for (word_idx, word_slot) in bits.iter_mut().take(num_words).enumerate() {
                     let base = word_idx << 6;
                     let end = (base + 64).min(n);
                     let mut word = 0u64;
@@ -2510,13 +2509,14 @@ pub fn align_and_binarize_s3_emergent_plane_f32(
                     }
                     *word_slot = word;
                 }
-                rep.cut = graph.calculate_cut_bits(&rep.bits);
+                graph.calculate_cut_bits(bits)
             }
         }
     } else {
-        rep.cut = sel.best_cut;
-    }
-    rep.cont_flipped = false;
+        sel.best_cut
+    };
+    *rep.bits_cut_mut().1 = new_cut;
+    rep.clear_lazy_flip();
 }
 
 struct BatchBitsTask<'a, V: VecF32> {
@@ -2572,14 +2572,14 @@ pub(crate) fn align_and_binarize_s3_f32_batch_ro<V: VecF32>(
     let num_words = graph.num_words();
     assert_eq!(state.phases.len(), n);
     for rep in rep_chunk.iter() {
-        assert!(rep.bits.len() >= num_words);
+        assert!(rep.bits().len() >= num_words);
     }
 
     if graph.has_fields() {
         let num_chunks = n.div_ceil(CHUNK_NODES);
         let mut bits_iters: Vec<std::slice::ChunksMut<'_, u64>> = rep_chunk
             .iter_mut()
-            .map(|rep| rep.bits[..num_words].chunks_mut(CHUNK_WORDS))
+            .map(|rep| rep.bits_mut()[..num_words].chunks_mut(CHUNK_WORDS))
             .collect();
         let mut tasks: Vec<BatchBitsTask<'_, V>> = Vec::with_capacity(num_chunks);
         for p_chunk in state.phases.chunks(CHUNK_NODES) {
@@ -2620,11 +2620,12 @@ pub(crate) fn align_and_binarize_s3_f32_batch_ro<V: VecF32>(
             }
         }
         let eval_lane = |rep: &mut RgcxReplica<()>| {
-            if rep.bits.len() > num_words {
-                rep.bits[num_words..].fill(0);
+            let (bits, cut) = rep.bits_cut_mut();
+            if bits.len() > num_words {
+                bits[num_words..].fill(0);
             }
-            rep.cut = graph.calculate_cut_bits(&rep.bits);
-            rep.cont_flipped = false;
+            *cut = graph.calculate_cut_bits(bits);
+            rep.clear_lazy_flip();
         };
         if parallel && count > 1 {
             rep_chunk.par_iter_mut().for_each(eval_lane);
@@ -2659,7 +2660,7 @@ pub(crate) fn align_and_binarize_s3_f32_batch_ro<V: VecF32>(
         }
         let mut bits_iters: Vec<std::slice::ChunksMut<'_, u64>> = rep_chunk
             .iter_mut()
-            .map(|rep| rep.bits[..num_words].chunks_mut(CHUNK_WORDS))
+            .map(|rep| rep.bits_mut()[..num_words].chunks_mut(CHUNK_WORDS))
             .collect();
         let mut tasks: Vec<BatchV1U16Task<'_, V>> = Vec::with_capacity(num_chunks);
         for p_chunk in state.phases.chunks(CHUNK_NODES) {
@@ -2765,7 +2766,7 @@ pub(crate) fn align_and_binarize_s3_f32_batch_ro<V: VecF32>(
         }
         let mut bits_iters: Vec<std::slice::ChunksMut<'_, u64>> = rep_chunk
             .iter_mut()
-            .map(|rep| rep.bits[..num_words].chunks_mut(CHUNK_WORDS))
+            .map(|rep| rep.bits_mut()[..num_words].chunks_mut(CHUNK_WORDS))
             .collect();
         let mut tasks: Vec<BatchV1U64Task<'_, V>> = Vec::with_capacity(num_chunks);
         for p_chunk in state.phases.chunks(CHUNK_NODES) {
@@ -2858,8 +2859,8 @@ pub(crate) fn align_and_binarize_s3_f32_batch_ro<V: VecF32>(
     };
 
     for rep in rep_chunk.iter_mut() {
-        if rep.bits.len() > num_words {
-            rep.bits[num_words..].fill(0);
+        if rep.bits().len() > num_words {
+            rep.bits_mut()[num_words..].fill(0);
         }
     }
 
@@ -3224,7 +3225,7 @@ pub(crate) fn align_and_binarize_s3_f32_batch_ro<V: VecF32>(
         if sel.need_householder {
             match prepare_householder_op(sel.best_normal) {
                 HouseholderOp::Identity => {
-                    rep.cut = sel.e0_cut;
+                    *rep.bits_cut_mut().1 = sel.e0_cut;
                 }
                 op => {
                     ops[l] = Some(op);
@@ -3232,14 +3233,14 @@ pub(crate) fn align_and_binarize_s3_f32_batch_ro<V: VecF32>(
                 }
             }
         } else {
-            rep.cut = sel.best_cut;
+            *rep.bits_cut_mut().1 = sel.best_cut;
         }
     }
 
     if any_rebinarize {
         let mut bits_iters: Vec<std::slice::ChunksMut<'_, u64>> = rep_chunk
             .iter_mut()
-            .map(|rep| rep.bits[..num_words].chunks_mut(CHUNK_WORDS))
+            .map(|rep| rep.bits_mut()[..num_words].chunks_mut(CHUNK_WORDS))
             .collect();
         let mut tasks: Vec<BatchBitsTask<'_, V>> = Vec::with_capacity(num_chunks);
         for p_chunk in state.phases.chunks(CHUNK_NODES) {
@@ -3312,7 +3313,8 @@ pub(crate) fn align_and_binarize_s3_f32_batch_ro<V: VecF32>(
 
         let eval_e3 = |(l, rep): (usize, &mut RgcxReplica<()>)| {
             if ops[l].is_some() {
-                rep.cut = graph.calculate_cut_bits(&rep.bits);
+                let (bits, cut) = rep.bits_cut_mut();
+                *cut = graph.calculate_cut_bits(bits);
             }
         };
         if parallel && count > 1 {
@@ -3325,7 +3327,7 @@ pub(crate) fn align_and_binarize_s3_f32_batch_ro<V: VecF32>(
     }
 
     for rep in rep_chunk.iter_mut() {
-        rep.cont_flipped = false;
+        rep.clear_lazy_flip();
     }
 }
 
@@ -3382,14 +3384,14 @@ pub(crate) fn align_and_binarize_s3_f64_batch_ro<V: VecF64>(
     let num_words = graph.num_words();
     assert_eq!(state.phases.len(), n);
     for rep in rep_chunk.iter() {
-        assert!(rep.bits.len() >= num_words);
+        assert!(rep.bits().len() >= num_words);
     }
 
     if graph.has_fields() {
         let num_chunks = n.div_ceil(CHUNK_NODES);
         let mut bits_iters: Vec<std::slice::ChunksMut<'_, u64>> = rep_chunk
             .iter_mut()
-            .map(|rep| rep.bits[..num_words].chunks_mut(CHUNK_WORDS))
+            .map(|rep| rep.bits_mut()[..num_words].chunks_mut(CHUNK_WORDS))
             .collect();
         let mut tasks: Vec<F64BatchBitsTask<'_, V>> = Vec::with_capacity(num_chunks);
         for p_chunk in state.phases.chunks(CHUNK_NODES) {
@@ -3430,11 +3432,12 @@ pub(crate) fn align_and_binarize_s3_f64_batch_ro<V: VecF64>(
             }
         }
         let eval_lane = |rep: &mut RgcxReplica<()>| {
-            if rep.bits.len() > num_words {
-                rep.bits[num_words..].fill(0);
+            let (bits, cut) = rep.bits_cut_mut();
+            if bits.len() > num_words {
+                bits[num_words..].fill(0);
             }
-            rep.cut = graph.calculate_cut_bits(&rep.bits);
-            rep.cont_flipped = false;
+            *cut = graph.calculate_cut_bits(bits);
+            rep.clear_lazy_flip();
         };
         if parallel && count > 1 {
             rep_chunk.par_iter_mut().for_each(eval_lane);
@@ -3469,7 +3472,7 @@ pub(crate) fn align_and_binarize_s3_f64_batch_ro<V: VecF64>(
         }
         let mut bits_iters: Vec<std::slice::ChunksMut<'_, u64>> = rep_chunk
             .iter_mut()
-            .map(|rep| rep.bits[..num_words].chunks_mut(CHUNK_WORDS))
+            .map(|rep| rep.bits_mut()[..num_words].chunks_mut(CHUNK_WORDS))
             .collect();
         let mut tasks: Vec<F64BatchV1U16Task<'_, V>> = Vec::with_capacity(num_chunks);
         for p_chunk in state.phases.chunks(CHUNK_NODES) {
@@ -3575,7 +3578,7 @@ pub(crate) fn align_and_binarize_s3_f64_batch_ro<V: VecF64>(
         }
         let mut bits_iters: Vec<std::slice::ChunksMut<'_, u64>> = rep_chunk
             .iter_mut()
-            .map(|rep| rep.bits[..num_words].chunks_mut(CHUNK_WORDS))
+            .map(|rep| rep.bits_mut()[..num_words].chunks_mut(CHUNK_WORDS))
             .collect();
         let mut tasks: Vec<F64BatchV1U64Task<'_, V>> = Vec::with_capacity(num_chunks);
         for p_chunk in state.phases.chunks(CHUNK_NODES) {
@@ -3668,8 +3671,8 @@ pub(crate) fn align_and_binarize_s3_f64_batch_ro<V: VecF64>(
     };
 
     for rep in rep_chunk.iter_mut() {
-        if rep.bits.len() > num_words {
-            rep.bits[num_words..].fill(0);
+        if rep.bits().len() > num_words {
+            rep.bits_mut()[num_words..].fill(0);
         }
     }
 
@@ -4021,7 +4024,7 @@ pub(crate) fn align_and_binarize_s3_f64_batch_ro<V: VecF64>(
         if sel.need_householder {
             match prepare_householder_op(sel.best_normal) {
                 HouseholderOp::Identity => {
-                    rep.cut = sel.e0_cut;
+                    *rep.bits_cut_mut().1 = sel.e0_cut;
                 }
                 op => {
                     ops[l] = Some(op);
@@ -4029,14 +4032,14 @@ pub(crate) fn align_and_binarize_s3_f64_batch_ro<V: VecF64>(
                 }
             }
         } else {
-            rep.cut = sel.best_cut;
+            *rep.bits_cut_mut().1 = sel.best_cut;
         }
     }
 
     if any_rebinarize {
         let mut bits_iters: Vec<std::slice::ChunksMut<'_, u64>> = rep_chunk
             .iter_mut()
-            .map(|rep| rep.bits[..num_words].chunks_mut(CHUNK_WORDS))
+            .map(|rep| rep.bits_mut()[..num_words].chunks_mut(CHUNK_WORDS))
             .collect();
         let mut tasks: Vec<F64BatchBitsTask<'_, V>> = Vec::with_capacity(num_chunks);
         for p_chunk in state.phases.chunks(CHUNK_NODES) {
@@ -4108,7 +4111,8 @@ pub(crate) fn align_and_binarize_s3_f64_batch_ro<V: VecF64>(
 
         let eval_e3 = |(l, rep): (usize, &mut RgcxReplica<()>)| {
             if ops[l].is_some() {
-                rep.cut = graph.calculate_cut_bits(&rep.bits);
+                let (bits, cut) = rep.bits_cut_mut();
+                *cut = graph.calculate_cut_bits(bits);
             }
         };
         if parallel && count > 1 {
@@ -4121,7 +4125,7 @@ pub(crate) fn align_and_binarize_s3_f64_batch_ro<V: VecF64>(
     }
 
     for rep in rep_chunk.iter_mut() {
-        rep.cont_flipped = false;
+        rep.clear_lazy_flip();
     }
 }
 
@@ -5265,9 +5269,10 @@ fn run_s3_f32_w8_loop(
             align_s += t1.elapsed().as_secs_f64();
 
             for rep in &replicas {
-                if rep.cut > best_cut_overall {
-                    best_cut_overall = rep.cut;
-                    best_bits_overall.clone_from(&rep.bits);
+                if rep.cut() > best_cut_overall {
+                    best_cut_overall = rep.cut();
+                    best_bits_overall.clear();
+                    best_bits_overall.extend_from_slice(rep.bits());
                 }
             }
             if stop_on_target && target_cut.is_some_and(|t| best_cut_overall >= t) {
@@ -5276,7 +5281,7 @@ fn run_s3_f32_w8_loop(
             pass_idx += 1;
         }
 
-        let cuts: Vec<i64> = replicas.iter().map(|rep| rep.cut).collect();
+        let cuts: Vec<i64> = replicas.iter().map(|rep| rep.cut()).collect();
         return S3FastLoopOutput {
             best_cut: best_cut_overall,
             best_bits: best_bits_overall,
@@ -5359,7 +5364,7 @@ fn run_s3_f32_w8_loop(
                     let mut dst: [&mut [[f32; 4]]; 8] = Default::default();
                     let count = rep_chunk.len();
                     for (slot, rep) in dst.iter_mut().zip(rep_chunk.iter_mut()) {
-                        *slot = rep.cont.0.as_mut_slice();
+                        *slot = rep.state_mut().0.as_mut_slice();
                     }
                     batch.unpack_into_f32(&mut dst[..count]);
                 };
@@ -5397,9 +5402,10 @@ fn run_s3_f32_w8_loop(
         align_s += t1.elapsed().as_secs_f64();
 
         for rep in &replicas {
-            if rep.cut > best_cut_overall {
-                best_cut_overall = rep.cut;
-                best_bits_overall.clone_from(&rep.bits);
+            if rep.cut() > best_cut_overall {
+                best_cut_overall = rep.cut();
+                best_bits_overall.clear();
+                best_bits_overall.extend_from_slice(rep.bits());
             }
         }
         if stop_on_target && target_cut.is_some_and(|t| best_cut_overall >= t) {
@@ -5408,16 +5414,22 @@ fn run_s3_f32_w8_loop(
 
         let eng = engine.get_or_insert_with(|| RgcxEngine::<S3ReplicaF32>::new(graph, r, parallel));
         let t2 = Instant::now();
-        let (cur_pass, dirty) =
-            eng.run_pass(graph, &mut replicas, parallel, cfg.pair_schedule);
+        let (cur_pass, effects) = eng.run_pass_with_continuous(
+            graph,
+            &mut replicas,
+            parallel,
+            cfg.pair_schedule,
+            sweep < cfg.sweeps,
+        );
         rgcx_calls += 1;
         pass_stats.accumulate(cur_pass);
         rgcx_s += t2.elapsed().as_secs_f64();
 
         for rep in &replicas {
-            if rep.cut > best_cut_overall {
-                best_cut_overall = rep.cut;
-                best_bits_overall.clone_from(&rep.bits);
+            if rep.cut() > best_cut_overall {
+                best_cut_overall = rep.cut();
+                best_bits_overall.clear();
+                best_bits_overall.extend_from_slice(rep.bits());
             }
         }
         if stop_on_target && target_cut.is_some_and(|t| best_cut_overall >= t) {
@@ -5434,12 +5446,12 @@ fn run_s3_f32_w8_loop(
                               start: usize,
                               width: usize,
                               rep_chunk: &[RgcxReplica<S3ReplicaF32>]| {
-                if !dirty[start..start + width].iter().any(|&d| d) {
+                if !effects[start..start + width].iter().any(|e| e.needs_repack()) {
                     return;
                 }
                 let mut src: [&[[f32; 4]]; 8] = [&[]; 8];
                 for (slot, rep) in src.iter_mut().zip(rep_chunk.iter()) {
-                    *slot = rep.cont.0.as_slice();
+                    *slot = rep.state().0.as_slice();
                 }
                 batch.pack_from_f32(&src[..width]);
             };
@@ -5465,7 +5477,7 @@ fn run_s3_f32_w8_loop(
         pass_idx += 1;
     }
 
-    let cuts: Vec<i64> = replicas.iter().map(|rep| rep.cut).collect();
+    let cuts: Vec<i64> = replicas.iter().map(|rep| rep.cut()).collect();
     S3FastLoopOutput {
         best_cut: best_cut_overall,
         best_bits: best_bits_overall,
@@ -5775,9 +5787,9 @@ mod tests {
         let mut scratch = S3AlignScratch::default();
         align_and_binarize_s3_emergent_plane(&g, &mut rep, 4, &mut rng, &mut scratch);
 
-        let after_dot = dot_arr(&rep.cont.0[0], &rep.cont.0[5]);
+        let after_dot = dot_arr(&rep.state().0[0], &rep.state().0[5]);
         assert!((before_dot - after_dot).abs() < 1e-12);
-        assert_eq!(rep.cut, g.calculate_cut_bits(&rep.bits));
+        assert_eq!(rep.cut(), g.calculate_cut_bits(rep.bits()));
     }
 
     #[test]
@@ -5807,17 +5819,17 @@ mod tests {
         let mut rng = ChaCha8Rng::seed_from_u64(17);
         let mut scratch = S3AlignScratch::default();
         align_and_binarize_s3_emergent_plane(&g_pos, &mut rep_pos, 4, &mut rng, &mut scratch);
-        assert_eq!(rep_pos.cont.0, out_pos);
-        assert_eq!(rep_pos.cut, 1);
-        assert_eq!(g_pos.ising_energy_from_objective(rep_pos.cut), -1);
-        assert_eq!(rep_pos.bits[0] & 1, 0);
+        assert_eq!(rep_pos.state().0, out_pos);
+        assert_eq!(rep_pos.cut(), 1);
+        assert_eq!(g_pos.ising_energy_from_objective(rep_pos.cut()), -1);
+        assert_eq!(rep_pos.bits()[0] & 1, 0);
 
         let mut rep_neg = RgcxReplica::new(vec![0u64; 1], 0, S3ReplicaF64(out_neg.clone()));
         align_and_binarize_s3_emergent_plane(&g_neg, &mut rep_neg, 4, &mut rng, &mut scratch);
-        assert_eq!(rep_neg.cont.0, out_neg);
-        assert_eq!(rep_neg.cut, 1);
-        assert_eq!(g_neg.ising_energy_from_objective(rep_neg.cut), -1);
-        assert_eq!(rep_neg.bits[0] & 1, 1);
+        assert_eq!(rep_neg.state().0, out_neg);
+        assert_eq!(rep_neg.cut(), 1);
+        assert_eq!(g_neg.ising_energy_from_objective(rep_neg.cut()), -1);
+        assert_eq!(rep_neg.bits()[0] & 1, 1);
 
         let g_tie = Graph::from_edges_and_fields(2, vec![(0, 1, 1)], vec![-1, 0]).unwrap();
         let s3_tie = S3ColorGraph::from_graph(&g_tie, &VertexColoring::compute(&g_tie));
@@ -6123,7 +6135,7 @@ mod tests {
                     {
                         let mut dst: Vec<&mut [[f64; 4]]> = ref_reps
                             .iter_mut()
-                            .map(|r| r.cont.0.as_mut_slice())
+                            .map(|r| r.state_mut().0.as_mut_slice())
                             .collect();
                         st4.unpack_into(&mut dst);
                     }
@@ -6150,9 +6162,9 @@ mod tests {
                             par,
                         );
                         for (rr, rf) in ro_reps.iter().zip(ref_reps.iter()) {
-                            assert_eq!(rr.cut, rf.cut);
-                            assert_eq!(rr.bits, rf.bits);
-                            assert_eq!(rr.cut, graph.calculate_cut_bits(&rr.bits));
+                            assert_eq!(rr.cut(), rf.cut());
+                            assert_eq!(rr.bits(), rf.bits());
+                            assert_eq!(rr.cut(), graph.calculate_cut_bits(rr.bits()));
                         }
                     }
                 }
@@ -6178,7 +6190,7 @@ mod tests {
                 {
                     let mut dst: Vec<&mut [[f64; 4]]> = ref_reps2
                         .iter_mut()
-                        .map(|r| r.cont.0.as_mut_slice())
+                        .map(|r| r.state_mut().0.as_mut_slice())
                         .collect();
                     st2.unpack_into(&mut dst);
                 }
@@ -6202,8 +6214,8 @@ mod tests {
                         par,
                     );
                     for (rr, rf) in ro_reps2.iter().zip(ref_reps2.iter()) {
-                        assert_eq!(rr.cut, rf.cut);
-                        assert_eq!(rr.bits, rf.bits);
+                        assert_eq!(rr.cut(), rf.cut());
+                        assert_eq!(rr.bits(), rf.bits());
                     }
                 }
             }
@@ -6224,8 +6236,8 @@ mod tests {
             false,
         );
         for rep in &empty_reps {
-            assert_eq!(rep.cut, 0);
-            assert_eq!(rep.bits, vec![0u64]);
+            assert_eq!(rep.cut(), 0);
+            assert_eq!(rep.bits(), &[0u64]);
         }
 
         let n_small = 17usize;
@@ -6246,7 +6258,7 @@ mod tests {
         {
             let mut dst: Vec<&mut [[f64; 4]]> = ref_sm
                 .iter_mut()
-                .map(|r| r.cont.0.as_mut_slice())
+                .map(|r| r.state_mut().0.as_mut_slice())
                 .collect();
             st4_small.unpack_into(&mut dst);
         }
@@ -6269,8 +6281,8 @@ mod tests {
             true,
         );
         for (rr, rf) in ro_sm.iter().zip(ref_sm.iter()) {
-            assert_eq!(rr.cut, rf.cut);
-            assert_eq!(rr.bits, rf.bits);
+            assert_eq!(rr.cut(), rf.cut());
+            assert_eq!(rr.bits(), rf.bits());
         }
 
         let (n_multi, e_multi) = generate_torus_edges(TorusDim::D2, 66, 23).unwrap();
@@ -6305,9 +6317,9 @@ mod tests {
             true,
         );
         for (a, b) in ro_seq.iter().zip(ro_par.iter()) {
-            assert_eq!(a.cut, b.cut);
-            assert_eq!(a.bits, b.bits);
-            assert_eq!(a.cut, g_multi.calculate_cut_bits(&a.bits));
+            assert_eq!(a.cut(), b.cut());
+            assert_eq!(a.bits(), b.bits());
+            assert_eq!(a.cut(), g_multi.calculate_cut_bits(a.bits()));
         }
     }
 
@@ -6409,14 +6421,15 @@ mod tests {
                             );
                         }
                         for rep in &reps {
-                            if rep.cut > best_cut {
-                                best_cut = rep.cut;
-                                best_bits.clone_from(&rep.bits);
+                            if rep.cut() > best_cut {
+                                best_cut = rep.cut();
+                                best_bits.clear();
+                                best_bits.extend_from_slice(rep.bits());
                             }
                         }
                         pass_idx += 1;
                     }
-                    reps.iter().map(|rep| rep.cut).collect()
+                    reps.iter().map(|rep| rep.cut()).collect()
                 } else {
                     let mut reps: Vec<RgcxReplica<S3ReplicaF32>> = (0..r)
                         .map(|_| {
@@ -6451,7 +6464,7 @@ mod tests {
                             let chunk = &mut reps[start..start + count];
                             let mut dst: [&mut [[f32; 4]]; 8] = Default::default();
                             for (slot, rep) in dst.iter_mut().zip(chunk.iter_mut()) {
-                                *slot = rep.cont.0.as_mut_slice();
+                                *slot = rep.state_mut().0.as_mut_slice();
                             }
                             batch.unpack_into_f32(&mut dst[..count]);
                         }
@@ -6468,37 +6481,45 @@ mod tests {
                             );
                         }
                         for rep in &reps {
-                            if rep.cut > best_cut {
-                                best_cut = rep.cut;
-                                best_bits.clone_from(&rep.bits);
+                            if rep.cut() > best_cut {
+                                best_cut = rep.cut();
+                                best_bits.clear();
+                                best_bits.extend_from_slice(rep.bits());
                             }
                         }
                         let (cur_pass, dirty) =
-                            engine.run_pass(&graph, &mut reps, false, cfg.pair_schedule);
+                            engine.run_pass_with_continuous(
+                                &graph,
+                                &mut reps,
+                                false,
+                                cfg.pair_schedule,
+                                sweep < cfg.sweeps,
+                            );
                         ref_stats.accumulate(cur_pass);
                         for rep in &reps {
-                            if rep.cut > best_cut {
-                                best_cut = rep.cut;
-                                best_bits.clone_from(&rep.bits);
+                            if rep.cut() > best_cut {
+                                best_cut = rep.cut();
+                                best_bits.clear();
+                                best_bits.extend_from_slice(rep.bits());
                             }
                         }
                         if sweep < cfg.sweeps && cur_pass.exchanged_clusters > 0 {
                             for (batch, &(lo, count)) in ref_batches.iter_mut().zip(ref_specs.iter())
                             {
                                 let chunk = &reps[lo..lo + count];
-                                if !dirty[lo..lo + count].iter().any(|&d| d) {
+                                if !dirty[lo..lo + count].iter().any(|e| e.needs_repack()) {
                                     continue;
                                 }
                                 let mut src: [&[[f32; 4]]; 8] = [&[]; 8];
                                 for (slot, rep) in src.iter_mut().zip(chunk.iter()) {
-                                    *slot = rep.cont.0.as_slice();
+                                    *slot = rep.state().0.as_slice();
                                 }
                                 batch.pack_from_f32(&src[..count]);
                             }
                         }
                         pass_idx += 1;
                     }
-                    reps.iter().map(|rep| rep.cut).collect()
+                    reps.iter().map(|rep| rep.cut()).collect()
                 };
 
                 assert_eq!(

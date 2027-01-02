@@ -9,8 +9,11 @@ use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::ops::{Deref, DerefMut};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::Instant;
+
+static NEXT_FACTORIZED_MODEL_ID: AtomicU64 = AtomicU64::new(1);
 
 pub const PLF_MAGIC: &[u8; 8] = b"PLFACT01";
 const REFRESH_PERIOD: usize = 16;
@@ -974,7 +977,200 @@ struct FactorizedF32Shadows {
 }
 
 #[derive(Debug, Clone)]
+pub struct BinaryCandidate<'a> {
+    model: &'a FactorizedIsing,
+    x: Vec<u8>,
+    res: Vec<f64>,
+    energy: f64,
+}
+
+impl<'a> BinaryCandidate<'a> {
+    pub fn new(model: &'a FactorizedIsing, mut x: Vec<u8>) -> Result<Self, String> {
+        if x.len() != model.num_vars {
+            return Err(format!(
+                "candidate x len {} != model num_vars {}",
+                x.len(),
+                model.num_vars
+            ));
+        }
+        for bit in &mut x {
+            *bit = u8::from(*bit != 0);
+        }
+        let res = model.compute_scalar_residual(&x);
+        let energy = model.eval_binary_from_residual_raw(&x, &res).total;
+        Ok(Self {
+            model,
+            x,
+            res,
+            energy,
+        })
+    }
+
+    pub fn from_parts_checked(
+        model: &'a FactorizedIsing,
+        x: Vec<u8>,
+        res: Vec<f64>,
+        energy: f64,
+    ) -> Result<Self, String> {
+        if x.len() != model.num_vars {
+            return Err(format!(
+                "candidate x len {} != model num_vars {}",
+                x.len(),
+                model.num_vars
+            ));
+        }
+        if res.len() != model.num_meas {
+            return Err(format!(
+                "candidate residual len {} != model num_meas {}",
+                res.len(),
+                model.num_meas
+            ));
+        }
+        if x.iter().any(|&v| v > 1) {
+            return Err("candidate x entries must be 0 or 1".to_string());
+        }
+        let expected_res = model.compute_scalar_residual(&x);
+        let expected_energy = model.eval_binary_from_residual_raw(&x, &expected_res).total;
+        if !expected_energy.is_finite() {
+            return Err("expected energy is non-finite".to_string());
+        }
+        for (m, (&got, &exp)) in res.iter().zip(expected_res.iter()).enumerate() {
+            if !exp.is_finite() {
+                return Err(format!("expected residual at m={} is non-finite", m));
+            }
+            let res_tol = 1e-9 * exp.abs().max(model.b_norm).max(1.0);
+            let res_diff = (got - exp).abs();
+            if !got.is_finite() || !res_tol.is_finite() || !res_diff.is_finite() || res_diff > res_tol {
+                return Err(format!(
+                    "stale residual at m={}: got {} expected {}",
+                    m, got, exp
+                ));
+            }
+        }
+        let energy_tol = 1e-9 * expected_energy.abs().max(model.energy_scale).max(1.0);
+        let energy_diff = (energy - expected_energy).abs();
+        if !energy.is_finite()
+            || !energy_tol.is_finite()
+            || !energy_diff.is_finite()
+            || energy_diff > energy_tol
+        {
+            return Err(format!(
+                "stale energy: got {} expected {}",
+                energy, expected_energy
+            ));
+        }
+        Ok(Self {
+            model,
+            x,
+            res,
+            energy,
+        })
+    }
+
+    #[inline]
+    pub fn model(&self) -> &'a FactorizedIsing {
+        self.model
+    }
+
+    #[inline]
+    pub fn model_id(&self) -> u64 {
+        self.model.model_id()
+    }
+
+    #[inline]
+    pub fn x(&self) -> &[u8] {
+        &self.x
+    }
+
+    #[inline]
+    pub fn residual(&self) -> &[f64] {
+        &self.res
+    }
+
+    #[inline]
+    pub fn energy(&self) -> f64 {
+        self.energy
+    }
+
+    #[inline]
+    pub fn into_parts(self) -> (Vec<u8>, Vec<f64>, f64) {
+        (self.x, self.res, self.energy)
+    }
+
+    #[inline]
+    pub fn refresh(&mut self) {
+        self.model
+            .refresh_scalar_residual_raw(&self.x, &mut self.res);
+        self.energy = self
+            .model
+            .eval_binary_from_residual_raw(&self.x, &self.res)
+            .total;
+    }
+
+    #[inline]
+    pub fn eval_breakdown(&self) -> FactorizedEnergyBreakdown {
+        self.model
+            .eval_binary_from_residual_raw(&self.x, &self.res)
+    }
+
+    #[inline]
+    pub fn single_flip_delta(&self, i: usize) -> f64 {
+        self.model.single_flip_delta_raw(&self.x, &self.res, i)
+    }
+
+    #[inline]
+    pub fn apply_single_flip(&mut self, i: usize) -> f64 {
+        let de = self.model.single_flip_delta_raw(&self.x, &self.res, i);
+        self.model
+            .apply_single_flip_raw(&mut self.x, &mut self.res, i);
+        self.energy += de;
+        de
+    }
+
+    #[inline]
+    pub fn pair_flip_delta(&self, i: usize, j: usize) -> f64 {
+        self.model.pair_flip_delta_raw(&self.x, &self.res, i, j)
+    }
+
+    #[inline]
+    pub fn apply_pair_flip(&mut self, i: usize, j: usize) -> f64 {
+        let de = self.model.pair_flip_delta_raw(&self.x, &self.res, i, j);
+        self.model
+            .apply_pair_flip_raw(&mut self.x, &mut self.res, i, j);
+        self.energy += de;
+        de
+    }
+
+    #[inline]
+    pub fn quench(&mut self, max_passes: usize) -> usize {
+        let (energy, flips) =
+            self.model
+                .quench_binary_raw(&mut self.x, &mut self.res, max_passes);
+        self.energy = energy;
+        flips
+    }
+
+    #[inline]
+    pub fn eval_cluster_delta(&self, cluster: &[u32], ws: &mut ButterflyWorkspace) -> f64 {
+        self.model
+            .eval_cluster_delta_raw(&self.x, &self.res, cluster, ws)
+    }
+
+    #[inline]
+    pub fn assert_same_model(&self, model: &FactorizedIsing) {
+        assert_eq!(
+            self.model_id(),
+            model.model_id(),
+            "BinaryCandidate model_id {} does not match FactorizedIsing model_id {}",
+            self.model_id(),
+            model.model_id()
+        );
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct FactorizedIsing {
+    model_id: u64,
     num_meas: usize,
     num_vars: usize,
     col_offsets: Vec<u32>,
@@ -1442,6 +1638,7 @@ impl FactorizedIsing {
             && reg_w_f32_ok;
 
         Ok(Self {
+            model_id: NEXT_FACTORIZED_MODEL_ID.fetch_add(1, Ordering::Relaxed),
             num_meas,
             num_vars,
             col_offsets,
@@ -1476,6 +1673,11 @@ impl FactorizedIsing {
             ising_field_f32: self.ising_field.iter().map(|&h| h as f32).collect(),
             reg_w_half_f32: self.reg_w.iter().map(|&w| (0.5 * w) as f32).collect(),
         })
+    }
+
+    #[inline]
+    pub fn model_id(&self) -> u64 {
+        self.model_id
     }
 
     #[inline]
@@ -1656,7 +1858,7 @@ impl FactorizedIsing {
         res
     }
 
-    pub fn refresh_scalar_residual(&self, x: &[u8], res: &mut [f64]) {
+    pub(crate) fn refresh_scalar_residual_raw(&self, x: &[u8], res: &mut [f64]) {
         assert_eq!(x.len(), self.num_vars);
         assert_eq!(res.len(), self.num_meas);
         for (slot, &bm) in res.iter_mut().zip(self.b.iter()) {
@@ -1675,7 +1877,19 @@ impl FactorizedIsing {
         }
     }
 
-    pub fn eval_binary_from_residual(&self, x: &[u8], res: &[f64]) -> FactorizedEnergyBreakdown {
+    pub fn eval_binary_from_residual(
+        &self,
+        cand: &BinaryCandidate<'_>,
+    ) -> FactorizedEnergyBreakdown {
+        cand.assert_same_model(self);
+        self.eval_binary_from_residual_raw(&cand.x, &cand.res)
+    }
+
+    pub(crate) fn eval_binary_from_residual_raw(
+        &self,
+        x: &[u8],
+        res: &[f64],
+    ) -> FactorizedEnergyBreakdown {
         assert_eq!(x.len(), self.num_vars);
         assert_eq!(res.len(), self.num_meas);
         let mut res_sq = 0.0_f64;
@@ -1713,16 +1927,22 @@ impl FactorizedIsing {
 
     pub fn eval_binary(&self, x: &[u8]) -> f64 {
         let res = self.compute_scalar_residual(x);
-        self.eval_binary_from_residual(x, &res).total
+        self.eval_binary_from_residual_raw(x, &res).total
     }
 
     pub fn eval_binary_breakdown(&self, x: &[u8]) -> FactorizedEnergyBreakdown {
         let res = self.compute_scalar_residual(x);
-        self.eval_binary_from_residual(x, &res)
+        self.eval_binary_from_residual_raw(x, &res)
     }
 
     #[inline]
-    pub fn single_flip_delta(&self, x: &[u8], res: &[f64], i: usize) -> f64 {
+    pub fn single_flip_delta(&self, cand: &BinaryCandidate<'_>, i: usize) -> f64 {
+        cand.assert_same_model(self);
+        self.single_flip_delta_raw(&cand.x, &cand.res, i)
+    }
+
+    #[inline]
+    pub(crate) fn single_flip_delta_raw(&self, x: &[u8], res: &[f64], i: usize) -> f64 {
         let xi = x[i] != 0;
         let dx = if xi { -1.0 } else { 1.0 };
         let lo = self.col_offsets[i] as usize;
@@ -1750,7 +1970,15 @@ impl FactorizedIsing {
     }
 
     #[inline]
-    pub fn apply_single_flip(&self, x: &mut [u8], res: &mut [f64], i: usize) {
+    pub fn apply_single_flip(&self, cand: &mut BinaryCandidate<'_>, i: usize) {
+        cand.assert_same_model(self);
+        let de = self.single_flip_delta_raw(&cand.x, &cand.res, i);
+        self.apply_single_flip_raw(&mut cand.x, &mut cand.res, i);
+        cand.energy += de;
+    }
+
+    #[inline]
+    pub(crate) fn apply_single_flip_raw(&self, x: &mut [u8], res: &mut [f64], i: usize) {
         let xi = x[i] != 0;
         let mu_dx = if xi { -self.mu } else { self.mu };
         x[i] = u8::from(!xi);
@@ -1844,7 +2072,13 @@ impl FactorizedIsing {
     }
 
     #[inline]
-    pub fn pair_flip_delta(&self, x: &[u8], res: &[f64], i: usize, j: usize) -> f64 {
+    pub fn pair_flip_delta(&self, cand: &BinaryCandidate<'_>, i: usize, j: usize) -> f64 {
+        cand.assert_same_model(self);
+        self.pair_flip_delta_raw(&cand.x, &cand.res, i, j)
+    }
+
+    #[inline]
+    pub(crate) fn pair_flip_delta_raw(&self, x: &[u8], res: &[f64], i: usize, j: usize) -> f64 {
         assert_ne!(i, j);
         let xi = x[i] != 0;
         let xj = x[j] != 0;
@@ -1859,7 +2093,15 @@ impl FactorizedIsing {
     }
 
     #[inline]
-    pub fn apply_pair_flip(&self, x: &mut [u8], res: &mut [f64], i: usize, j: usize) {
+    pub fn apply_pair_flip(&self, cand: &mut BinaryCandidate<'_>, i: usize, j: usize) {
+        cand.assert_same_model(self);
+        let de = self.pair_flip_delta_raw(&cand.x, &cand.res, i, j);
+        self.apply_pair_flip_raw(&mut cand.x, &mut cand.res, i, j);
+        cand.energy += de;
+    }
+
+    #[inline]
+    pub(crate) fn apply_pair_flip_raw(&self, x: &mut [u8], res: &mut [f64], i: usize, j: usize) {
         assert_ne!(i, j);
         let xi = x[i] != 0;
         let xj = x[j] != 0;
@@ -2067,9 +2309,9 @@ impl FactorizedIsing {
                     }
                 }
                 if let Some((b_pos, j)) = best_j {
-                    let exact_de = self.pair_flip_delta(x, res, i, j);
+                    let exact_de = self.pair_flip_delta_raw(x, res, i, j);
                     if exact_de < threshold {
-                        self.apply_pair_flip(x, res, i, j);
+                        self.apply_pair_flip_raw(x, res, i, j);
                         used_ones[a_pos] = true;
                         used_zeros[b_pos] = true;
                         swap_flips += 2;
@@ -2188,9 +2430,9 @@ impl FactorizedIsing {
                         }
                     }
                     if let Some((b_pos, j)) = best_j {
-                        let exact_de = self.pair_flip_delta(x, res, i, j);
+                        let exact_de = self.pair_flip_delta_raw(x, res, i, j);
                         if exact_de < threshold {
-                            self.apply_pair_flip(x, res, i, j);
+                            self.apply_pair_flip_raw(x, res, i, j);
                             if group_idx == 0 {
                                 used_ones[a_pos] = true;
                                 used_ones[b_pos] = true;
@@ -2239,12 +2481,23 @@ impl FactorizedIsing {
         }
 
         if swap_flips > 0 {
-            self.refresh_scalar_residual(x, res);
+            self.refresh_scalar_residual_raw(x, res);
         }
         swap_flips
     }
 
     pub fn quench_binary(
+        &self,
+        cand: &mut BinaryCandidate<'_>,
+        max_passes: usize,
+    ) -> (f64, usize) {
+        cand.assert_same_model(self);
+        let (energy, flips) = self.quench_binary_raw(&mut cand.x, &mut cand.res, max_passes);
+        cand.energy = energy;
+        (energy, flips)
+    }
+
+    pub(crate) fn quench_binary_raw(
         &self,
         x: &mut [u8],
         res: &mut [f64],
@@ -2269,16 +2522,16 @@ impl FactorizedIsing {
         while passes_used < max_passes {
             let mut pass_flips = 0usize;
             for i in 0..self.num_vars {
-                let de = self.single_flip_delta(x, res, i);
+                let de = self.single_flip_delta_raw(x, res, i);
                 if de < threshold {
-                    self.apply_single_flip(x, res, i);
+                    self.apply_single_flip_raw(x, res, i);
                     pass_flips += 1;
                 }
             }
             passes_used += 1;
             total_flips += pass_flips;
             if passes_used % REFRESH_PERIOD == 0 {
-                self.refresh_scalar_residual(x, res);
+                self.refresh_scalar_residual_raw(x, res);
             }
             if pass_flips == 0 {
                 if self.num_meas == 0 || self.mu == 0.0 || self.num_vars < 2 {
@@ -2291,8 +2544,8 @@ impl FactorizedIsing {
                 total_flips += swap_flips;
             }
         }
-        self.refresh_scalar_residual(x, res);
-        let energy = self.eval_binary_from_residual(x, res).total;
+        self.refresh_scalar_residual_raw(x, res);
+        let energy = self.eval_binary_from_residual_raw(x, res).total;
         (energy, total_flips)
     }
 
@@ -2601,11 +2854,22 @@ impl FactorizedIsing {
 
     pub fn eval_cluster_delta(
         &self,
+        cand: &BinaryCandidate<'_>,
+        cluster: &[u32],
+        ws: &mut ButterflyWorkspace,
+    ) -> f64 {
+        cand.assert_same_model(self);
+        self.eval_cluster_delta_raw(&cand.x, &cand.res, cluster, ws)
+    }
+
+    pub(crate) fn eval_cluster_delta_raw(
+        &self,
         x: &[u8],
         res: &[f64],
         cluster: &[u32],
         ws: &mut ButterflyWorkspace,
     ) -> f64 {
+        ws.assert_same_model(self);
         assert_eq!(x.len(), self.num_vars);
         assert_eq!(res.len(), self.num_meas);
         ws.next_visit_stamp();
@@ -3124,6 +3388,7 @@ const MAX_GREEDY_CHAIN: usize = 32;
 
 #[derive(Debug, Clone)]
 pub struct ButterflyWorkspace {
+    model_id: u64,
     disagree: Vec<u8>,
     visit_stamp: Vec<u16>,
     cur_visit_stamp: u16,
@@ -3152,6 +3417,7 @@ pub struct ButterflyWorkspace {
 impl ButterflyWorkspace {
     pub fn new(model: &FactorizedIsing) -> Self {
         Self {
+            model_id: model.model_id(),
             disagree: vec![0u8; model.num_vars],
             visit_stamp: vec![0u16; model.num_vars],
             cur_visit_stamp: 0,
@@ -3176,6 +3442,22 @@ impl ButterflyWorkspace {
             cand_subset: Vec::new(),
             best_subset: Vec::new(),
         }
+    }
+
+    #[inline]
+    pub fn model_id(&self) -> u64 {
+        self.model_id
+    }
+
+    #[inline]
+    pub(crate) fn assert_same_model(&self, model: &FactorizedIsing) {
+        assert_eq!(
+            self.model_id,
+            model.model_id(),
+            "ButterflyWorkspace model_id {} does not match FactorizedIsing model_id {}",
+            self.model_id,
+            model.model_id()
+        );
     }
 
     #[inline]
@@ -3548,7 +3830,7 @@ impl FactorizedReplica {
             }
         };
         let res = model.compute_scalar_residual(&x);
-        let energy = model.eval_binary_from_residual(&x, &res).total;
+        let energy = model.eval_binary_from_residual_raw(&x, &res).total;
         let best_x = x.clone();
         Self {
             x,
@@ -3667,8 +3949,8 @@ impl FactorizedReplica {
             for (xi, ui) in self.x.iter_mut().zip(u.iter()).take(n) {
                 *xi = u8::from(ui[0] >= 0.0);
             }
-            model.refresh_scalar_residual(&self.x, &mut self.res);
-            self.energy = model.eval_binary_from_residual(&self.x, &self.res).total;
+            model.refresh_scalar_residual_raw(&self.x, &mut self.res);
+            self.energy = model.eval_binary_from_residual_raw(&self.x, &self.res).total;
             if self.energy < self.best_energy {
                 self.best_energy = self.energy;
                 self.best_x.clone_from(&self.x);
@@ -3807,8 +4089,8 @@ impl FactorizedReplica {
             for (xi, qi) in self.x.iter_mut().zip(q.iter()).take(n) {
                 *xi = u8::from(qi[0] >= 0.0);
             }
-            model.refresh_scalar_residual(&self.x, &mut self.res);
-            self.energy = model.eval_binary_from_residual(&self.x, &self.res).total;
+            model.refresh_scalar_residual_raw(&self.x, &mut self.res);
+            self.energy = model.eval_binary_from_residual_raw(&self.x, &self.res).total;
             if self.energy < self.best_energy {
                 self.best_energy = self.energy;
                 self.best_x.clone_from(&self.x);
@@ -3851,7 +4133,7 @@ impl FactorizedReplica {
             let mut cur_e = self.energy;
             for k in 0..self.order.len() {
                 let i = self.order[k] as usize;
-                let de = model.single_flip_delta(&self.x, &self.res, i);
+                let de = model.single_flip_delta_raw(&self.x, &self.res, i);
                 let accept = if de <= 0.0 {
                     true
                 } else {
@@ -3859,14 +4141,14 @@ impl FactorizedReplica {
                     u < (-de * inv_t).exp()
                 };
                 if accept {
-                    model.apply_single_flip(&mut self.x, &mut self.res, i);
+                    model.apply_single_flip_raw(&mut self.x, &mut self.res, i);
                     cur_e += de;
                 }
             }
             self.sweep_idx += 1;
             if self.sweep_idx % REFRESH_PERIOD == 0 || local_sw + 1 == num_sweeps {
-                model.refresh_scalar_residual(&self.x, &mut self.res);
-                cur_e = model.eval_binary_from_residual(&self.x, &self.res).total;
+                model.refresh_scalar_residual_raw(&self.x, &mut self.res);
+                cur_e = model.eval_binary_from_residual_raw(&self.x, &self.res).total;
             }
             self.energy = cur_e;
             if cur_e < self.best_energy {
@@ -4292,6 +4574,7 @@ impl<const C: usize> ResidualBlockScratch<C> {
 }
 
 pub struct FactorizedBatchS1<V: FactorizedVecF32, const W: usize> {
+    model_id: u64,
     u: Vec<[V; 2]>,
     ray_res: Vec<[V; 2]>,
     order: Vec<u32>,
@@ -4307,13 +4590,14 @@ pub type FactorizedBatchS1F32W4 = FactorizedBatchS1<F32x4, 4>;
 pub type FactorizedBatchS1F32 = FactorizedBatchS1<F32x8, 8>;
 
 impl<V: FactorizedVecF32, const W: usize> FactorizedBatchS1<V, W> {
-    pub fn new(num_vars: usize, num_meas: usize, active_lanes: usize, batch_seed: u64) -> Self {
+    pub fn new(model: &FactorizedIsing, active_lanes: usize, batch_seed: u64) -> Self {
         assert_eq!(V::LANES, W);
         assert!((1..=W).contains(&active_lanes));
         Self {
-            u: vec![[V::splat(1.0), V::splat(0.0)]; num_vars],
-            ray_res: vec![[V::splat(0.0); 2]; num_meas],
-            order: (0..num_vars as u32).collect(),
+            model_id: model.model_id(),
+            u: vec![[V::splat(1.0), V::splat(0.0)]; model.num_vars],
+            ray_res: vec![[V::splat(0.0); 2]; model.num_meas],
+            order: (0..model.num_vars as u32).collect(),
             rng: ChaCha8Rng::seed_from_u64(batch_seed),
             sweep_idx: 0,
             active_lanes,
@@ -4321,7 +4605,24 @@ impl<V: FactorizedVecF32, const W: usize> FactorizedBatchS1<V, W> {
         }
     }
 
+    #[inline]
+    pub fn model_id(&self) -> u64 {
+        self.model_id
+    }
+
+    #[inline]
+    fn assert_model(&self, model: &FactorizedIsing) {
+        assert_eq!(
+            self.model_id,
+            model.model_id(),
+            "FactorizedBatchS1 model_id {} does not match FactorizedIsing model_id {}",
+            self.model_id,
+            model.model_id()
+        );
+    }
+
     pub fn pack_from_slices(&mut self, model: &FactorizedIsing, u_lanes: &[&[[f64; 2]]]) {
+        self.assert_model(model);
         let count = u_lanes.len().min(self.active_lanes);
         assert!(count > 0);
         let n = model.num_vars;
@@ -4348,6 +4649,7 @@ impl<V: FactorizedVecF32, const W: usize> FactorizedBatchS1<V, W> {
         u_lanes: &[&[[f32; 2]]],
         scratch: &mut ResidualBlockScratch<2>,
     ) {
+        self.assert_model(model);
         let count = u_lanes.len().min(self.active_lanes);
         assert!(count > 0);
         let n = model.num_vars;
@@ -4453,11 +4755,13 @@ impl<V: FactorizedVecF32, const W: usize> FactorizedBatchS1<V, W> {
     }
 
     pub fn refresh_ray_residual_f64(&mut self, model: &FactorizedIsing) {
+        self.assert_model(model);
         let mut scratch = ResidualBlockScratch::<2>::new_with_lane_cap(model.num_meas, model.num_vars, W);
         self.refresh_ray_residual_f64_with_scratch(model, &mut scratch);
     }
 
     pub fn local_field_lanes(&self, model: &FactorizedIsing, i: usize) -> [[f32; 2]; 8] {
+        self.assert_model(model);
         assert!(
             !self.ray_res_stale,
             "ray_res is stale; call pack_from_slices or refresh_ray_residual_f64 first"
@@ -4502,6 +4806,7 @@ impl<V: FactorizedVecF32, const W: usize> FactorizedBatchS1<V, W> {
     }
 
     pub fn step_sweeps(&mut self, model: &FactorizedIsing, num_sweeps: usize, alpha_rad: f64) {
+        self.assert_model(model);
         let scratch_pool = BoundedScratchPool::new(1);
         self.step_sweeps_with_pool(model, num_sweeps, alpha_rad, &scratch_pool, W);
         if num_sweeps > 0 && self.ray_res_stale {
@@ -4520,6 +4825,7 @@ impl<V: FactorizedVecF32, const W: usize> FactorizedBatchS1<V, W> {
         scratch_pool: &BoundedScratchPool<ResidualBlockScratch<2>>,
         lane_cap: usize,
     ) {
+        self.assert_model(model);
         assert_eq!(self.u.len(), model.num_vars);
         assert_eq!(self.ray_res.len(), model.num_meas);
         if num_sweeps == 0 {
@@ -4639,6 +4945,7 @@ impl<V: FactorizedVecF32, const W: usize> FactorizedBatchS1<V, W> {
 }
 
 pub struct FactorizedBatchS3<V: FactorizedVecF32, const W: usize> {
+    model_id: u64,
     q: Vec<[V; 4]>,
     ray_res: Vec<[V; 4]>,
     order: Vec<u32>,
@@ -4654,14 +4961,15 @@ pub type FactorizedBatchS3F32W4 = FactorizedBatchS3<F32x4, 4>;
 pub type FactorizedBatchS3F32 = FactorizedBatchS3<F32x8, 8>;
 
 impl<V: FactorizedVecF32, const W: usize> FactorizedBatchS3<V, W> {
-    pub fn new(num_vars: usize, num_meas: usize, active_lanes: usize, batch_seed: u64) -> Self {
+    pub fn new(model: &FactorizedIsing, active_lanes: usize, batch_seed: u64) -> Self {
         assert_eq!(V::LANES, W);
         assert!((1..=W).contains(&active_lanes));
         let zero = V::splat(0.0);
         Self {
-            q: vec![[V::splat(1.0), zero, zero, zero]; num_vars],
-            ray_res: vec![[zero; 4]; num_meas],
-            order: (0..num_vars as u32).collect(),
+            model_id: model.model_id(),
+            q: vec![[V::splat(1.0), zero, zero, zero]; model.num_vars],
+            ray_res: vec![[zero; 4]; model.num_meas],
+            order: (0..model.num_vars as u32).collect(),
             rng: ChaCha8Rng::seed_from_u64(batch_seed),
             sweep_idx: 0,
             active_lanes,
@@ -4669,7 +4977,24 @@ impl<V: FactorizedVecF32, const W: usize> FactorizedBatchS3<V, W> {
         }
     }
 
+    #[inline]
+    pub fn model_id(&self) -> u64 {
+        self.model_id
+    }
+
+    #[inline]
+    fn assert_model(&self, model: &FactorizedIsing) {
+        assert_eq!(
+            self.model_id,
+            model.model_id(),
+            "FactorizedBatchS3 model_id {} does not match FactorizedIsing model_id {}",
+            self.model_id,
+            model.model_id()
+        );
+    }
+
     pub fn pack_from_slices(&mut self, model: &FactorizedIsing, q_lanes: &[&[[f64; 4]]]) {
+        self.assert_model(model);
         let count = q_lanes.len().min(self.active_lanes);
         assert!(count > 0);
         let n = model.num_vars;
@@ -4702,6 +5027,7 @@ impl<V: FactorizedVecF32, const W: usize> FactorizedBatchS3<V, W> {
         q_lanes: &[&[[f32; 4]]],
         scratch: &mut ResidualBlockScratch<4>,
     ) {
+        self.assert_model(model);
         let count = q_lanes.len().min(self.active_lanes);
         assert!(count > 0);
         let n = model.num_vars;
@@ -4835,11 +5161,13 @@ impl<V: FactorizedVecF32, const W: usize> FactorizedBatchS3<V, W> {
     }
 
     pub fn refresh_ray_residual_f64(&mut self, model: &FactorizedIsing) {
+        self.assert_model(model);
         let mut scratch = ResidualBlockScratch::<4>::new_with_lane_cap(model.num_meas, model.num_vars, W);
         self.refresh_ray_residual_f64_with_scratch(model, &mut scratch);
     }
 
     pub fn local_field_lanes(&self, model: &FactorizedIsing, i: usize) -> [[f32; 4]; 8] {
+        self.assert_model(model);
         assert!(
             !self.ray_res_stale,
             "ray_res is stale; call pack_from_slices or refresh_ray_residual_f64 first"
@@ -4896,6 +5224,7 @@ impl<V: FactorizedVecF32, const W: usize> FactorizedBatchS3<V, W> {
     }
 
     pub fn step_sweeps(&mut self, model: &FactorizedIsing, num_sweeps: usize, alpha_rad: f64) {
+        self.assert_model(model);
         let scratch_pool = BoundedScratchPool::new(1);
         self.step_sweeps_with_pool(model, num_sweeps, alpha_rad, &scratch_pool, W);
         if num_sweeps > 0 && self.ray_res_stale {
@@ -4914,6 +5243,7 @@ impl<V: FactorizedVecF32, const W: usize> FactorizedBatchS3<V, W> {
         scratch_pool: &BoundedScratchPool<ResidualBlockScratch<4>>,
         lane_cap: usize,
     ) {
+        self.assert_model(model);
         assert_eq!(self.q.len(), model.num_vars);
         assert_eq!(self.ray_res.len(), model.num_meas);
         if num_sweeps == 0 {
@@ -5082,16 +5412,15 @@ enum AdaptiveBatchS1 {
 
 impl AdaptiveBatchS1 {
     fn new_with_width(
-        num_vars: usize,
-        num_meas: usize,
+        model: &FactorizedIsing,
         width: usize,
         batch_seed: u64,
     ) -> Self {
         match width {
-            1 => Self::W1(FactorizedBatchS1F32W1::new(num_vars, num_meas, 1, batch_seed)),
-            2 => Self::W2(FactorizedBatchS1F32W2::new(num_vars, num_meas, 2, batch_seed)),
-            4 => Self::W4(FactorizedBatchS1F32W4::new(num_vars, num_meas, 4, batch_seed)),
-            8 => Self::W8(FactorizedBatchS1F32::new(num_vars, num_meas, 8, batch_seed)),
+            1 => Self::W1(FactorizedBatchS1F32W1::new(model, 1, batch_seed)),
+            2 => Self::W2(FactorizedBatchS1F32W2::new(model, 2, batch_seed)),
+            4 => Self::W4(FactorizedBatchS1F32W4::new(model, 4, batch_seed)),
+            8 => Self::W8(FactorizedBatchS1F32::new(model, 8, batch_seed)),
             _ => unreachable!("unsupported factorized S1 batch width {}", width),
         }
     }
@@ -5234,16 +5563,15 @@ enum AdaptiveBatchS3 {
 
 impl AdaptiveBatchS3 {
     fn new_with_width(
-        num_vars: usize,
-        num_meas: usize,
+        model: &FactorizedIsing,
         width: usize,
         batch_seed: u64,
     ) -> Self {
         match width {
-            1 => Self::W1(FactorizedBatchS3F32W1::new(num_vars, num_meas, 1, batch_seed)),
-            2 => Self::W2(FactorizedBatchS3F32W2::new(num_vars, num_meas, 2, batch_seed)),
-            4 => Self::W4(FactorizedBatchS3F32W4::new(num_vars, num_meas, 4, batch_seed)),
-            8 => Self::W8(FactorizedBatchS3F32::new(num_vars, num_meas, 8, batch_seed)),
+            1 => Self::W1(FactorizedBatchS3F32W1::new(model, 1, batch_seed)),
+            2 => Self::W2(FactorizedBatchS3F32W2::new(model, 2, batch_seed)),
+            4 => Self::W4(FactorizedBatchS3F32W4::new(model, 4, batch_seed)),
+            8 => Self::W8(FactorizedBatchS3F32::new(model, 8, batch_seed)),
             _ => unreachable!("unsupported factorized S3 batch width {}", width),
         }
     }
@@ -5384,8 +5712,7 @@ fn init_s1_batch_no_rgcx_w<V: FactorizedVecF32, const W: usize>(
     lane_seeds: &[u64],
 ) -> (FactorizedBatchS1<V, W>, Vec<FactorizedReplica>) {
     let n = model.num_vars;
-    let m = model.num_meas;
-    let mut batch = FactorizedBatchS1::<V, W>::new(n, m, active, batch_seed);
+    let mut batch = FactorizedBatchS1::<V, W>::new(model, active, batch_seed);
     let dist = Uniform::new(0.0_f64, 2.0 * std::f64::consts::PI).expect("valid uniform range");
     let mut lane_rngs: Vec<ChaCha8Rng> = lane_seeds
         .iter()
@@ -5413,7 +5740,7 @@ fn init_s1_batch_no_rgcx_w<V: FactorizedVecF32, const W: usize>(
         .zip(lane_rngs)
         .map(|(x, rng)| {
             let res = model.compute_scalar_residual(&x);
-            let energy = model.eval_binary_from_residual(&x, &res).total;
+            let energy = model.eval_binary_from_residual_raw(&x, &res).total;
             let best_x = x.clone();
             FactorizedReplica {
                 x,
@@ -5439,8 +5766,7 @@ fn init_s3_batch_no_rgcx_w<V: FactorizedVecF32, const W: usize>(
     lane_seeds: &[u64],
 ) -> (FactorizedBatchS3<V, W>, Vec<FactorizedReplica>) {
     let n = model.num_vars;
-    let m = model.num_meas;
-    let mut batch = FactorizedBatchS3::<V, W>::new(n, m, active, batch_seed);
+    let mut batch = FactorizedBatchS3::<V, W>::new(model, active, batch_seed);
     let mut lane_rngs: Vec<ChaCha8Rng> = lane_seeds
         .iter()
         .take(active)
@@ -5472,7 +5798,7 @@ fn init_s3_batch_no_rgcx_w<V: FactorizedVecF32, const W: usize>(
         .zip(lane_rngs)
         .map(|(x, rng)| {
             let res = model.compute_scalar_residual(&x);
-            let energy = model.eval_binary_from_residual(&x, &res).total;
+            let energy = model.eval_binary_from_residual_raw(&x, &res).total;
             let best_x = x.clone();
             FactorizedReplica {
                 x,
@@ -5532,8 +5858,8 @@ fn unpack_s1_batch_into_replicas_w<V: FactorizedVecF32, const W: usize>(
                 *xi = u8::from(ui[0] >= 0.0);
             }
         }
-        model.refresh_scalar_residual(&rep.x, &mut rep.res);
-        rep.energy = model.eval_binary_from_residual(&rep.x, &rep.res).total;
+        model.refresh_scalar_residual_raw(&rep.x, &mut rep.res);
+        rep.energy = model.eval_binary_from_residual_raw(&rep.x, &rep.res).total;
         if rep.energy < rep.best_energy {
             rep.best_energy = rep.energy;
             rep.best_x.clone_from(&rep.x);
@@ -5555,8 +5881,8 @@ fn unpack_s1_batch_binary_into_replicas_w<V: FactorizedVecF32, const W: usize>(
         }
     }
     for rep in rep_chunk.iter_mut().take(count) {
-        model.refresh_scalar_residual(&rep.x, &mut rep.res);
-        rep.energy = model.eval_binary_from_residual(&rep.x, &rep.res).total;
+        model.refresh_scalar_residual_raw(&rep.x, &mut rep.res);
+        rep.energy = model.eval_binary_from_residual_raw(&rep.x, &rep.res).total;
         if rep.energy < rep.best_energy {
             rep.best_energy = rep.energy;
             rep.best_x.clone_from(&rep.x);
@@ -5605,8 +5931,8 @@ fn unpack_s3_batch_into_replicas_w<V: FactorizedVecF32, const W: usize>(
                 *xi = u8::from(qi[0] >= 0.0);
             }
         }
-        model.refresh_scalar_residual(&rep.x, &mut rep.res);
-        rep.energy = model.eval_binary_from_residual(&rep.x, &rep.res).total;
+        model.refresh_scalar_residual_raw(&rep.x, &mut rep.res);
+        rep.energy = model.eval_binary_from_residual_raw(&rep.x, &rep.res).total;
         if rep.energy < rep.best_energy {
             rep.best_energy = rep.energy;
             rep.best_x.clone_from(&rep.x);
@@ -5628,8 +5954,8 @@ fn unpack_s3_batch_binary_into_replicas_w<V: FactorizedVecF32, const W: usize>(
         }
     }
     for rep in rep_chunk.iter_mut().take(count) {
-        model.refresh_scalar_residual(&rep.x, &mut rep.res);
-        rep.energy = model.eval_binary_from_residual(&rep.x, &rep.res).total;
+        model.refresh_scalar_residual_raw(&rep.x, &mut rep.res);
+        rep.energy = model.eval_binary_from_residual_raw(&rep.x, &rep.res).total;
         if rep.energy < rep.best_energy {
             rep.best_energy = rep.energy;
             rep.best_x.clone_from(&rep.x);
@@ -6330,30 +6656,28 @@ fn recombine_rejected_clusters(
     added_exchanges
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn butterfly2_recombine_binary_pair(
     model: &FactorizedIsing,
     ws: &mut ButterflyWorkspace,
-    x_a: &mut [u8],
-    res_a: &mut [f64],
-    e_a: &mut f64,
-    x_b: &mut [u8],
-    res_b: &mut [f64],
-    e_b: &mut f64,
+    cand_a: &mut BinaryCandidate<'_>,
+    cand_b: &mut BinaryCandidate<'_>,
 ) -> FactorizedRgcxStats {
+    ws.assert_same_model(model);
+    cand_a.assert_same_model(model);
+    cand_b.assert_same_model(model);
     pair_recombine_views(
         model,
         ws,
         RecombineView {
-            x: x_a,
-            res: res_a,
-            energy: e_a,
+            x: &mut cand_a.x,
+            res: &mut cand_a.res,
+            energy: &mut cand_a.energy,
             cont: None,
         },
         RecombineView {
-            x: x_b,
-            res: res_b,
-            energy: e_b,
+            x: &mut cand_b.x,
+            res: &mut cand_b.res,
+            energy: &mut cand_b.energy,
             cont: None,
         },
     )
@@ -6428,8 +6752,8 @@ fn run_rgcx_pass(
     if stats.exchanged_clusters > 0 {
         let refresh_replica = |rep: &mut FactorizedReplica| {
             if rep.res_dirty {
-                model.refresh_scalar_residual(&rep.x, &mut rep.res);
-                rep.energy = model.eval_binary_from_residual(&rep.x, &rep.res).total;
+                model.refresh_scalar_residual_raw(&rep.x, &mut rep.res);
+                rep.energy = model.eval_binary_from_residual_raw(&rep.x, &rep.res).total;
                 if rep.energy < rep.best_energy {
                     rep.best_energy = rep.energy;
                     rep.best_x.clone_from(&rep.x);
@@ -6940,8 +7264,7 @@ pub fn solve_factorized_with_ram_budget(
                     .iter()
                     .map(|&(start, width)| {
                         AdaptiveBatchS1::new_with_width(
-                            model.num_vars,
-                            model.num_meas,
+                            model,
                             width,
                             derive_factorized_batch_seed(cfg.seed, start / 8),
                         )
@@ -6952,8 +7275,7 @@ pub fn solve_factorized_with_ram_budget(
                     .iter()
                     .map(|&(start, width)| {
                         AdaptiveBatchS3::new_with_width(
-                            model.num_vars,
-                            model.num_meas,
+                            model,
                             width,
                             derive_factorized_batch_seed(cfg.seed, start / 8),
                         )
@@ -7267,7 +7589,7 @@ pub fn solve_factorized_with_ram_budget(
                     .pop()
                     .map(|r| r.res)
                     .unwrap_or_else(|| vec![0.0_f64; model.num_meas]);
-                model.refresh_scalar_residual(&best_x, &mut res);
+                model.refresh_scalar_residual_raw(&best_x, &mut res);
                 res
             };
             drop(replicas);
@@ -7403,7 +7725,7 @@ mod tests {
         let n = model.num_vars();
         let m = model.num_meas();
 
-        let mut b_s1 = FactorizedBatchS1F32::new(n, m, 3, 42);
+        let mut b_s1 = FactorizedBatchS1F32::new(&model, 3, 42);
         assert!(b_s1.ray_res_stale());
         let u_init: Vec<Vec<[f32; 2]>> = (0..3).map(|_| vec![[0.6_f32, 0.8_f32]; n]).collect();
         let u_refs: Vec<&[[f32; 2]]> = u_init.iter().map(|v| v.as_slice()).collect();
@@ -7421,7 +7743,7 @@ mod tests {
         assert!(b_s1.ray_res_stale());
         assert_eq!(pool_one.free_len(), 1);
 
-        let mut b_s3 = FactorizedBatchS3F32::new(n, m, 5, 43);
+        let mut b_s3 = FactorizedBatchS3F32::new(&model, 5, 43);
         assert!(b_s3.ray_res_stale());
         let q_init: Vec<Vec<[f32; 4]>> = (0..5)
             .map(|_| vec![[0.5_f32, 0.5_f32, 0.5_f32, 0.5_f32]; n])
@@ -7563,10 +7885,10 @@ mod tests {
         let mut rng = ChaCha8Rng::seed_from_u64(3004);
         let n = model.num_vars();
         let x: Vec<u8> = (0..n).map(|_| u8::from(rng.random::<bool>())).collect();
-        let res = model.compute_scalar_residual(&x);
+        let cand = BinaryCandidate::new(&model, x.clone()).unwrap();
         let e0 = model.eval_binary(&x);
         let cluster = vec![0u32, 1, 2, 7, 15, 22];
-        let pred = model.eval_cluster_delta(&x, &res, &cluster, &mut ws);
+        let pred = model.eval_cluster_delta(&cand, &cluster, &mut ws);
         let mut x2 = x.clone();
         for &v in &cluster {
             x2[v as usize] ^= 1;
@@ -7580,22 +7902,18 @@ mod tests {
         ws.cur_visit_stamp = u16::MAX;
         ws.ray_stamp.fill(u16::MAX);
         ws.cur_ray_stamp = u16::MAX;
-        let mut xa = x.clone();
+        let xa = x.clone();
         let mut xb = x;
         for (idx, bit) in xb.iter_mut().enumerate() {
             if idx % 3 == 0 {
                 *bit ^= 1;
             }
         }
-        let mut ra = model.compute_scalar_residual(&xa);
-        let mut rb = model.compute_scalar_residual(&xb);
-        let mut ea = model.eval_binary(&xa);
-        let mut eb = model.eval_binary(&xb);
-        let _ = butterfly2_recombine_binary_pair(
-            &model, &mut ws, &mut xa, &mut ra, &mut ea, &mut xb, &mut rb, &mut eb,
-        );
-        assert!((ea - model.eval_binary(&xa)).abs() < 1e-10);
-        assert!((eb - model.eval_binary(&xb)).abs() < 1e-10);
+        let mut cand_a = BinaryCandidate::new(&model, xa).unwrap();
+        let mut cand_b = BinaryCandidate::new(&model, xb).unwrap();
+        let _ = butterfly2_recombine_binary_pair(&model, &mut ws, &mut cand_a, &mut cand_b);
+        assert!((cand_a.energy() - model.eval_binary(cand_a.x())).abs() < 1e-10);
+        assert!((cand_b.energy() - model.eval_binary(cand_b.x())).abs() < 1e-10);
     }
 
     #[test]
@@ -7824,7 +8142,7 @@ mod tests {
         .expect("valid tiled test model");
 
         for active in [5usize, 8usize] {
-            let mut bs1 = FactorizedBatchS1F32::new(n, m, active, 47_002);
+            let mut bs1 = FactorizedBatchS1F32::new(&model, active, 47_002);
             for slot in &mut bs1.u {
                 let mut a0 = [1.0_f32; 8];
                 let mut a1 = [0.0_f32; 8];
@@ -7863,7 +8181,7 @@ mod tests {
             s_curless.rebuild::<F32x8, 8>(&model, &bs1.u, &mut curless_res, active);
             assert_ray_res_bits_eq(&ref_res, &curless_res);
 
-            let mut bs3 = FactorizedBatchS3F32::new(n, m, active, 47_003);
+            let mut bs3 = FactorizedBatchS3F32::new(&model, active, 47_003);
             for slot in &mut bs3.q {
                 let mut a = [[0.0_f32; 8]; 4];
                 a[0].fill(1.0);
@@ -8200,15 +8518,13 @@ mod tests {
                         for &(start, active) in &ref_specs {
                             if kernel == FactorizedKernel::S1 {
                                 ref_s1.push(FactorizedBatchS1F32::new(
-                                    model.num_vars,
-                                    model.num_meas,
+                                    &model,
                                     active,
                                     derive_factorized_batch_seed(cfg.seed, start / 8),
                                 ));
                             } else {
                                 ref_s3.push(FactorizedBatchS3F32::new(
-                                    model.num_vars,
-                                    model.num_meas,
+                                    &model,
                                     active,
                                     derive_factorized_batch_seed(cfg.seed, start / 8),
                                 ));
@@ -8344,5 +8660,144 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn model_id_unique_and_clone_preserved_and_binary_candidate_validates() {
+        let model_a = build_small_test_model(12, 8, 9101);
+        let model_b = build_small_test_model(12, 8, 9101);
+        let model_a_clone = model_a.clone();
+        assert_ne!(model_a.model_id(), model_b.model_id());
+        assert_eq!(model_a.model_id(), model_a_clone.model_id());
+
+        let x = vec![0u8, 1, 0, 1, 1, 0, 0, 1, 0, 0, 1, 1];
+        let mut cand = BinaryCandidate::new(&model_a, x.clone()).unwrap();
+        assert_eq!(cand.model_id(), model_a.model_id());
+        assert_eq!(cand.x(), x.as_slice());
+
+        let (cx, cres, ce) = cand.clone().into_parts();
+        assert!(BinaryCandidate::from_parts_checked(&model_a, cx.clone(), cres.clone(), ce).is_ok());
+
+        let mut stale_res = cres.clone();
+        stale_res[0] += 1.0;
+        assert!(BinaryCandidate::from_parts_checked(&model_a, cx.clone(), stale_res, ce).is_err());
+
+        assert!(BinaryCandidate::from_parts_checked(&model_a, cx.clone(), cres.clone(), ce + 1.0).is_err());
+        assert!(BinaryCandidate::from_parts_checked(&model_a, vec![0u8; 3], cres.clone(), ce).is_err());
+        assert!(BinaryCandidate::from_parts_checked(&model_a, cx.clone(), vec![0.0; 2], ce).is_err());
+        let mut bad_x = cx;
+        bad_x[0] = 2;
+        assert!(BinaryCandidate::from_parts_checked(&model_a, bad_x, cres, ce).is_err());
+
+        let de = cand.single_flip_delta(0);
+        let e0 = cand.energy();
+        assert_eq!(cand.apply_single_flip(0), de);
+        assert!((cand.energy() - (e0 + de)).abs() < 1e-10);
+        cand.refresh();
+        assert!((cand.energy() - model_a.eval_binary(cand.x())).abs() < 1e-10);
+
+        let pde = cand.pair_flip_delta(1, 2);
+        let e1 = cand.energy();
+        assert_eq!(cand.apply_pair_flip(1, 2), pde);
+        assert!((cand.energy() - (e1 + pde)).abs() < 1e-10);
+
+        let _ = cand.quench(8);
+        assert!((cand.energy() - model_a.eval_binary(cand.x())).abs() < 1e-10);
+
+        let b_s1 = FactorizedBatchS1F32::new(&model_a, 4, 1);
+        let b_s3 = FactorizedBatchS3F32::new(&model_a, 4, 2);
+        assert_eq!(b_s1.model_id(), model_a.model_id());
+        assert_eq!(b_s3.model_id(), model_a.model_id());
+    }
+
+    #[test]
+    fn from_parts_checked_rejects_large_scale_stale_residual_and_nonfinite_energy() {
+        let model_big_b = FactorizedIsing::new(
+            1,
+            1,
+            vec![0, 1],
+            vec![0],
+            vec![1.0],
+            vec![1e10],
+            1.0,
+            Vec::new(),
+            Vec::new(),
+        )
+        .unwrap();
+        let x0 = vec![0u8];
+        let exp_e = model_big_b.eval_binary(&x0);
+        assert!(exp_e.is_finite());
+        assert!(BinaryCandidate::from_parts_checked(&model_big_b, x0.clone(), vec![0.0], exp_e).is_err());
+        assert!(BinaryCandidate::from_parts_checked(&model_big_b, x0, vec![-1e10], exp_e).is_ok());
+
+        let model_ovf = FactorizedIsing::new(
+            1,
+            2,
+            vec![0, 1, 2],
+            vec![0, 0],
+            vec![8e153, -8e153],
+            vec![0.0],
+            2.0,
+            Vec::new(),
+            Vec::new(),
+        )
+        .unwrap();
+        let x_ovf = vec![1u8, 0];
+        let exp_res_ovf = model_ovf.compute_scalar_residual(&x_ovf);
+        assert!(exp_res_ovf[0].is_finite());
+        assert!(!model_ovf.eval_binary(&x_ovf).is_finite());
+        assert!(BinaryCandidate::from_parts_checked(&model_ovf, x_ovf.clone(), vec![0.0], 0.0).is_err());
+        assert!(
+            BinaryCandidate::from_parts_checked(&model_ovf, x_ovf, exp_res_ovf, f64::INFINITY)
+                .is_err()
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "model_id")]
+    fn eval_binary_from_residual_rejects_mismatched_model() {
+        let model_a = build_small_test_model(12, 8, 9201);
+        let model_b = build_small_test_model(12, 8, 9202);
+        let cand_a = BinaryCandidate::new(&model_a, vec![0u8; 12]).unwrap();
+        let _ = model_b.eval_binary_from_residual(&cand_a);
+    }
+
+    #[test]
+    #[should_panic(expected = "model_id")]
+    fn recombine_rejects_mismatched_candidate_model() {
+        let model_a = build_small_test_model(12, 8, 9203);
+        let model_b = build_small_test_model(12, 8, 9204);
+        let mut ws = ButterflyWorkspace::new(&model_a);
+        let mut cand_a = BinaryCandidate::new(&model_a, vec![0u8; 12]).unwrap();
+        let mut cand_b = BinaryCandidate::new(&model_b, vec![1u8; 12]).unwrap();
+        let _ = butterfly2_recombine_binary_pair(&model_a, &mut ws, &mut cand_a, &mut cand_b);
+    }
+
+    #[test]
+    #[should_panic(expected = "model_id")]
+    fn s1_batch_step_sweeps_rejects_mismatched_model() {
+        let model_a = build_small_test_model(12, 8, 9205);
+        let model_b = build_small_test_model(12, 8, 9206);
+        let mut batch = FactorizedBatchS1F32::new(&model_a, 4, 7);
+        batch.step_sweeps(&model_b, 1, 0.1);
+    }
+
+    #[test]
+    #[should_panic(expected = "model_id")]
+    fn s3_batch_step_sweeps_rejects_mismatched_model() {
+        let model_a = build_small_test_model(12, 8, 9207);
+        let model_b = build_small_test_model(12, 8, 9208);
+        let mut batch = FactorizedBatchS3F32::new(&model_a, 4, 8);
+        batch.step_sweeps(&model_b, 1, 0.1);
+    }
+
+    #[test]
+    #[should_panic(expected = "model_id")]
+    fn s1_batch_pack_rejects_mismatched_model() {
+        let model_a = build_small_test_model(12, 8, 9209);
+        let model_b = build_small_test_model(12, 8, 9210);
+        let mut batch = FactorizedBatchS1F32::new(&model_a, 1, 9);
+        let u = vec![[1.0_f64, 0.0]; 12];
+        batch.pack_from_slices(&model_b, &[&u]);
     }
 }
