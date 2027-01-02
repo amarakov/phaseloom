@@ -619,15 +619,17 @@ fn run() -> Result<(), String> {
                 let t_batch = Instant::now();
                 let trial_outputs: Vec<S3FastResult> = if pmode == ParallelMode::Trials {
                     let wanted = n_cores.min(trials).max(1);
-                    let peak_single = resource_plan
-                        .shared_bytes
-                        .saturating_add(resource_plan.retained_output_bytes)
+                    let single_trial_footprint = resource_plan
+                        .retained_output_bytes
                         .saturating_add(resource_plan.per_trial_bytes)
                         .saturating_add(resource_plan.transient_bytes);
-                    if peak_single > TRIAL_RAM_BUDGET_BYTES {
+                    if single_trial_footprint > TRIAL_RAM_BUDGET_BYTES {
                         eprintln!(
-                            "Warning: single trial ({:.1} MiB peak) exceeds 4.0 GiB RAM guard; proceeding because --allow-oversized-trial is set.",
-                            (peak_single as f64) / (1024.0 * 1024.0),
+                            "Warning: single trial footprint ({:.1} MiB dynamic, {:.1} MiB peak with shared) exceeds 4.0 GiB RAM guard; proceeding because --allow-oversized-trial is set.",
+                            (single_trial_footprint as f64) / (1024.0 * 1024.0),
+                            (resource_plan.shared_bytes.saturating_add(single_trial_footprint)
+                                as f64)
+                                / (1024.0 * 1024.0),
                         );
                     }
                     let eff_workers = resource_plan.concurrent_trials;
@@ -668,9 +670,11 @@ fn run() -> Result<(), String> {
                     };
                     let wanted = n_cores.min(max_work).max(1);
                     let eff_inside = resource_plan.workers_per_trial;
-                    if resource_plan.peak_bytes() > TRIAL_RAM_BUDGET_BYTES {
+                    let trial_footprint = resource_plan.trial_footprint_bytes();
+                    if trial_footprint > TRIAL_RAM_BUDGET_BYTES {
                         eprintln!(
-                            "Warning: single trial ({:.1} MiB peak) exceeds 4.0 GiB RAM guard; proceeding because --allow-oversized-trial is set.",
+                            "Warning: single trial footprint ({:.1} MiB dynamic, {:.1} MiB peak with shared) exceeds 4.0 GiB RAM guard; proceeding because --allow-oversized-trial is set.",
+                            (trial_footprint as f64) / (1024.0 * 1024.0),
                             (resource_plan.peak_bytes() as f64) / (1024.0 * 1024.0),
                         );
                     }

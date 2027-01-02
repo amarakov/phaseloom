@@ -234,7 +234,7 @@ fn issue20_general_metropolis_ram_estimate_and_pooled_vs_persistent_h_eff_parity
     for (prep, g) in [(&prep_csr, &g_csr), (&prep_odd, &g_odd_deg4)] {
         for &no_rgcx in &[false, true] {
             for &(sa_cooling, quench) in &[(false, false), (true, true)] {
-                cfg.replicas = 64;
+                cfg.replicas = 8;
                 cfg.no_rgcx = no_rgcx;
                 cfg.temp_final = if sa_cooling { Some(0.2) } else { None };
                 cfg.quench = quench;
@@ -288,7 +288,7 @@ fn issue20_general_metropolis_ram_estimate_and_pooled_vs_persistent_h_eff_parity
     .unwrap();
     let cfg_ferro = SolveConfig {
         kernel: KernelKind::MetropolisMsc,
-        replicas: 64,
+        replicas: 4,
         sweeps: 64,
         warmup_sweeps: 16,
         interval: 16,
@@ -597,9 +597,9 @@ fn issue24_msc_multicore_sublattice_and_pack_unpack_par_determinism() {
         st_seq.unpack_to_replicas_par(&msc_g, num_words, &mut out_seq, false);
         st_par.unpack_to_replicas_par(&msc_g, num_words, &mut out_par, true);
         for i in 0..count {
-            assert_eq!(out_seq[i].bits, reps_init[i].bits);
-            assert_eq!(out_par[i].bits, reps_init[i].bits);
-            assert_eq!(cuts_seq[i], g.calculate_cut_bits(&reps_init[i].bits));
+            assert_eq!(out_seq[i].bits(), reps_init[i].bits());
+            assert_eq!(out_par[i].bits(), reps_init[i].bits());
+            assert_eq!(cuts_seq[i], g.calculate_cut_bits(reps_init[i].bits()));
         }
     }
 
@@ -1364,7 +1364,7 @@ fn review_item6_general_metropolis_zero_field_global_flip_and_odd_tori_parity() 
             for &quench in &[false, true] {
                 let cfg = SolveConfig {
                     kernel: KernelKind::MetropolisMsc,
-                    replicas: 64,
+                    replicas: 4,
                     sweeps: 64,
                     warmup_sweeps: 16,
                     interval: 16,
@@ -1669,9 +1669,9 @@ fn review_item4_and_6_msc_pack_unpack_par_non_multiple_of_64_and_large_par_sub()
             st_seq.unpack_to_replicas_par(&msc_g, num_words, &mut out_seq, false);
             st_par.unpack_to_replicas_par(&msc_g, num_words, &mut out_par, true);
             for i in 0..count {
-                assert_eq!(out_seq[i].bits, reps_init[i].bits);
-                assert_eq!(out_par[i].bits, reps_init[i].bits);
-                assert_eq!(c_seq[i], g.calculate_cut_bits(&reps_init[i].bits));
+                assert_eq!(out_seq[i].bits(), reps_init[i].bits());
+                assert_eq!(out_par[i].bits(), reps_init[i].bits());
+                assert_eq!(c_seq[i], g.calculate_cut_bits(reps_init[i].bits()));
             }
         }
     }

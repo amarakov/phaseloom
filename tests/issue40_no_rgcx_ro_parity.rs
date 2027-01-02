@@ -155,14 +155,14 @@ fn manual_s1_three_checkpoint_ref(
                     Batches::W16(vec) => {
                         for (b, rep_chunk) in vec.iter().zip(reps.chunks_mut(16)) {
                             let mut dst: Vec<&mut [u16]> =
-                                rep_chunk.iter_mut().map(|rp| rp.cont.0.as_mut_slice()).collect();
+                                rep_chunk.iter_mut().map(|rp| rp.state_mut().0.as_mut_slice()).collect();
                             b.unpack_into(&mut dst);
                         }
                     }
                     Batches::W8(vec) => {
                         for (b, rep_chunk) in vec.iter().zip(reps.chunks_mut(8)) {
                             let mut dst: Vec<&mut [u16]> =
-                                rep_chunk.iter_mut().map(|rp| rp.cont.0.as_mut_slice()).collect();
+                                rep_chunk.iter_mut().map(|rp| rp.state_mut().0.as_mut_slice()).collect();
                             b.unpack_into(&mut dst);
                         }
                     }
@@ -170,7 +170,7 @@ fn manual_s1_three_checkpoint_ref(
                 for (idx, rep) in reps[..n_warm].iter_mut().enumerate() {
                     if idx == 0 {
                         if let Some(kw_bits) = prep.kw_seed_bits() {
-                            for (u, slot) in rep.cont.0.iter_mut().enumerate() {
+                            for (u, slot) in rep.state_mut().0.iter_mut().enumerate() {
                                 let bit = (kw_bits[u >> 6] >> (u & 63)) & 1;
                                 *slot = if bit != 0 { pos_phase } else { neg_phase };
                             }
@@ -190,7 +190,7 @@ fn manual_s1_three_checkpoint_ref(
                         seed.wrapping_mul(0xD1B5_4A32_D192_ED03)
                             .wrapping_add((idx as u64) ^ 0x5741_524D_5354_4152),
                     );
-                    for (u, slot) in rep.cont.0.iter_mut().enumerate() {
+                    for (u, slot) in rep.state_mut().0.iter_mut().enumerate() {
                         let bit = (bits[u >> 6] >> (u & 63)) & 1;
                         let base: u16 = if bit != 0 { pos_phase } else { neg_phase };
                         *slot = if ws_jitter_u16 > 0 {
@@ -205,14 +205,14 @@ fn manual_s1_three_checkpoint_ref(
                     Batches::W16(vec) => {
                         for (b, rep_chunk) in vec.iter_mut().zip(reps.chunks(16)) {
                             let src: Vec<&[u16]> =
-                                rep_chunk.iter().map(|rp| rp.cont.0.as_slice()).collect();
+                                rep_chunk.iter().map(|rp| rp.state().0.as_slice()).collect();
                             b.pack_from(&src);
                         }
                     }
                     Batches::W8(vec) => {
                         for (b, rep_chunk) in vec.iter_mut().zip(reps.chunks(8)) {
                             let src: Vec<&[u16]> =
-                                rep_chunk.iter().map(|rp| rp.cont.0.as_slice()).collect();
+                                rep_chunk.iter().map(|rp| rp.state().0.as_slice()).collect();
                             b.pack_from(&src);
                         }
                     }
@@ -225,26 +225,26 @@ fn manual_s1_three_checkpoint_ref(
             match &mut batches {
                 Batches::W16(vec) => {
                     let mut dst: Vec<&mut [u16]> =
-                        reps[..16].iter_mut().map(|rp| rp.cont.0.as_mut_slice()).collect();
+                        reps[..16].iter_mut().map(|rp| rp.state_mut().0.as_mut_slice()).collect();
                     vec[0].unpack_into(&mut dst);
-                    for (u, slot) in reps[0].cont.0.iter_mut().enumerate() {
+                    for (u, slot) in reps[0].state_mut().0.iter_mut().enumerate() {
                         let bit = (kw_bits[u >> 6] >> (u & 63)) & 1;
                         *slot = if bit != 0 { pos_phase } else { neg_phase };
                     }
                     let src: Vec<&[u16]> =
-                        reps[..16].iter().map(|rp| rp.cont.0.as_slice()).collect();
+                        reps[..16].iter().map(|rp| rp.state().0.as_slice()).collect();
                     vec[0].pack_from(&src);
                 }
                 Batches::W8(vec) => {
                     let mut dst: Vec<&mut [u16]> =
-                        reps[..8].iter_mut().map(|rp| rp.cont.0.as_mut_slice()).collect();
+                        reps[..8].iter_mut().map(|rp| rp.state_mut().0.as_mut_slice()).collect();
                     vec[0].unpack_into(&mut dst);
-                    for (u, slot) in reps[0].cont.0.iter_mut().enumerate() {
+                    for (u, slot) in reps[0].state_mut().0.iter_mut().enumerate() {
                         let bit = (kw_bits[u >> 6] >> (u & 63)) & 1;
                         *slot = if bit != 0 { pos_phase } else { neg_phase };
                     }
                     let src: Vec<&[u16]> =
-                        reps[..8].iter().map(|rp| rp.cont.0.as_slice()).collect();
+                        reps[..8].iter().map(|rp| rp.state().0.as_slice()).collect();
                     vec[0].pack_from(&src);
                 }
             }
@@ -287,48 +287,68 @@ fn manual_s1_three_checkpoint_ref(
                         unreachable!()
                     };
                     let mut p_slices = [
-                        r0.cont.0.as_mut_slice(),
-                        r1.cont.0.as_mut_slice(),
-                        r2.cont.0.as_mut_slice(),
-                        r3.cont.0.as_mut_slice(),
-                        r4.cont.0.as_mut_slice(),
-                        r5.cont.0.as_mut_slice(),
-                        r6.cont.0.as_mut_slice(),
-                        r7.cont.0.as_mut_slice(),
-                        r8.cont.0.as_mut_slice(),
-                        r9.cont.0.as_mut_slice(),
-                        r10.cont.0.as_mut_slice(),
-                        r11.cont.0.as_mut_slice(),
-                        r12.cont.0.as_mut_slice(),
-                        r13.cont.0.as_mut_slice(),
-                        r14.cont.0.as_mut_slice(),
-                        r15.cont.0.as_mut_slice(),
+                        r0.state_mut().0.as_mut_slice(),
+                        r1.state_mut().0.as_mut_slice(),
+                        r2.state_mut().0.as_mut_slice(),
+                        r3.state_mut().0.as_mut_slice(),
+                        r4.state_mut().0.as_mut_slice(),
+                        r5.state_mut().0.as_mut_slice(),
+                        r6.state_mut().0.as_mut_slice(),
+                        r7.state_mut().0.as_mut_slice(),
+                        r8.state_mut().0.as_mut_slice(),
+                        r9.state_mut().0.as_mut_slice(),
+                        r10.state_mut().0.as_mut_slice(),
+                        r11.state_mut().0.as_mut_slice(),
+                        r12.state_mut().0.as_mut_slice(),
+                        r13.state_mut().0.as_mut_slice(),
+                        r14.state_mut().0.as_mut_slice(),
+                        r15.state_mut().0.as_mut_slice(),
                     ];
+                    let mut tmp_bits = vec![vec![0u64; graph.num_words()]; 16];
+                    let (t0, rest) = tmp_bits.split_at_mut(1);
+                    let (t1, rest) = rest.split_at_mut(1);
+                    let (t2, rest) = rest.split_at_mut(1);
+                    let (t3, rest) = rest.split_at_mut(1);
+                    let (t4, rest) = rest.split_at_mut(1);
+                    let (t5, rest) = rest.split_at_mut(1);
+                    let (t6, rest) = rest.split_at_mut(1);
+                    let (t7, rest) = rest.split_at_mut(1);
+                    let (t8, rest) = rest.split_at_mut(1);
+                    let (t9, rest) = rest.split_at_mut(1);
+                    let (t10, rest) = rest.split_at_mut(1);
+                    let (t11, rest) = rest.split_at_mut(1);
+                    let (t12, rest) = rest.split_at_mut(1);
+                    let (t13, rest) = rest.split_at_mut(1);
+                    let (t14, t15) = rest.split_at_mut(1);
                     let mut b_slices = [
-                        r0.bits.as_mut_slice(),
-                        r1.bits.as_mut_slice(),
-                        r2.bits.as_mut_slice(),
-                        r3.bits.as_mut_slice(),
-                        r4.bits.as_mut_slice(),
-                        r5.bits.as_mut_slice(),
-                        r6.bits.as_mut_slice(),
-                        r7.bits.as_mut_slice(),
-                        r8.bits.as_mut_slice(),
-                        r9.bits.as_mut_slice(),
-                        r10.bits.as_mut_slice(),
-                        r11.bits.as_mut_slice(),
-                        r12.bits.as_mut_slice(),
-                        r13.bits.as_mut_slice(),
-                        r14.bits.as_mut_slice(),
-                        r15.bits.as_mut_slice(),
+                        t0[0].as_mut_slice(),
+                        t1[0].as_mut_slice(),
+                        t2[0].as_mut_slice(),
+                        t3[0].as_mut_slice(),
+                        t4[0].as_mut_slice(),
+                        t5[0].as_mut_slice(),
+                        t6[0].as_mut_slice(),
+                        t7[0].as_mut_slice(),
+                        t8[0].as_mut_slice(),
+                        t9[0].as_mut_slice(),
+                        t10[0].as_mut_slice(),
+                        t11[0].as_mut_slice(),
+                        t12[0].as_mut_slice(),
+                        t13[0].as_mut_slice(),
+                        t14[0].as_mut_slice(),
+                        t15[0].as_mut_slice(),
                     ];
                     let cuts = if graph.has_fields() {
                         b.unpack_and_binarize_pinned_axis(graph, &mut p_slices, &mut b_slices)
                     } else {
                         b.align_and_binarize_bisector64(graph, &mut p_slices, &mut b_slices)
                     };
-                    for (rp, &c) in rep_chunk.iter_mut().zip(cuts.iter()) {
-                        rp.cut = c;
+                    for ((rp, bits), &c) in rep_chunk
+                        .iter_mut()
+                        .zip(tmp_bits)
+                        .zip(cuts.iter())
+                    {
+                        rp.set_bits_and_cut(bits, c);
                     }
                 }
             }
@@ -344,32 +364,44 @@ fn manual_s1_three_checkpoint_ref(
                         unreachable!()
                     };
                     let mut p_slices = [
-                        r0.cont.0.as_mut_slice(),
-                        r1.cont.0.as_mut_slice(),
-                        r2.cont.0.as_mut_slice(),
-                        r3.cont.0.as_mut_slice(),
-                        r4.cont.0.as_mut_slice(),
-                        r5.cont.0.as_mut_slice(),
-                        r6.cont.0.as_mut_slice(),
-                        r7.cont.0.as_mut_slice(),
+                        r0.state_mut().0.as_mut_slice(),
+                        r1.state_mut().0.as_mut_slice(),
+                        r2.state_mut().0.as_mut_slice(),
+                        r3.state_mut().0.as_mut_slice(),
+                        r4.state_mut().0.as_mut_slice(),
+                        r5.state_mut().0.as_mut_slice(),
+                        r6.state_mut().0.as_mut_slice(),
+                        r7.state_mut().0.as_mut_slice(),
                     ];
+                    let mut tmp_bits = vec![vec![0u64; graph.num_words()]; 8];
+                    let (t0, rest) = tmp_bits.split_at_mut(1);
+                    let (t1, rest) = rest.split_at_mut(1);
+                    let (t2, rest) = rest.split_at_mut(1);
+                    let (t3, rest) = rest.split_at_mut(1);
+                    let (t4, rest) = rest.split_at_mut(1);
+                    let (t5, rest) = rest.split_at_mut(1);
+                    let (t6, t7) = rest.split_at_mut(1);
                     let mut b_slices = [
-                        r0.bits.as_mut_slice(),
-                        r1.bits.as_mut_slice(),
-                        r2.bits.as_mut_slice(),
-                        r3.bits.as_mut_slice(),
-                        r4.bits.as_mut_slice(),
-                        r5.bits.as_mut_slice(),
-                        r6.bits.as_mut_slice(),
-                        r7.bits.as_mut_slice(),
+                        t0[0].as_mut_slice(),
+                        t1[0].as_mut_slice(),
+                        t2[0].as_mut_slice(),
+                        t3[0].as_mut_slice(),
+                        t4[0].as_mut_slice(),
+                        t5[0].as_mut_slice(),
+                        t6[0].as_mut_slice(),
+                        t7[0].as_mut_slice(),
                     ];
                     let cuts = if graph.has_fields() {
                         b.unpack_and_binarize_pinned_axis(graph, &mut p_slices, &mut b_slices)
                     } else {
                         b.align_and_binarize_bisector64(graph, &mut p_slices, &mut b_slices)
                     };
-                    for (rp, &c) in rep_chunk.iter_mut().zip(cuts.iter()) {
-                        rp.cut = c;
+                    for ((rp, bits), &c) in rep_chunk
+                        .iter_mut()
+                        .zip(tmp_bits)
+                        .zip(cuts.iter())
+                    {
+                        rp.set_bits_and_cut(bits, c);
                     }
                 }
             }
@@ -377,12 +409,13 @@ fn manual_s1_three_checkpoint_ref(
         let (post_best, post_idx) = best_cut_and_idx(&reps);
         if post_best > best_cut {
             best_cut = post_best;
-            best_bits.clone_from(&reps[post_idx].bits);
+            best_bits.clear();
+            best_bits.extend_from_slice(reps[post_idx].bits());
         }
         checkpoint_cuts.push((sweep, post_best));
     }
     let best_bits_orig = prep.unpermute_internal_bits_to_old(&best_bits);
-    let cuts: Vec<i64> = reps.iter().map(|rp| rp.cut).collect();
+    let cuts: Vec<i64> = reps.iter().map(|rp| rp.cut()).collect();
     let state_fingerprint = compute_fingerprint(best_cut, &cuts, &best_bits_orig);
     ManualRefResult {
         best_cut,
@@ -442,16 +475,16 @@ fn manual_s3_f64_three_checkpoint_ref(
         match &batches {
             Batches::W4(vec) => {
                 let mut dst: Vec<&mut [[f64; 4]]> =
-                    reps[..4].iter_mut().map(|rp| rp.cont.0.as_mut_slice()).collect();
+                    reps[..4].iter_mut().map(|rp| rp.state_mut().0.as_mut_slice()).collect();
                 vec[0].unpack_into(&mut dst);
             }
             Batches::W2(vec) => {
                 let mut dst: Vec<&mut [[f64; 4]]> =
-                    reps[..2].iter_mut().map(|rp| rp.cont.0.as_mut_slice()).collect();
+                    reps[..2].iter_mut().map(|rp| rp.state_mut().0.as_mut_slice()).collect();
                 vec[0].unpack_into(&mut dst);
             }
         }
-        for (u, slot) in reps[0].cont.0.iter_mut().enumerate() {
+        for (u, slot) in reps[0].state_mut().0.iter_mut().enumerate() {
             let bit = (kw_bits[u >> 6] >> (u & 63)) & 1;
             *slot = if bit != 0 {
                 [1.0, 0.0, 0.0, 0.0]
@@ -466,7 +499,7 @@ fn manual_s3_f64_three_checkpoint_ref(
             let mut wrng = ChaCha8Rng::seed_from_u64(
                 seed.wrapping_mul(0xD1B5_4A32_D192_ED03) ^ 0x4B57_5333_5345_4544,
             );
-            for (u, slot) in reps[1].cont.0.iter_mut().enumerate() {
+            for (u, slot) in reps[1].state_mut().0.iter_mut().enumerate() {
                 let bit = (kw_bits[u >> 6] >> (u & 63)) & 1;
                 let sgn = if bit != 0 { 1.0 } else { -1.0 };
                 let x1 = wrng.random_range(-1.0_f64..1.0_f64);
@@ -485,12 +518,12 @@ fn manual_s3_f64_three_checkpoint_ref(
         match &mut batches {
             Batches::W4(vec) => {
                 let src: Vec<&[[f64; 4]]> =
-                    reps[..4].iter().map(|rp| rp.cont.0.as_slice()).collect();
+                    reps[..4].iter().map(|rp| rp.state().0.as_slice()).collect();
                 vec[0].pack_from(&src);
             }
             Batches::W2(vec) => {
                 let src: Vec<&[[f64; 4]]> =
-                    reps[..2].iter().map(|rp| rp.cont.0.as_slice()).collect();
+                    reps[..2].iter().map(|rp| rp.state().0.as_slice()).collect();
                 vec[0].pack_from(&src);
             }
         }
@@ -526,7 +559,7 @@ fn manual_s3_f64_three_checkpoint_ref(
                 }
                 for (b, rep_chunk) in vec.iter().zip(reps.chunks_mut(4)) {
                     let mut dst: Vec<&mut [[f64; 4]]> =
-                        rep_chunk.iter_mut().map(|rp| rp.cont.0.as_mut_slice()).collect();
+                        rep_chunk.iter_mut().map(|rp| rp.state_mut().0.as_mut_slice()).collect();
                     b.unpack_into(&mut dst);
                 }
             }
@@ -536,7 +569,7 @@ fn manual_s3_f64_three_checkpoint_ref(
                 }
                 for (b, rep_chunk) in vec.iter().zip(reps.chunks_mut(2)) {
                     let mut dst: Vec<&mut [[f64; 4]]> =
-                        rep_chunk.iter_mut().map(|rp| rp.cont.0.as_mut_slice()).collect();
+                        rep_chunk.iter_mut().map(|rp| rp.state_mut().0.as_mut_slice()).collect();
                     b.unpack_into(&mut dst);
                 }
             }
@@ -555,13 +588,14 @@ fn manual_s3_f64_three_checkpoint_ref(
         let (post_best, post_idx) = best_cut_and_idx(&reps);
         if post_best > best_cut {
             best_cut = post_best;
-            best_bits.clone_from(&reps[post_idx].bits);
+            best_bits.clear();
+            best_bits.extend_from_slice(reps[post_idx].bits());
         }
         checkpoint_cuts.push((sweep, post_best));
         pass_idx += 1;
     }
     let best_bits_orig = prep.unpermute_internal_bits_to_old(&best_bits);
-    let cuts: Vec<i64> = reps.iter().map(|rp| rp.cut).collect();
+    let cuts: Vec<i64> = reps.iter().map(|rp| rp.cut()).collect();
     let state_fingerprint = compute_fingerprint(best_cut, &cuts, &best_bits_orig);
     ManualRefResult {
         best_cut,

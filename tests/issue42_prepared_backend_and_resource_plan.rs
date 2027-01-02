@@ -409,7 +409,7 @@ fn resource_plan_accounts_for_all_backends_modes_and_budgets() {
     .unwrap();
     assert!(plan_metro_w8.per_trial_bytes > plan_metro_w1.per_trial_bytes);
 
-    let tight_budget = plan_metro_w1.peak_bytes() + 1;
+    let tight_budget = plan_metro_w1.trial_footprint_bytes() + 1;
     let plan_capped = ResourcePlan::compile(
         &prep_metro,
         &cfg_metro,
@@ -422,7 +422,7 @@ fn resource_plan_accounts_for_all_backends_modes_and_budgets() {
     )
     .unwrap();
     assert_eq!(plan_capped.workers_per_trial, 1);
-    assert!(plan_capped.peak_bytes() <= tight_budget);
+    assert!(plan_capped.trial_footprint_bytes() <= tight_budget);
 
     assert!(ResourcePlan::compile(
         &prep_metro,
@@ -461,4 +461,57 @@ fn resource_plan_accounts_for_all_backends_modes_and_budgets() {
     .unwrap();
     assert_eq!(plan_zero.concurrent_trials, 0);
     assert_eq!(plan_zero.peak_bytes(), prep_s1.shared_bytes());
+    assert_eq!(plan_zero.trial_footprint_bytes(), 0);
+
+    let cfg_metro_r4 = base_cfg(KernelKind::MetropolisMsc, 4, false);
+    let (gf2, vcf2, proff2) = field_graph(32);
+    let prep_metro_r4 =
+        PreparedSolver::prepare(gf2, vcf2, proff2, &cfg_metro_r4, None).unwrap();
+    assert_eq!(prep_metro_r4.backend_kind_name(), "metropolis");
+    assert!(prep_metro_r4
+        .run_trial(0, 7, None, false, false)
+        .is_ok());
+
+    let cfg_msc_r8 = base_cfg(KernelKind::MetropolisMsc, 8, false);
+    assert!(run_single_trial(&prep_msc, &cfg_msc_r8, 0, 7, None, false, false).is_err());
+
+    let n_large = 100_000_000usize;
+    let shared_large = 6_400_000_000usize;
+    let plan_large_norgcx = ResourcePlan::compile_s3_f32(
+        n_large,
+        false,
+        shared_large,
+        2,
+        true,
+        4,
+        1,
+        8,
+        ParallelMode::Inside,
+        false,
+        TRIAL_RAM_BUDGET_BYTES,
+        false,
+    )
+    .unwrap();
+    assert_eq!(plan_large_norgcx.shared_bytes, shared_large);
+    assert_eq!(plan_large_norgcx.workers_per_trial, 8);
+    assert!(plan_large_norgcx.trial_footprint_bytes() <= TRIAL_RAM_BUDGET_BYTES);
+    assert!(plan_large_norgcx.peak_bytes() > TRIAL_RAM_BUDGET_BYTES);
+
+    let plan_large_oversized_norgcx = ResourcePlan::compile_s3_f32(
+        n_large,
+        false,
+        shared_large,
+        16,
+        true,
+        4,
+        1,
+        8,
+        ParallelMode::Inside,
+        false,
+        TRIAL_RAM_BUDGET_BYTES,
+        true,
+    )
+    .unwrap();
+    assert_eq!(plan_large_oversized_norgcx.workers_per_trial, 8);
+    assert!(plan_large_oversized_norgcx.trial_footprint_bytes() > TRIAL_RAM_BUDGET_BYTES);
 }
