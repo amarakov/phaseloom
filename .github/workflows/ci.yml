@@ -24,5 +24,6 @@ jobs:
           components: clippy
       - run: cargo test --test repo_contract
       - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test --lib
       - run: cargo test --release
       - run: cargo build --release

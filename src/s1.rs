@@ -3367,7 +3367,7 @@ fn rotate_unpack_binarize_w8_neon(
                 }
             }
             for (dst, &word) in dst_bits.iter_mut().zip(words.iter()) {
-                *dst.as_mut_ptr().add(w) = word;
+                dst[w] = word;
             }
         }
     }
@@ -3701,7 +3701,7 @@ fn rotate_unpack_binarize_w16_neon(
                 }
             }
             for (dst, &word) in dst_bits.iter_mut().zip(words.iter()) {
-                *dst.as_mut_ptr().add(w) = word;
+                dst[w] = word;
             }
         }
     }
@@ -3829,7 +3829,7 @@ fn unpack_binarize_pinned_w8_neon(
                 }
             }
             for (dst, &word) in dst_bits.iter_mut().zip(words.iter()) {
-                *dst.as_mut_ptr().add(w) = word;
+                dst[w] = word;
             }
         }
     }
@@ -3917,7 +3917,7 @@ fn unpack_binarize_pinned_w16_neon(
                 }
             }
             for (dst, &word) in dst_bits.iter_mut().zip(words.iter()) {
-                *dst.as_mut_ptr().add(w) = word;
+                dst[w] = word;
             }
         }
     }
@@ -4926,7 +4926,7 @@ mod tests {
         let st8 = S1StateW8::new(n, &seeds8);
         for (lane, &seed) in seeds8.iter().enumerate() {
             let mut rng = ChaCha8Rng::seed_from_u64(seed);
-            for phase in st8.phases.iter().take(n) {
+            for phase in &st8.phases[..n] {
                 assert_eq!(phase.0[lane], rad_to_u16(dist.sample(&mut rng)));
             }
         }
@@ -4935,7 +4935,7 @@ mod tests {
         let st16 = S1StateW16::new(n, &seeds16);
         for (lane, &seed) in seeds16.iter().enumerate() {
             let mut rng = ChaCha8Rng::seed_from_u64(seed);
-            for phase in st16.phases.iter().take(n) {
+            for phase in &st16.phases[..n] {
                 assert_eq!(phase.0[lane], rad_to_u16(dist.sample(&mut rng)));
             }
         }
