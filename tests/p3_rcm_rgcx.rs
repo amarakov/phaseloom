@@ -211,7 +211,7 @@ fn rcm_guards_skip_tiny_and_already_contiguous_tight_graphs() {
     let prep_tiny =
         PreparedSolver::build_with_rcm(g_tiny, vc_tiny, prof_tiny, KernelKind::S1, None, true)
             .unwrap();
-    assert!(prep_tiny.new_to_old.is_none());
+    assert!(prep_tiny.new_to_old().is_none());
 
     let (n_big, e_big) = generate_torus_edges(TorusDim::D2, 24, 9).unwrap();
     assert!(n_big >= RCM_MIN_NODES);
@@ -231,26 +231,26 @@ fn rcm_guards_skip_tiny_and_already_contiguous_tight_graphs() {
         false,
     )
     .unwrap();
-    assert!(prep_off.new_to_old.is_none());
+    assert!(prep_off.new_to_old().is_none());
 
     let prep_on =
         PreparedSolver::build_with_rcm(g_big.clone(), vc_big.clone(), prof_big.clone(), KernelKind::S1, None, true)
             .unwrap();
-    assert!(prep_on.new_to_old.is_some());
-    assert!(prep_on.coloring.is_stored_contiguous());
+    assert!(prep_on.new_to_old().is_some());
+    assert!(prep_on.coloring().unwrap().is_stored_contiguous());
     assert!(prep_on.borrows_graph_coloring());
-    assert_eq!(prep_on.s1_graph.as_ref().unwrap().heap_bytes(), 0);
-    assert!(prep_on.coloring.is_contiguous(n_big));
-    assert!(prep_on.graph.is_color_contiguous_and_tight(&prep_on.coloring));
-    assert!(!prep_on.graph.should_rcm_reorder(&prep_on.coloring));
+    assert_eq!(prep_on.s1_graph().unwrap().heap_bytes(), 0);
+    assert!(prep_on.coloring().unwrap().is_contiguous(n_big));
+    assert!(prep_on.graph().is_color_contiguous_and_tight(prep_on.coloring().unwrap()));
+    assert!(!prep_on.graph().should_rcm_reorder(prep_on.coloring().unwrap()));
 
     let prep_s3 =
         PreparedSolver::build_with_rcm(g_big, vc_big, prof_big, KernelKind::S3, None, true)
             .unwrap();
-    assert!(prep_s3.new_to_old.is_some());
-    assert!(prep_s3.coloring.is_stored_contiguous());
+    assert!(prep_s3.new_to_old().is_some());
+    assert!(prep_s3.coloring().unwrap().is_stored_contiguous());
     assert!(prep_s3.borrows_graph_coloring());
-    assert_eq!(prep_s3.s3_graph.as_ref().unwrap().heap_bytes(), 0);
+    assert_eq!(prep_s3.s3_graph().unwrap().heap_bytes(), 0);
 
     let g_odd_metro = build_general_sparse_graph(260, 77, true);
     let vc_odd_metro = VertexColoring::compute(&g_odd_metro);
@@ -264,11 +264,11 @@ fn rcm_guards_skip_tiny_and_already_contiguous_tight_graphs() {
         true,
     )
     .unwrap();
-    assert!(prep_metro.general_metro_graph.is_some());
-    assert!(prep_metro.coloring.is_stored_contiguous());
+    assert!(prep_metro.general_metro_graph().is_some());
+    assert!(prep_metro.coloring().unwrap().is_stored_contiguous());
     assert!(prep_metro.borrows_graph_coloring());
-    assert!(prep_metro.coloring.is_contiguous(260));
-    assert!(prep_metro.coloring.heap_bytes() <= 64);
+    assert!(prep_metro.coloring().unwrap().is_contiguous(260));
+    assert!(prep_metro.coloring().unwrap().heap_bytes() <= 64);
 }
 
 #[test]
@@ -363,9 +363,9 @@ fn rcm_solver_emits_exact_original_order_spins_and_seq_par_determinism() {
                 true,
             )
             .unwrap();
-            assert!(prep.new_to_old.is_some(), "{} should enable RCM", label);
-            let seq = run_single_trial(&prep, &cfg, 0, 55, None, false, false);
-            let par = run_single_trial(&prep, &cfg, 0, 55, None, false, true);
+            assert!(prep.new_to_old().is_some(), "{} should enable RCM", label);
+            let seq = run_single_trial(&prep, &cfg, 0, 55, None, false, false).unwrap();
+            let par = run_single_trial(&prep, &cfg, 0, 55, None, false, true).unwrap();
             assert_eq!(seq.best_cut, par.best_cut, "{} seq vs par cut", label);
             assert_eq!(seq.best_bits, par.best_bits, "{} seq vs par bits", label);
             assert_eq!(
@@ -594,7 +594,7 @@ fn rcm_span_inflation_guard_skips_tight_multicolor_and_reorders_scrambled_copy()
         true,
     )
     .unwrap();
-    assert!(prep_tight.new_to_old.is_none());
+    assert!(prep_tight.new_to_old().is_none());
 
     let mut perm: Vec<u32> = (0..n as u32).collect();
     let mut rng = ChaCha8Rng::seed_from_u64(4242);
@@ -626,8 +626,8 @@ fn rcm_span_inflation_guard_skips_tight_multicolor_and_reorders_scrambled_copy()
         true,
     )
     .unwrap();
-    assert!(prep_scram.new_to_old.is_some());
-    assert!(prep_scram.coloring.is_contiguous(n));
+    assert!(prep_scram.new_to_old().is_some());
+    assert!(prep_scram.coloring().unwrap().is_contiguous(n));
 }
 
 #[test]
@@ -680,8 +680,8 @@ fn issue48_packed_rgcx_estimate_and_general_metropolis_global_flip_parity() {
         false,
     )
     .unwrap();
-    let r_seq = run_single_trial(&prep, &cfg, 0, 777, None, false, false);
-    let r_par = run_single_trial(&prep, &cfg, 0, 777, None, false, true);
+    let r_seq = run_single_trial(&prep, &cfg, 0, 777, None, false, false).unwrap();
+    let r_par = run_single_trial(&prep, &cfg, 0, 777, None, false, true).unwrap();
     assert_eq!(r_seq.best_cut, r_par.best_cut);
     assert_eq!(r_seq.best_bits, r_par.best_bits);
     assert_eq!(r_seq.best_cut, g_disc.calculate_cut_bits(&r_seq.best_bits));

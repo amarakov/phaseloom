@@ -408,6 +408,26 @@ impl Graph {
         self.unit_weights
     }
 
+    pub fn heap_bytes(&self) -> usize {
+        let edges_bytes = self.edges.len() * std::mem::size_of::<(u32, u32, i32)>();
+        let fields_bytes = self.fields.len() * std::mem::size_of::<i32>();
+        let adj_bytes = match &self.adj {
+            Adjacency::UnitDeg4(rows) => rows.len() * std::mem::size_of::<[u32; 4]>(),
+            Adjacency::Csr {
+                offsets,
+                nbr_idx,
+                nbr_w,
+            } => {
+                offsets.len() * std::mem::size_of::<u32>()
+                    + nbr_idx.len() * std::mem::size_of::<u32>()
+                    + nbr_w.len() * std::mem::size_of::<i32>()
+            }
+        };
+        edges_bytes
+            .saturating_add(fields_bytes)
+            .saturating_add(adj_bytes)
+    }
+
     #[inline]
     pub fn is_unit_weight_4_regular(&self) -> bool {
         !self.has_fields()

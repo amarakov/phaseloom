@@ -13,8 +13,8 @@ use phaseloom::s3::{
     S3ColorGraph, S3FastConfig, S3FastResult, S3RetractionMode,
 };
 use phaseloom::solver::{
-    check_batch_ram_budget, estimate_s3_f32_working_set_bytes, run_solve_batch_with_ram_policy,
-    BatchRunOptions, CertificationOutcome, TRIAL_RAM_BUDGET_BYTES,
+    estimate_s3_f32_working_set_bytes, run_solve_batch_with_ram_policy, BatchRunOptions,
+    CertificationOutcome, ResourcePlan, TRIAL_RAM_BUDGET_BYTES,
 };
 use phaseloom::torus_cert::certify_torus_graph_with_options;
 use rayon::prelude::*;
@@ -547,11 +547,24 @@ fn run() -> Result<(), String> {
                     .map(|t| seed.wrapping_add((t as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)))
                     .collect();
                 let keep_spins = emit_spins && json_out.is_some();
-                let retained_output_bytes = if keep_spins {
-                    graph.num_nodes().div_ceil(64).saturating_mul(8)
-                } else {
-                    0
-                };
+                let shared_bytes = graph
+                    .heap_bytes()
+                    .saturating_add(coloring.heap_bytes())
+                    .saturating_add(s3_graph.heap_bytes());
+                let resource_plan = ResourcePlan::compile_s3_f32(
+                    graph.num_nodes(),
+                    graph.has_fields(),
+                    shared_bytes,
+                    r_eff,
+                    no_rgcx_eff,
+                    cfg.s3_random_cuts,
+                    trials,
+                    n_cores,
+                    pmode,
+                    keep_spins,
+                    TRIAL_RAM_BUDGET_BYTES,
+                    allow_oversized_trial,
+                )?;
                 let best_winner: Mutex<(i64, usize, Vec<u64>)> =
                     Mutex::new((i64::MIN, usize::MAX, Vec::new()));
                 let run_one = |t_idx: usize,
@@ -605,40 +618,31 @@ fn run() -> Result<(), String> {
 
                 let t_batch = Instant::now();
                 let trial_outputs: Vec<S3FastResult> = if pmode == ParallelMode::Trials {
-                    let per_trial = estimate_s3_f32_working_set_bytes(
-                        graph.num_nodes(),
-                        graph.has_fields(),
-                        r_eff,
-                        no_rgcx_eff,
-                        cfg.s3_random_cuts,
-                        1,
-                    );
-                    let max_concurrent = check_batch_ram_budget(
-                        per_trial,
-                        retained_output_bytes,
-                        TRIAL_RAM_BUDGET_BYTES,
-                        allow_oversized_trial,
-                    )?;
-                    if per_trial.saturating_add(retained_output_bytes) > TRIAL_RAM_BUDGET_BYTES {
+                    let wanted = n_cores.min(trials).max(1);
+                    let single_trial_footprint = resource_plan
+                        .retained_output_bytes
+                        .saturating_add(resource_plan.per_trial_bytes)
+                        .saturating_add(resource_plan.transient_bytes);
+                    if single_trial_footprint > TRIAL_RAM_BUDGET_BYTES {
                         eprintln!(
-                            "Warning: single trial (~{:.1} MiB) plus retained output (~{:.1} MiB) exceeds 4.0 GiB RAM guard; proceeding because --allow-oversized-trial is set.",
-                            (per_trial as f64) / (1024.0 * 1024.0),
-                            (retained_output_bytes as f64) / (1024.0 * 1024.0),
+                            "Warning: single trial footprint ({:.1} MiB dynamic, {:.1} MiB peak with shared) exceeds 4.0 GiB RAM guard; proceeding because --allow-oversized-trial is set.",
+                            (single_trial_footprint as f64) / (1024.0 * 1024.0),
+                            (resource_plan.shared_bytes.saturating_add(single_trial_footprint)
+                                as f64)
+                                / (1024.0 * 1024.0),
                         );
                     }
-                    let wanted = n_cores.min(trials).max(1);
-                    let eff_workers = if wanted > max_concurrent {
+                    let eff_workers = resource_plan.concurrent_trials;
+                    if wanted > eff_workers {
                         eprintln!(
-                            "Note: capping --parallel-mode trials concurrency from {} to {} workers (~{:.1} MiB/trial, ~{:.1} MiB retained, 4.0 GiB RAM guard).",
+                            "Note: capping --parallel-mode trials concurrency from {} to {} workers (~{:.1} MiB/trial, ~{:.1} MiB shared, ~{:.1} MiB retained, 4.0 GiB RAM guard).",
                             wanted,
-                            max_concurrent,
-                            (per_trial as f64) / (1024.0 * 1024.0),
-                            (retained_output_bytes as f64) / (1024.0 * 1024.0),
+                            eff_workers,
+                            (resource_plan.per_trial_bytes as f64) / (1024.0 * 1024.0),
+                            (resource_plan.shared_bytes as f64) / (1024.0 * 1024.0),
+                            (resource_plan.retained_output_bytes as f64) / (1024.0 * 1024.0),
                         );
-                        max_concurrent
-                    } else {
-                        wanted
-                    };
+                    }
                     if eff_workers <= 1 {
                         trial_seeds
                             .iter()
@@ -665,40 +669,13 @@ fn run() -> Result<(), String> {
                         r_eff.max(1)
                     };
                     let wanted = n_cores.min(max_work).max(1);
-                    let mut eff_inside = wanted;
-                    while eff_inside > 1
-                        && estimate_s3_f32_working_set_bytes(
-                            graph.num_nodes(),
-                            graph.has_fields(),
-                            r_eff,
-                            no_rgcx_eff,
-                            cfg.s3_random_cuts,
-                            eff_inside,
-                        )
-                        .saturating_add(retained_output_bytes)
-                            > TRIAL_RAM_BUDGET_BYTES
-                    {
-                        eff_inside -= 1;
-                    }
-                    let min_ws = estimate_s3_f32_working_set_bytes(
-                        graph.num_nodes(),
-                        graph.has_fields(),
-                        r_eff,
-                        no_rgcx_eff,
-                        cfg.s3_random_cuts,
-                        eff_inside,
-                    );
-                    check_batch_ram_budget(
-                        min_ws,
-                        retained_output_bytes,
-                        TRIAL_RAM_BUDGET_BYTES,
-                        allow_oversized_trial,
-                    )?;
-                    if min_ws.saturating_add(retained_output_bytes) > TRIAL_RAM_BUDGET_BYTES {
+                    let eff_inside = resource_plan.workers_per_trial;
+                    let trial_footprint = resource_plan.trial_footprint_bytes();
+                    if trial_footprint > TRIAL_RAM_BUDGET_BYTES {
                         eprintln!(
-                            "Warning: single trial (~{:.1} MiB) plus retained output (~{:.1} MiB) exceeds 4.0 GiB RAM guard; proceeding because --allow-oversized-trial is set.",
-                            (min_ws as f64) / (1024.0 * 1024.0),
-                            (retained_output_bytes as f64) / (1024.0 * 1024.0),
+                            "Warning: single trial footprint ({:.1} MiB dynamic, {:.1} MiB peak with shared) exceeds 4.0 GiB RAM guard; proceeding because --allow-oversized-trial is set.",
+                            (trial_footprint as f64) / (1024.0 * 1024.0),
+                            (resource_plan.peak_bytes() as f64) / (1024.0 * 1024.0),
                         );
                     }
                     if eff_inside < wanted {
@@ -711,12 +688,13 @@ fn run() -> Result<(), String> {
                             wanted,
                         );
                         eprintln!(
-                            "Note: capping --parallel-mode inside concurrency from {} to {} workers (~{:.1} MiB at {} workers, ~{:.1} MiB retained, 4.0 GiB RAM guard).",
+                            "Note: capping --parallel-mode inside concurrency from {} to {} workers (~{:.1} MiB at {} workers, ~{:.1} MiB shared, ~{:.1} MiB retained, 4.0 GiB RAM guard).",
                             wanted,
                             eff_inside,
                             (per_trial as f64) / (1024.0 * 1024.0),
                             wanted,
-                            (retained_output_bytes as f64) / (1024.0 * 1024.0),
+                            (resource_plan.shared_bytes as f64) / (1024.0 * 1024.0),
+                            (resource_plan.retained_output_bytes as f64) / (1024.0 * 1024.0),
                         );
                     }
                     if eff_inside <= 1 {

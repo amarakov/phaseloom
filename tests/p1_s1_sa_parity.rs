@@ -306,8 +306,8 @@ fn s1_solver_w16_seq_par_bit_identical_on_3d_and_field_ising() {
             kw_windows: 0,
             enable_rcm_reorder: false,
         };
-        let seq = run_single_trial(&prep, &cfg, 0, 44, None, false, false);
-        let par = run_single_trial(&prep, &cfg, 0, 44, None, false, true);
+        let seq = run_single_trial(&prep, &cfg, 0, 44, None, false, false).unwrap();
+        let par = run_single_trial(&prep, &cfg, 0, 44, None, false, true).unwrap();
         assert_eq!(seq.best_cut, par.best_cut);
         assert_eq!(seq.best_bits, par.best_bits);
         assert_eq!(seq.state_fingerprint, par.state_fingerprint);

@@ -707,7 +707,11 @@ impl SolveConfig {
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        let w = self.kernel.lane_width();
+        self.validate_with_lane_width(self.kernel.lane_width())
+    }
+
+    pub fn validate_with_lane_width(&self, lane_width: usize) -> Result<(), String> {
+        let w = lane_width.max(1);
         if self.replicas < w || self.replicas % w != 0 {
             return Err(format!(
                 "replicas ({}) must be a positive multiple of lane width {} for kernel {}",

@@ -288,7 +288,7 @@ fn s3_drops_unused_torus_repair_and_reports_warm_start_truthfully() {
         false,
     )
     .unwrap();
-    assert!(prep_s3.torus_repair.is_none());
+    assert!(prep_s3.torus_repair().is_none());
 
     let (g_other, _, _) = find_direct_torus(8);
     let vc_other = VertexColoring::compute(&g_other);

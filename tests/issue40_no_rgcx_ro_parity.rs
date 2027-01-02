@@ -99,9 +99,9 @@ fn manual_s1_three_checkpoint_ref(
     cfg: &SolveConfig,
     seed: u64,
 ) -> ManualRefResult {
-    let graph = &prep.graph;
-    let coloring = &prep.coloring;
-    let s1_graph = prep.s1_graph.as_ref().unwrap();
+    let graph = prep.graph();
+    let coloring = prep.coloring();
+    let s1_graph = prep.s1_graph().unwrap();
     let n = graph.num_nodes();
     let r = cfg.replicas;
     let num_words = graph.num_words();
@@ -141,7 +141,7 @@ fn manual_s1_three_checkpoint_ref(
 
     let mut kw_injected = false;
     if cfg.warm_start_mwpm {
-        if let Some(repair) = prep.torus_repair.as_ref() {
+        if let Some(repair) = prep.torus_repair() {
             let rand_frac = cfg.warm_start_random_frac.clamp(0.0, 1.0);
             let n_warm = (((1.0 - rand_frac) * (r as f64)).round() as usize).min(r);
             if n_warm > 0 {
@@ -275,7 +275,10 @@ fn manual_s1_three_checkpoint_ref(
         match &mut batches {
             Batches::W16(vec) => {
                 for b in vec.iter_mut() {
-                    b.step_sweeps_with_graph(s1_graph, graph, coloring, step_len, alpha_rad);
+                    match coloring {
+                        Some(c) => b.step_sweeps_with_graph(s1_graph, graph, c, step_len, alpha_rad),
+                        None => b.step_sweeps(s1_graph, step_len, alpha_rad),
+                    }
                 }
                 for (b, rep_chunk) in vec.iter().zip(reps.chunks_mut(16)) {
                     let [r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, r13, r14, r15] =
@@ -351,7 +354,10 @@ fn manual_s1_three_checkpoint_ref(
             }
             Batches::W8(vec) => {
                 for b in vec.iter_mut() {
-                    b.step_sweeps_with_graph(s1_graph, graph, coloring, step_len, alpha_rad);
+                    match coloring {
+                        Some(c) => b.step_sweeps_with_graph(s1_graph, graph, c, step_len, alpha_rad),
+                        None => b.step_sweeps(s1_graph, step_len, alpha_rad),
+                    }
                 }
                 for (b, rep_chunk) in vec.iter().zip(reps.chunks_mut(8)) {
                     let [r0, r1, r2, r3, r4, r5, r6, r7] = rep_chunk else {
@@ -424,9 +430,9 @@ fn manual_s3_f64_three_checkpoint_ref(
     cfg: &SolveConfig,
     seed: u64,
 ) -> ManualRefResult {
-    let graph = &prep.graph;
-    let coloring = &prep.coloring;
-    let s3_graph = prep.s3_graph.as_ref().unwrap();
+    let graph = prep.graph();
+    let coloring = prep.coloring().unwrap();
+    let s3_graph = prep.s3_graph().unwrap();
     let n = graph.num_nodes();
     let r = cfg.replicas;
     let num_words = graph.num_words();
@@ -665,7 +671,7 @@ fn s1_three_checkpoint_manual_ref_parity_w8_w16_fields_warm_start_kw_and_rcm() {
     )
     .unwrap()
     .with_kw_seed(Some(kw_rcm));
-    assert!(prep_rcm.new_to_old.is_some());
+    assert!(prep_rcm.new_to_old().is_some());
 
     let pool4 = rayon::ThreadPoolBuilder::new()
         .num_threads(4)
@@ -692,8 +698,8 @@ fn s1_three_checkpoint_manual_ref_parity_w8_w16_fields_warm_start_kw_and_rcm() {
             let expected = manual_s1_three_checkpoint_ref(prep, &cfg, 202);
             assert_eq!(expected.checkpoint_cuts.len(), 3);
 
-            let ro_seq = run_single_trial(prep, &cfg, 0, 202, None, false, false);
-            let ro_par = pool4.install(|| run_single_trial(prep, &cfg, 0, 202, None, false, true));
+            let ro_seq = run_single_trial(prep, &cfg, 0, 202, None, false, false).unwrap();
+            let ro_par = pool4.install(|| run_single_trial(prep, &cfg, 0, 202, None, false, true)).unwrap();
 
             assert_eq!(ro_seq.rgcx_calls, 0);
             assert_eq!(ro_seq.timing.rgcx_s, 0.0);
@@ -780,9 +786,9 @@ fn s3_f64_three_checkpoint_manual_ref_parity_w2_w4_fields_and_kw_seed() {
                 let expected = manual_s3_f64_three_checkpoint_ref(prep, &cfg, 505);
                 assert_eq!(expected.checkpoint_cuts.len(), 3);
 
-                let ro_seq = run_single_trial(prep, &cfg, 0, 505, None, false, false);
+                let ro_seq = run_single_trial(prep, &cfg, 0, 505, None, false, false).unwrap();
                 let ro_par =
-                    pool4.install(|| run_single_trial(prep, &cfg, 0, 505, None, false, true));
+                    pool4.install(|| run_single_trial(prep, &cfg, 0, 505, None, false, true)).unwrap();
 
                 assert_eq!(ro_seq.rgcx_calls, 0);
                 assert_eq!(ro_seq.timing.rgcx_s, 0.0);
@@ -837,8 +843,8 @@ fn s3_f64_three_checkpoint_manual_ref_parity_w2_w4_fields_and_kw_seed() {
     cfg_m.warmup_sweeps = 2;
     cfg_m.interval = 2;
     cfg_m.s3_random_cuts = 10;
-    let rm_seq = run_single_trial(&prep_multi, &cfg_m, 0, 606, None, false, false);
-    let rm_par = pool4.install(|| run_single_trial(&prep_multi, &cfg_m, 0, 606, None, false, true));
+    let rm_seq = run_single_trial(&prep_multi, &cfg_m, 0, 606, None, false, false).unwrap();
+    let rm_par = pool4.install(|| run_single_trial(&prep_multi, &cfg_m, 0, 606, None, false, true)).unwrap();
     assert_eq!(rm_seq.checkpoints.len(), 3);
     assert_eq!(rm_seq.best_cut, rm_par.best_cut);
     assert_eq!(rm_seq.best_bits, rm_par.best_bits);

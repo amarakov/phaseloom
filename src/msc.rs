@@ -549,6 +549,24 @@ impl MscBipartiteGraph {
         self.pack_chunks.len()
     }
 
+    pub fn heap_bytes(&self) -> usize {
+        let map_bytes = self.orig_to_sub.len() * std::mem::size_of::<u32>();
+        let chunk_bytes = self.pack_chunks.len() * std::mem::size_of::<MscPackChunk>();
+        let storage_bytes = match &self.storage {
+            MscStorage::Deg4U16 {
+                even_nbrs,
+                odd_nbrs,
+            } => (even_nbrs.len() + odd_nbrs.len()) * std::mem::size_of::<MscNode4U16>(),
+            MscStorage::Deg4U32 {
+                even_nbrs,
+                odd_nbrs,
+            } => (even_nbrs.len() + odd_nbrs.len()) * std::mem::size_of::<MscNode4U32>(),
+        };
+        map_bytes
+            .saturating_add(chunk_bytes)
+            .saturating_add(storage_bytes)
+    }
+
     #[inline]
     pub fn graph_id(&self) -> u64 {
         self.graph_id
