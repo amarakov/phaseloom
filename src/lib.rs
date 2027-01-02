@@ -16,6 +16,7 @@ pub use factorized::{
     FactorizedEnergyBreakdown, FactorizedIsing, FactorizedKernel, FactorizedRgcxStats,
     FactorizedSolveConfig, FactorizedSolveResult,
 };
+pub use profile::S3Dynamics;
 pub use s3::{
     solve_s3_f32_w8, S3FastConfig, S3FastResult, S3RetractionMode, S3StateF32W1, S3StateF32W2,
     S3StateF32W4, S3StateF32W8,

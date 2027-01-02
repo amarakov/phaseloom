@@ -1,5 +1,5 @@
 use phaseloom::graph::{generate_torus_edges, Graph, TorusDim, VertexColoring};
-use phaseloom::profile::{GraphProfile, KernelKind, SolveConfig};
+use phaseloom::profile::{GraphProfile, KernelKind, S3Dynamics, SolveConfig};
 use phaseloom::rgcx::{best_cut_and_idx, PairSchedule, RgcxReplica, S1Replica, S3ReplicaF64};
 use phaseloom::s1::{S1StateW16, S1StateW8};
 use phaseloom::s3::{
@@ -16,6 +16,7 @@ use sha2::{Digest, Sha256};
 fn base_cfg(kernel: KernelKind, replicas: usize, no_rgcx: bool) -> SolveConfig {
     SolveConfig {
         kernel,
+        s3_dynamics: S3Dynamics::Auto,
         replicas,
         sweeps: 48,
         warmup_sweeps: 16,

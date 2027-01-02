@@ -5006,7 +5006,7 @@ pub struct S3FastResult {
     pub best_bits: Vec<u64>,
 }
 
-fn derive_s3_fast_align_seed(run_seed: u64, pass_idx: usize, rep_idx: usize) -> u64 {
+pub(crate) fn derive_s3_fast_align_seed(run_seed: u64, pass_idx: usize, rep_idx: usize) -> u64 {
     run_seed
         .wrapping_mul(0x9E37_79B9_7F4A_7C15)
         .wrapping_add((pass_idx as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9))
@@ -5038,7 +5038,7 @@ pub(crate) fn s3_f32_max_batch_width(replicas: usize) -> usize {
     }
 }
 
-fn decompose_s3_f32_batches(replicas: usize) -> Vec<(usize, usize)> {
+pub(crate) fn decompose_s3_f32_batches(replicas: usize) -> Vec<(usize, usize)> {
     let mut specs = Vec::new();
     let mut start = 0usize;
     let n8 = replicas / 8;
@@ -5061,7 +5061,7 @@ fn decompose_s3_f32_batches(replicas: usize) -> Vec<(usize, usize)> {
     specs
 }
 
-enum S3F32Batch {
+pub(crate) enum S3F32Batch {
     W1(S3StateF32W1),
     W2(S3StateF32W2),
     W4(S3StateF32W4),
@@ -5069,7 +5069,7 @@ enum S3F32Batch {
 }
 
 impl S3F32Batch {
-    fn new_with_width(width: usize, num_nodes: usize, seeds: &[u64]) -> Self {
+    pub(crate) fn new_with_width(width: usize, num_nodes: usize, seeds: &[u64]) -> Self {
         match width {
             1 => Self::W1(S3StateF32W1::new(num_nodes, seeds)),
             2 => Self::W2(S3StateF32W2::new(num_nodes, seeds)),
@@ -5079,7 +5079,16 @@ impl S3F32Batch {
         }
     }
 
-    fn step_sweeps(
+    pub(crate) fn fill_lane_f32(&mut self, lane: usize, f: impl FnMut(usize) -> [f32; 4]) {
+        match self {
+            Self::W1(b) => b.fill_lane_f32(lane, f),
+            Self::W2(b) => b.fill_lane_f32(lane, f),
+            Self::W4(b) => b.fill_lane_f32(lane, f),
+            Self::W8(b) => b.fill_lane_f32(lane, f),
+        }
+    }
+
+    pub(crate) fn step_sweeps(
         &mut self,
         graph: &Graph,
         coloring: Option<&VertexColoring>,
@@ -5108,7 +5117,7 @@ impl S3F32Batch {
         }
     }
 
-    fn align_ro(
+    pub(crate) fn align_ro(
         &self,
         graph: &Graph,
         rep_chunk: &mut [RgcxReplica<()>],
@@ -5157,7 +5166,7 @@ impl S3F32Batch {
         }
     }
 
-    fn unpack_into_f32(&self, dst: &mut [&mut [[f32; 4]]]) {
+    pub(crate) fn unpack_into_f32(&self, dst: &mut [&mut [[f32; 4]]]) {
         match self {
             Self::W1(b) => b.unpack_into_f32(dst),
             Self::W2(b) => b.unpack_into_f32(dst),
@@ -5166,7 +5175,7 @@ impl S3F32Batch {
         }
     }
 
-    fn pack_from_f32(&mut self, src: &[&[[f32; 4]]]) {
+    pub(crate) fn pack_from_f32(&mut self, src: &[&[[f32; 4]]]) {
         match self {
             Self::W1(b) => b.pack_from_f32(src),
             Self::W2(b) => b.pack_from_f32(src),

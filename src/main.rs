@@ -6,24 +6,18 @@ use phaseloom::factorized::{
 };
 use phaseloom::graph::{load_gset_file, write_torus_gset, TorusDim, VertexColoring};
 use phaseloom::kw_window::{solve_kw_from_repair_with_warm, KwWindowRecord};
-use phaseloom::profile::{GraphProfile, KernelKind, ParallelMode, SolveConfig};
+use phaseloom::profile::{GraphProfile, KernelKind, ParallelMode, S3Dynamics, SolveConfig};
 use phaseloom::rgcx::PairSchedule;
-use phaseloom::s3::{
-    solve_s3_f32_w8_in_current_pool_with_ref_and_target, solve_s3_f32_w8_with_ref_and_target,
-    S3ColorGraph, S3FastConfig, S3FastResult, S3RetractionMode,
-};
+use phaseloom::s3::S3RetractionMode;
 use phaseloom::solver::{
-    estimate_s3_f32_working_set_bytes, run_solve_batch_with_ram_policy, BatchRunOptions,
-    CertificationOutcome, ResourcePlan, TRIAL_RAM_BUDGET_BYTES,
+    run_solve_batch_with_ram_policy, BatchRunOptions, CertificationOutcome,
 };
 use phaseloom::torus_cert::certify_torus_graph_with_options;
-use rayon::prelude::*;
 use serde::Serialize;
 use std::fs;
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Mutex;
 use std::time::Instant;
 
 fn ensure_parent_dir(path: &Path) -> Result<(), String> {
@@ -71,127 +65,6 @@ fn write_json_pretty_stdout<T: Serialize>(value: &T, label: &str) -> Result<(), 
     Ok(())
 }
 
-struct IndentWriter<'a, W: Write> {
-    inner: &'a mut W,
-    indent: &'static [u8],
-}
-
-impl<W: Write> Write for IndentWriter<'_, W> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let mut start = 0usize;
-        for (i, &b) in buf.iter().enumerate() {
-            if b == b'\n' {
-                self.inner.write_all(&buf[start..=i])?;
-                self.inner.write_all(self.indent)?;
-                start = i + 1;
-            }
-        }
-        if start < buf.len() {
-            self.inner.write_all(&buf[start..])?;
-        }
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.inner.flush()
-    }
-}
-
-fn write_json_spin_bits<W: Write>(
-    writer: &mut W,
-    bits: &[u64],
-    num_nodes: usize,
-) -> io::Result<()> {
-    assert!(
-        bits.len() >= num_nodes.div_ceil(64),
-        "bits length {} < required words {}",
-        bits.len(),
-        num_nodes.div_ceil(64)
-    );
-    writer.write_all(b"\"")?;
-    let mut buf = [0u8; 4096];
-    let mut filled = 0usize;
-    for u in 0..num_nodes {
-        let bit = (bits[u >> 6] >> (u & 63)) & 1;
-        buf[filled] = if bit != 0 { b'1' } else { b'0' };
-        filled += 1;
-        if filled == buf.len() {
-            writer.write_all(&buf)?;
-            filled = 0;
-        }
-    }
-    if filled > 0 {
-        writer.write_all(&buf[..filled])?;
-    }
-    writer.write_all(b"\"")
-}
-
-#[allow(clippy::too_many_arguments)]
-fn write_s3_f32_report_json(
-    path: &Path,
-    executed_kernel: &str,
-    replicas: usize,
-    sweeps: usize,
-    best_cut: i64,
-    best_ising_energy: i64,
-    mean_cut: f64,
-    min_cut: i64,
-    hits: usize,
-    mean_trial_wall_s: f64,
-    batch_wall_s: f64,
-    spin_bits: Option<(&[u64], usize)>,
-    trial_results: &[S3FastResult],
-) -> Result<(), String> {
-    ensure_parent_dir(path)?;
-    let file = fs::File::create(path)
-        .map_err(|e| format!("failed to write '{}': {}", path.display(), e))?;
-    let mut writer = BufWriter::new(file);
-    let ser_err = |e: serde_json::Error| format!("failed to serialize s3-f32 report: {}", e);
-    let io_err = |e: io::Error| format!("failed to write '{}': {}", path.display(), e);
-
-    writer.write_all(b"{\n  \"batch_wall_s\": ").map_err(io_err)?;
-    serde_json::to_writer(&mut writer, &batch_wall_s).map_err(ser_err)?;
-    writer.write_all(b",\n  \"best_cut\": ").map_err(io_err)?;
-    serde_json::to_writer(&mut writer, &best_cut).map_err(ser_err)?;
-    writer.write_all(b",\n  \"best_ising_energy\": ").map_err(io_err)?;
-    serde_json::to_writer(&mut writer, &best_ising_energy).map_err(ser_err)?;
-    writer.write_all(b",\n  \"best_spins\": ").map_err(io_err)?;
-    if let Some((bits, num_nodes)) = spin_bits {
-        write_json_spin_bits(&mut writer, bits, num_nodes).map_err(io_err)?;
-    } else {
-        writer.write_all(b"null").map_err(io_err)?;
-    }
-    writer.write_all(b",\n  \"executed_kernel\": ").map_err(io_err)?;
-    serde_json::to_writer(&mut writer, executed_kernel).map_err(ser_err)?;
-    writer.write_all(b",\n  \"hits\": ").map_err(io_err)?;
-    serde_json::to_writer(&mut writer, &hits).map_err(ser_err)?;
-    writer.write_all(b",\n  \"mean_cut\": ").map_err(io_err)?;
-    serde_json::to_writer(&mut writer, &mean_cut).map_err(ser_err)?;
-    writer.write_all(b",\n  \"mean_trial_wall_s\": ").map_err(io_err)?;
-    serde_json::to_writer(&mut writer, &mean_trial_wall_s).map_err(ser_err)?;
-    writer.write_all(b",\n  \"min_cut\": ").map_err(io_err)?;
-    serde_json::to_writer(&mut writer, &min_cut).map_err(ser_err)?;
-    writer.write_all(b",\n  \"replicas\": ").map_err(io_err)?;
-    serde_json::to_writer(&mut writer, &replicas).map_err(ser_err)?;
-    writer.write_all(b",\n  \"sweeps\": ").map_err(io_err)?;
-    serde_json::to_writer(&mut writer, &sweeps).map_err(ser_err)?;
-    writer.write_all(b",\n  \"trial_results\": ").map_err(io_err)?;
-    {
-        let mut indented = IndentWriter {
-            inner: &mut writer,
-            indent: b"  ",
-        };
-        serde_json::to_writer_pretty(&mut indented, trial_results).map_err(ser_err)?;
-    }
-    writer.write_all(b",\n  \"trials\": ").map_err(io_err)?;
-    serde_json::to_writer(&mut writer, &trial_results.len()).map_err(ser_err)?;
-    writer.write_all(b"\n}\n").map_err(io_err)?;
-    writer
-        .flush()
-        .map_err(|e| format!("failed to flush '{}': {}", path.display(), e))?;
-    Ok(())
-}
-
 #[derive(Parser)]
 #[command(name = "phaseloom", version, about = "SCS-free continuous-phase S1/S3 + Butterfly2 RGCX + 64-way MSC Metropolis + MWPM 2D torus MaxCut solver")]
 struct Cli {
@@ -205,8 +78,10 @@ struct SolveArgs {
     path: PathBuf,
     #[arg(long, default_value = "auto", help = "Kernel: auto, s1, s3, s3-f32, metropolis, or metropolis-msc")]
     kernel: String,
-    #[arg(long, default_value = "cayley", help = "S3 f32 retraction mode: cayley or projective")]
-    s3_retraction: String,
+    #[arg(long, alias = "retraction", help = "S3 f32 retraction mode: cayley or projective")]
+    s3_retraction: Option<String>,
+    #[arg(long, help = "S3 dynamics: auto, f64-exp, f32-cayley, or f32-projective")]
+    s3_dynamics: Option<String>,
     #[arg(long, default_value_t = false, help = "Disable 2D torus warpblossom certification")]
     no_certify: bool,
     #[arg(long, default_value_t = false, help = "Disable 50/50 shifted-seam MWPM warm-start")]
@@ -467,6 +342,7 @@ fn run() -> Result<(), String> {
                 path,
                 kernel,
                 s3_retraction,
+                s3_dynamics,
                 no_certify,
                 no_warm_start,
                 warm_start_jitter_deg,
@@ -496,329 +372,151 @@ fn run() -> Result<(), String> {
             let graph = load_gset_file(&path)?;
             let coloring = VertexColoring::compute(&graph);
             let profile = GraphProfile::analyze(&graph, &coloring);
-            let mut cfg = SolveConfig::auto_for(&profile, !no_certify);
+            let auto_cfg = SolveConfig::auto_for(&profile, !no_certify);
+            let cert_eligible = auto_cfg.certify_torus;
+            let mut cfg = auto_cfg;
 
-            let retraction = S3RetractionMode::parse(&s3_retraction)?;
+            let parsed_retraction = match s3_retraction.as_deref() {
+                Some(s) => Some(S3RetractionMode::parse(s)?),
+                None => None,
+            };
+            let parsed_s3_dynamics = match s3_dynamics.as_deref() {
+                Some(s) => Some(S3Dynamics::parse(s)?),
+                None => None,
+            };
             let ps = PairSchedule::parse(&pair_schedule)?;
             let pmode = ParallelMode::parse(&parallel_mode)?;
             let n_cores = cores.unwrap_or_else(num_cpus::get).max(1);
 
             let lower_kernel = kernel.to_ascii_lowercase();
-            if matches!(lower_kernel.as_str(), "s3-f32" | "s3-cayley" | "s3-fast") {
-                if trials == 0 {
-                    return Err("trials must be >= 1".to_string());
-                }
-                if quench {
-                    return Err(
-                        "--quench is only supported with Metropolis/SA kernels, not kernel 's3-f32'"
-                            .to_string(),
-                    );
-                }
-                if temp_final.is_some() {
-                    return Err(
-                        "--temp-final is only supported with Metropolis/SA kernels, not kernel 's3-f32'"
-                            .to_string(),
-                    );
-                }
-                let r_eff = replicas.unwrap_or(48);
-                let s_eff = sweeps.unwrap_or(cfg.sweeps);
-                let s0_eff = warmup.unwrap_or(cfg.warmup_sweeps);
-                let k_eff = match interval {
-                    Some(0) | None => cfg.interval,
-                    Some(v) => v,
-                };
-                let no_rgcx_eff = no_rgcx || interval == Some(0);
-                let alpha_eff = alpha.unwrap_or(cfg.alpha_deg);
-                if r_eff == 0 {
-                    return Err("replicas must be >= 1".to_string());
-                }
-                if s_eff == 0 {
-                    return Err("sweeps must be >= 1".to_string());
-                }
-                if !alpha_eff.is_finite() || alpha_eff <= 0.0 {
-                    return Err(format!(
-                        "alpha_deg must be finite and > 0, got {}",
-                        alpha_eff
-                    ));
-                }
+            let kernel_s3_f32 = matches!(lower_kernel.as_str(), "s3-f32" | "s3-cayley" | "s3-fast");
+            let explicit_k = if kernel_s3_f32 {
+                Some(KernelKind::S3)
+            } else {
+                KernelKind::parse_explicit(&kernel)?
+            };
 
-                let s3_graph = S3ColorGraph::from_graph_ref(&graph, &coloring);
-                let trial_seeds: Vec<u64> = (0..trials)
-                    .map(|t| seed.wrapping_add((t as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)))
-                    .collect();
-                let keep_spins = emit_spins && json_out.is_some();
-                let shared_bytes = graph
-                    .heap_bytes()
-                    .saturating_add(coloring.heap_bytes())
-                    .saturating_add(s3_graph.heap_bytes());
-                let resource_plan = ResourcePlan::compile_s3_f32(
-                    graph.num_nodes(),
-                    graph.has_fields(),
-                    shared_bytes,
-                    r_eff,
-                    no_rgcx_eff,
-                    cfg.s3_random_cuts,
-                    trials,
-                    n_cores,
-                    pmode,
-                    keep_spins,
-                    TRIAL_RAM_BUDGET_BYTES,
-                    allow_oversized_trial,
-                )?;
-                let best_winner: Mutex<(i64, usize, Vec<u64>)> =
-                    Mutex::new((i64::MIN, usize::MAX, Vec::new()));
-                let run_one = |t_idx: usize,
-                               t_seed: u64,
-                               trial_cores: usize,
-                               use_current_pool: bool|
-                 -> Result<S3FastResult, String> {
-                    let fcfg = S3FastConfig {
-                        replicas: r_eff,
-                        sweeps: s_eff,
-                        warmup_sweeps: s0_eff,
-                        interval: k_eff,
-                        alpha_deg: alpha_eff,
-                        retraction,
-                        no_rgcx: no_rgcx_eff,
-                        pair_schedule: ps,
-                        s3_random_cuts: cfg.s3_random_cuts,
-                        seed: t_seed,
-                        cores: trial_cores,
-                    };
-                    let mut res = if use_current_pool {
-                        solve_s3_f32_w8_in_current_pool_with_ref_and_target(
-                            &graph,
-                            &coloring,
-                            &s3_graph,
-                            &fcfg,
-                            target,
-                            stop_on_target,
-                        )?
+            if let Some(ek) = explicit_k {
+                if ek == KernelKind::S3 {
+                    cfg = SolveConfig::auto_for_s3(&profile);
+                    if kernel_s3_f32 {
+                        cfg.replicas = 48;
+                        cfg.certify_torus = false;
+                        cfg.kw_windows = 0;
                     } else {
-                        solve_s3_f32_w8_with_ref_and_target(
-                            &graph,
-                            &coloring,
-                            &s3_graph,
-                            &fcfg,
-                            target,
-                            stop_on_target,
-                        )?
-                    };
-                    if keep_spins {
-                        let mut guard = best_winner.lock().unwrap_or_else(|e| e.into_inner());
-                        if res.best_cut > guard.0 || (res.best_cut == guard.0 && t_idx < guard.1) {
-                            guard.0 = res.best_cut;
-                            guard.1 = t_idx;
-                            guard.2 = std::mem::take(&mut res.best_bits);
+                        cfg.certify_torus = cert_eligible;
+                    }
+                    cfg.warm_start_mwpm = false;
+                } else {
+                    cfg.kernel = ek;
+                    if ek == KernelKind::MetropolisMsc {
+                        if replicas.is_none() {
+                            let w = ek.lane_width();
+                            cfg.replicas = cfg.replicas.div_ceil(w) * w;
+                        }
+                        if sweeps.is_none() {
+                            cfg.sweeps = cfg.sweeps.max(8192);
                         }
                     }
-                    res.best_bits = Vec::new();
-                    Ok(res)
-                };
-
-                let t_batch = Instant::now();
-                let trial_outputs: Vec<S3FastResult> = if pmode == ParallelMode::Trials {
-                    let wanted = n_cores.min(trials).max(1);
-                    let single_trial_footprint = resource_plan
-                        .retained_output_bytes
-                        .saturating_add(resource_plan.per_trial_bytes)
-                        .saturating_add(resource_plan.transient_bytes);
-                    if single_trial_footprint > TRIAL_RAM_BUDGET_BYTES {
-                        eprintln!(
-                            "Warning: single trial footprint ({:.1} MiB dynamic, {:.1} MiB peak with shared) exceeds 4.0 GiB RAM guard; proceeding because --allow-oversized-trial is set.",
-                            (single_trial_footprint as f64) / (1024.0 * 1024.0),
-                            (resource_plan.shared_bytes.saturating_add(single_trial_footprint)
-                                as f64)
-                                / (1024.0 * 1024.0),
-                        );
-                    }
-                    let eff_workers = resource_plan.concurrent_trials;
-                    if wanted > eff_workers {
-                        eprintln!(
-                            "Note: capping --parallel-mode trials concurrency from {} to {} workers (~{:.1} MiB/trial, ~{:.1} MiB shared, ~{:.1} MiB retained, 4.0 GiB RAM guard).",
-                            wanted,
-                            eff_workers,
-                            (resource_plan.per_trial_bytes as f64) / (1024.0 * 1024.0),
-                            (resource_plan.shared_bytes as f64) / (1024.0 * 1024.0),
-                            (resource_plan.retained_output_bytes as f64) / (1024.0 * 1024.0),
-                        );
-                    }
-                    if eff_workers <= 1 {
-                        trial_seeds
-                            .iter()
-                            .enumerate()
-                            .map(|(t_idx, &t_seed)| run_one(t_idx, t_seed, 1, false))
-                            .collect::<Result<Vec<_>, String>>()?
-                    } else {
-                        let pool = rayon::ThreadPoolBuilder::new()
-                            .num_threads(eff_workers)
-                            .build()
-                            .map_err(|e| format!("failed to build rayon thread pool: {}", e))?;
-                        pool.install(|| {
-                            trial_seeds
-                                .par_iter()
-                                .enumerate()
-                                .map(|(t_idx, &t_seed)| run_one(t_idx, t_seed, 1, false))
-                                .collect::<Result<Vec<_>, String>>()
-                        })?
-                    }
-                } else {
-                    let max_work = if no_rgcx_eff || r_eff < 2 {
-                        r_eff.max(graph.num_nodes().div_ceil(4096)).max(1)
-                    } else {
-                        r_eff.max(1)
-                    };
-                    let wanted = n_cores.min(max_work).max(1);
-                    let eff_inside = resource_plan.workers_per_trial;
-                    let trial_footprint = resource_plan.trial_footprint_bytes();
-                    if trial_footprint > TRIAL_RAM_BUDGET_BYTES {
-                        eprintln!(
-                            "Warning: single trial footprint ({:.1} MiB dynamic, {:.1} MiB peak with shared) exceeds 4.0 GiB RAM guard; proceeding because --allow-oversized-trial is set.",
-                            (trial_footprint as f64) / (1024.0 * 1024.0),
-                            (resource_plan.peak_bytes() as f64) / (1024.0 * 1024.0),
-                        );
-                    }
-                    if eff_inside < wanted {
-                        let per_trial = estimate_s3_f32_working_set_bytes(
-                            graph.num_nodes(),
-                            graph.has_fields(),
-                            r_eff,
-                            no_rgcx_eff,
-                            cfg.s3_random_cuts,
-                            wanted,
-                        );
-                        eprintln!(
-                            "Note: capping --parallel-mode inside concurrency from {} to {} workers (~{:.1} MiB at {} workers, ~{:.1} MiB shared, ~{:.1} MiB retained, 4.0 GiB RAM guard).",
-                            wanted,
-                            eff_inside,
-                            (per_trial as f64) / (1024.0 * 1024.0),
-                            wanted,
-                            (resource_plan.shared_bytes as f64) / (1024.0 * 1024.0),
-                            (resource_plan.retained_output_bytes as f64) / (1024.0 * 1024.0),
-                        );
-                    }
-                    if eff_inside <= 1 {
-                        trial_seeds
-                            .iter()
-                            .enumerate()
-                            .map(|(t_idx, &t_seed)| run_one(t_idx, t_seed, 1, false))
-                            .collect::<Result<Vec<_>, String>>()?
-                    } else {
-                        let pool = rayon::ThreadPoolBuilder::new()
-                            .num_threads(eff_inside)
-                            .build()
-                            .map_err(|e| format!("failed to build rayon thread pool: {}", e))?;
-                        pool.install(|| {
-                            trial_seeds
-                                .iter()
-                                .enumerate()
-                                .map(|(t_idx, &t_seed)| run_one(t_idx, t_seed, eff_inside, true))
-                                .collect::<Result<Vec<_>, String>>()
-                        })?
-                    }
-                };
-
-                let mut best_cut = i64::MIN;
-                let mut best_ising = i64::MAX;
-                let mut sum_cut = 0i128;
-                let mut min_cut = i64::MAX;
-                for res in &trial_outputs {
-                    if res.best_cut > best_cut {
-                        best_cut = res.best_cut;
-                        best_ising = res.best_ising_energy;
-                    }
-                    if res.best_cut < min_cut {
-                        min_cut = res.best_cut;
-                    }
-                    sum_cut += i128::from(res.best_cut);
                 }
-                let hits = if let Some(tgt) = target {
-                    trial_outputs.iter().filter(|r| r.best_cut >= tgt).count()
-                } else {
-                    trial_outputs.iter().filter(|r| r.best_cut == best_cut).count()
-                };
-                let best_bits = best_winner
-                    .into_inner()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .2;
-                let batch_s = t_batch.elapsed().as_secs_f64();
-                let mean_cut = (sum_cut as f64) / (trial_outputs.len() as f64);
-                let mean_trial_s = trial_outputs.iter().map(|r| r.wall_s).sum::<f64>()
-                    / (trial_outputs.len() as f64);
-                let sched_label = if no_rgcx_eff { "none" } else { ps.as_str() };
-                println!(
-                    "graph={} N={} M={} colors={} kernel=s3-f32({}) R={} k={} s0={} alpha={} sched={}",
-                    path.display(),
-                    profile.num_nodes,
-                    profile.num_edges,
-                    profile.vertex_colors,
-                    retraction.as_str(),
-                    r_eff,
-                    k_eff,
-                    s0_eff,
-                    format_alpha_deg(alpha_eff),
-                    sched_label,
-                );
-                println!(
-                    "hits={}/{} best={} ising_E={} mean={:.2} min={} mean_trial_s={:.4} batch_s={:.4}",
-                    hits,
-                    trial_outputs.len(),
-                    best_cut,
-                    best_ising,
-                    mean_cut,
-                    min_cut,
-                    mean_trial_s,
-                    batch_s,
-                );
-                if let Some(out_path) = json_out {
-                    let spin_bits = if emit_spins && !trial_outputs.is_empty() {
-                        Some((best_bits.as_slice(), graph.num_nodes()))
-                    } else {
-                        None
-                    };
-                    let executed_kernel = format!("s3-f32-{}", retraction.as_str());
-                    write_s3_f32_report_json(
-                        &out_path,
-                        &executed_kernel,
-                        r_eff,
-                        s_eff,
-                        best_cut,
-                        best_ising,
-                        mean_cut,
-                        min_cut,
-                        hits,
-                        mean_trial_s,
-                        batch_s,
-                        spin_bits,
-                        &trial_outputs,
-                    )?;
-                }
-                return Ok(());
             }
 
-            if let Some(explicit_k) = KernelKind::parse_explicit(&kernel)? {
-                cfg.kernel = explicit_k;
-                if explicit_k == KernelKind::MetropolisMsc {
-                    if replicas.is_none() {
-                        let w = explicit_k.lane_width();
-                        cfg.replicas = cfg.replicas.div_ceil(w) * w;
+            if cfg.kernel != KernelKind::S3 {
+                if parsed_retraction.is_some() {
+                    return Err(format!(
+                        "--s3-retraction is only supported with S3 kernels, not kernel '{}'",
+                        cfg.kernel.as_str()
+                    ));
+                }
+                if parsed_s3_dynamics.is_some() {
+                    return Err(format!(
+                        "--s3-dynamics is only supported with S3 kernels, not kernel '{}'",
+                        cfg.kernel.as_str()
+                    ));
+                }
+            } else if kernel_s3_f32 {
+                if parsed_s3_dynamics == Some(S3Dynamics::F64Exp) {
+                    return Err(format!(
+                        "--s3-dynamics f64-exp conflicts with --kernel {}",
+                        lower_kernel
+                    ));
+                }
+                if let (Some(d), Some(r)) = (parsed_s3_dynamics, parsed_retraction) {
+                    if let Some(dm) = d.retraction_mode() {
+                        if dm != r {
+                            return Err(format!(
+                                "--s3-dynamics '{}' conflicts with --s3-retraction '{}'",
+                                d.as_str(),
+                                r.as_str()
+                            ));
+                        }
                     }
-                    if sweeps.is_none() {
-                        cfg.sweeps = cfg.sweeps.max(8192);
+                }
+                let effective_dyn = match (parsed_s3_dynamics, parsed_retraction) {
+                    (Some(S3Dynamics::F32Cayley), _) => S3Dynamics::F32Cayley,
+                    (Some(S3Dynamics::F32Projective), _) => S3Dynamics::F32Projective,
+                    (Some(S3Dynamics::Auto) | None, Some(r)) => S3Dynamics::from_retraction(r),
+                    (Some(S3Dynamics::Auto) | None, None) => S3Dynamics::F32Cayley,
+                    (Some(S3Dynamics::F64Exp), _) => unreachable!(),
+                };
+                if lower_kernel == "s3-cayley" && effective_dyn != S3Dynamics::F32Cayley {
+                    return Err(format!(
+                        "--kernel s3-cayley conflicts with '{}'",
+                        effective_dyn.as_str()
+                    ));
+                }
+                cfg.s3_dynamics = effective_dyn;
+            } else {
+                match (parsed_s3_dynamics, parsed_retraction) {
+                    (Some(S3Dynamics::F64Exp), Some(_)) => {
+                        return Err(
+                            "--s3-retraction is not supported with --s3-dynamics f64-exp"
+                                .to_string(),
+                        );
+                    }
+                    (Some(d), Some(r)) => {
+                        if let Some(dm) = d.retraction_mode() {
+                            if dm != r {
+                                return Err(format!(
+                                    "--s3-dynamics '{}' conflicts with --s3-retraction '{}'",
+                                    d.as_str(),
+                                    r.as_str()
+                                ));
+                            }
+                        }
+                        cfg.s3_dynamics = S3Dynamics::from_retraction(r);
+                    }
+                    (Some(d), None) => {
+                        cfg.s3_dynamics = d;
+                    }
+                    (None, Some(r)) => {
+                        cfg.s3_dynamics = S3Dynamics::from_retraction(r);
+                    }
+                    (None, None) => {
+                        cfg.s3_dynamics = S3Dynamics::Auto;
                     }
                 }
             }
+
             if cfg.kernel != KernelKind::MetropolisMsc {
                 if quench {
                     return Err(format!(
                         "--quench is only supported with Metropolis/SA kernels, not kernel '{}'",
-                        cfg.kernel.as_str()
+                        if kernel_s3_f32 {
+                            "s3-f32"
+                        } else {
+                            cfg.kernel.as_str()
+                        }
                     ));
                 }
                 if temp_final.is_some() {
                     return Err(format!(
                         "--temp-final is only supported with Metropolis/SA kernels, not kernel '{}'",
-                        cfg.kernel.as_str()
+                        if kernel_s3_f32 {
+                            "s3-f32"
+                        } else {
+                            cfg.kernel.as_str()
+                        }
                     ));
                 }
             }
@@ -890,7 +588,7 @@ fn run() -> Result<(), String> {
                     parallel_mode: pmode,
                     target_cut: target,
                     stop_on_target,
-                    emit_spins,
+                    emit_spins: emit_spins && json_out.is_some(),
                 },
                 allow_oversized_trial,
             )?;

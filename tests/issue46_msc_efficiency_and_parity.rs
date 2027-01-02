@@ -1,6 +1,6 @@
 use phaseloom::graph::{generate_torus_edges, Graph, TorusDim, VertexColoring};
 use phaseloom::msc::{FastXoshiro256Pp, MscAcceptParams, MscBatchState, MscBipartiteGraph};
-use phaseloom::profile::{GraphProfile, KernelKind, SolveConfig};
+use phaseloom::profile::{GraphProfile, KernelKind, S3Dynamics, SolveConfig};
 use phaseloom::rgcx::{best_cut_and_idx, PairSchedule, RgcxReplica};
 use phaseloom::solver::{run_single_trial, PreparedSolver};
 use phaseloom::torus_cert::{certify_torus_graph, project_mwpm_seam_spins, warm_start_seam_coords};
@@ -9,6 +9,7 @@ use sha2::{Digest, Sha256};
 fn base_msc_cfg(replicas: usize) -> SolveConfig {
     SolveConfig {
         kernel: KernelKind::MetropolisMsc,
+        s3_dynamics: S3Dynamics::Auto,
         replicas,
         sweeps: 60,
         warmup_sweeps: 20,
