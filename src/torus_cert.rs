@@ -312,7 +312,7 @@ fn shift_defects_linear_into(
 ) {
     out.clear();
     if out.capacity() < defects.len() {
-        out.reserve_exact(defects.len() - out.capacity());
+        out.reserve_exact(defects.len());
     }
     if defects.is_empty() {
         return;

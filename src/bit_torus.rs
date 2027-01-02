@@ -1795,60 +1795,67 @@ fn write_spins_and_manifest(
 
     let spin_bytes_len = n.div_ceil(8);
     let spins_path = bundle_dir.join("spins.bin");
-    let spins_sha256 = {
-        let file = File::create(&spins_path)
-            .map_err(|e| format!("failed to create '{}': {}", spins_path.display(), e))?;
-        let mut writer = BufWriter::with_capacity(256 * 1024, file);
-        let mut hasher = Sha256::new();
-        let mut written = 0usize;
-        for &word in &res.spins {
-            if written >= spin_bytes_len {
-                break;
+    let write_res: Result<CertBundleManifest, String> = (|| {
+        let spins_sha256 = {
+            let file = File::create(&spins_path)
+                .map_err(|e| format!("failed to create '{}': {}", spins_path.display(), e))?;
+            let mut writer = BufWriter::with_capacity(256 * 1024, file);
+            let mut hasher = Sha256::new();
+            let mut written = 0usize;
+            for &word in &res.spins {
+                if written >= spin_bytes_len {
+                    break;
+                }
+                let le = word.to_le_bytes();
+                let take = (spin_bytes_len - written).min(8);
+                writer
+                    .write_all(&le[..take])
+                    .map_err(|e| format!("failed writing '{}': {}", spins_path.display(), e))?;
+                hasher.update(&le[..take]);
+                written += take;
             }
-            let le = word.to_le_bytes();
-            let take = (spin_bytes_len - written).min(8);
             writer
-                .write_all(&le[..take])
-                .map_err(|e| format!("failed writing '{}': {}", spins_path.display(), e))?;
-            hasher.update(&le[..take]);
-            written += take;
-        }
-        writer
-            .flush()
-            .map_err(|e| format!("failed flushing '{}': {}", spins_path.display(), e))?;
-        format!("{:x}", hasher.finalize())
-    };
+                .flush()
+                .map_err(|e| format!("failed flushing '{}': {}", spins_path.display(), e))?;
+            format!("{:x}", hasher.finalize())
+        };
 
-    let manifest = CertBundleManifest {
-        schema: CERT_BUNDLE_SCHEMA.to_string(),
-        width: torus.width,
-        height: torus.height,
-        generator: BIT_TORUS_GENERATOR.to_string(),
-        seed,
-        positive_edges_p: res.positive_edges_p,
-        odd_faces: res.odd_faces,
-        matching_cost: res.matching_cost,
-        upper_bound_u: res.upper_bound_u,
-        witness_cut: res.witness_cut,
-        certified_optimal: res.certified_optimal,
-        windows_used: res.windows_used,
-        cert_s: res.cert_s,
-        kw_s: res.kw_s,
-        total_s: res.total_s,
-        sha256: CertBundleSha256 {
-            bonds_jh_jv: torus.bonds_sha256_hex(),
-            spins_bin: spins_sha256,
-            dual_cert_bin: dual_sha256,
-        },
-    };
+        let manifest = CertBundleManifest {
+            schema: CERT_BUNDLE_SCHEMA.to_string(),
+            width: torus.width,
+            height: torus.height,
+            generator: BIT_TORUS_GENERATOR.to_string(),
+            seed,
+            positive_edges_p: res.positive_edges_p,
+            odd_faces: res.odd_faces,
+            matching_cost: res.matching_cost,
+            upper_bound_u: res.upper_bound_u,
+            witness_cut: res.witness_cut,
+            certified_optimal: res.certified_optimal,
+            windows_used: res.windows_used,
+            cert_s: res.cert_s,
+            kw_s: res.kw_s,
+            total_s: res.total_s,
+            sha256: CertBundleSha256 {
+                bonds_jh_jv: torus.bonds_sha256_hex(),
+                spins_bin: spins_sha256,
+                dual_cert_bin: dual_sha256,
+            },
+        };
 
-    let manifest_path = bundle_dir.join("manifest.json");
-    let body = serde_json::to_string_pretty(&manifest)
-        .map_err(|e| format!("failed serializing manifest: {}", e))?;
-    fs::write(&manifest_path, body)
-        .map_err(|e| format!("failed writing '{}': {}", manifest_path.display(), e))?;
+        let manifest_path = bundle_dir.join("manifest.json");
+        let body = serde_json::to_string_pretty(&manifest)
+            .map_err(|e| format!("failed serializing manifest: {}", e))?;
+        fs::write(&manifest_path, body)
+            .map_err(|e| format!("failed writing '{}': {}", manifest_path.display(), e))?;
 
-    Ok(manifest)
+        Ok(manifest)
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&spins_path);
+        return Err(err);
+    }
+    write_res
 }
 
 pub fn write_cert_bundle(
