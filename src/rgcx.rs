@@ -235,12 +235,12 @@ impl<C: ContinuousReplica> RgcxReplica<C> {
     }
 
     #[inline]
-    pub fn add_cut_delta(&mut self, delta: i64) {
+    pub(crate) fn add_cut_delta(&mut self, delta: i64) {
         self.cut += delta;
     }
 
     #[inline]
-    pub fn clear_lazy_flip(&mut self) {
+    pub(crate) fn clear_lazy_flip(&mut self) {
         self.cont_flipped = false;
     }
 
@@ -850,6 +850,7 @@ impl<C: ContinuousReplica> RgcxEngine<C> {
         } else {
             1
         };
+        self.workspaces.truncate(target_ws);
         let dims_changed = self.num_nodes != num_nodes || self.has_fields != has_fields;
         if dims_changed {
             self.num_nodes = num_nodes;
@@ -870,7 +871,6 @@ impl<C: ContinuousReplica> RgcxEngine<C> {
         while self.workspaces.len() < target_ws {
             self.workspaces.push(RgcxWorkspace::new(graph));
         }
-        self.workspaces.truncate(target_ws);
     }
 
     #[inline]

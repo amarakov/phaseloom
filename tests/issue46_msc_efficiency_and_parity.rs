@@ -131,7 +131,7 @@ fn run_unpacked_msc_reference(
         }
     }
 
-    if let Some(kw_bits) = prepared.kw_seed_bits.as_deref() {
+    if let Some(kw_bits) = prepared.kw_seed_bits() {
         let mut bits = kw_bits.to_vec();
         if let Some(last) = bits.last_mut() {
             *last &= last_mask;
@@ -153,7 +153,7 @@ fn run_unpacked_msc_reference(
         .collect();
 
     let (mut best_cut_overall, mut best_bits_overall) =
-        if let Some(kw_bits) = prepared.kw_seed_bits.as_deref() {
+        if let Some(kw_bits) = prepared.kw_seed_bits() {
             let mut bits = kw_bits.to_vec();
             if let Some(last) = bits.last_mut() {
                 *last &= last_mask;

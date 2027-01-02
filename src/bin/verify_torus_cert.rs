@@ -580,181 +580,6 @@ fn verify_edmonds_dual(
         ));
     }
 
-    for (bi, &p) in b_parent.iter().enumerate() {
-        if p != NONE_U32 {
-            let pidx = p as usize;
-            if pidx >= n_blossoms || pidx == bi {
-                return Err(format!("invalid parent {} for blossom {}", p, bi));
-            }
-        }
-    }
-
-    let mut b_depth = vec![0u32; n_blossoms];
-    let mut chain: Vec<u32> = Vec::new();
-    for i in 0..n_blossoms {
-        if b_depth[i] != 0 {
-            continue;
-        }
-        let mut cur = i;
-        let mut steps = 0usize;
-        while b_depth[cur] == 0 {
-            steps += 1;
-            if steps > n_blossoms {
-                return Err("cycle detected in blossom parent hierarchy".to_string());
-            }
-            let p = b_parent[cur];
-            if p == NONE_U32 {
-                b_depth[cur] = 1;
-                break;
-            }
-            cur = p as usize;
-        }
-        chain.clear();
-        let mut walk = i;
-        while b_depth[walk] == 0 {
-            chain.push(walk as u32);
-            walk = b_parent[walk] as usize;
-        }
-        let mut d = b_depth[walk];
-        while let Some(node) = chain.pop() {
-            d += 1;
-            b_depth[node as usize] = d;
-        }
-    }
-    drop(chain);
-
-    let mut deepest_blossom = vec![NONE_U32; n_def];
-    let mut membership_count = vec![0u32; n_def];
-    let mut seen_epoch = vec![0u32; n_def];
-
-    for bi in 0..n_blossoms {
-        let epoch = (bi + 1) as u32;
-        let bd = b_depth[bi];
-        let lo = b_member_offsets[bi];
-        let hi = b_member_offsets[bi + 1];
-        for &node in &b_members[lo..hi] {
-            let ni = node as usize;
-            if ni >= n || defect_idx[ni] == NONE_U32 {
-                return Err(format!(
-                    "blossom {} contains non-defect or out-of-range face {}",
-                    bi, node
-                ));
-            }
-            let di = defect_idx[ni] as usize;
-            if seen_epoch[di] == epoch {
-                return Err(format!(
-                    "blossom {} contains duplicate defect face {}",
-                    bi, node
-                ));
-            }
-            seen_epoch[di] = epoch;
-            membership_count[di] += 1;
-            let cur_deep = deepest_blossom[di];
-            if cur_deep == NONE_U32 || bd > b_depth[cur_deep as usize] {
-                deepest_blossom[di] = bi as u32;
-            }
-        }
-    }
-    drop(seen_epoch);
-
-    for di in 0..n_def {
-        let deep = deepest_blossom[di];
-        let expected_cnt = if deep == NONE_U32 {
-            0
-        } else {
-            b_depth[deep as usize]
-        };
-        if membership_count[di] != expected_cnt {
-            return Err(format!(
-                "non-laminar blossom membership for defect index {}",
-                di
-            ));
-        }
-    }
-    drop(membership_count);
-
-    let mut b_child_offsets = vec![0u32; n_blossoms + 1];
-    let mut n_roots = 0usize;
-    for &p in &b_parent {
-        if p == NONE_U32 {
-            n_roots += 1;
-        } else {
-            b_child_offsets[p as usize + 1] += 1;
-        }
-    }
-    for i in 0..n_blossoms {
-        b_child_offsets[i + 1] += b_child_offsets[i];
-    }
-    let total_b_children = b_child_offsets[n_blossoms] as usize;
-    let mut b_child_ids = vec![0u32; total_b_children];
-    let mut b_child_cursor = b_child_offsets[..n_blossoms].to_vec();
-    let mut b_roots = Vec::with_capacity(n_roots);
-    for (bi, &p) in b_parent.iter().enumerate() {
-        if p == NONE_U32 {
-            b_roots.push(bi as u32);
-        } else {
-            let pi = p as usize;
-            let pos = b_child_cursor[pi] as usize;
-            b_child_ids[pos] = bi as u32;
-            b_child_cursor[pi] = (pos + 1) as u32;
-        }
-    }
-    drop(b_child_cursor);
-
-    let mut tin = vec![0u32; n_blossoms];
-    let mut tout = vec![0u32; n_blossoms];
-    let mut timer = 0u32;
-    let mut euler_stack: Vec<(u32, u32)> = Vec::new();
-    for &root in &b_roots {
-        timer += 1;
-        tin[root as usize] = timer;
-        euler_stack.push((root, b_child_offsets[root as usize]));
-        while let Some((node, cursor)) = euler_stack.last_mut() {
-            let ni = *node as usize;
-            let end = b_child_offsets[ni + 1];
-            if *cursor < end {
-                let child = b_child_ids[*cursor as usize];
-                *cursor += 1;
-                timer += 1;
-                tin[child as usize] = timer;
-                euler_stack.push((child, b_child_offsets[child as usize]));
-            } else {
-                tout[ni] = timer;
-                euler_stack.pop();
-            }
-        }
-    }
-    drop(b_child_offsets);
-    drop(b_child_ids);
-    drop(b_roots);
-    drop(euler_stack);
-
-    for bi in 0..n_blossoms {
-        let bi_in = tin[bi];
-        let bi_out = tout[bi];
-        let lo = b_member_offsets[bi];
-        let hi = b_member_offsets[bi + 1];
-        for &node in &b_members[lo..hi] {
-            let di = defect_idx[node as usize] as usize;
-            let deep = deepest_blossom[di];
-            if deep == NONE_U32 {
-                return Err("missing deepest blossom for member defect".to_string());
-            }
-            let d_in = tin[deep as usize];
-            let d_out = tout[deep as usize];
-            if !(bi_in <= d_in && d_out <= bi_out) {
-                return Err(format!(
-                    "blossom {} violates strict laminarity for defect {}",
-                    bi, node
-                ));
-            }
-        }
-    }
-    drop(tin);
-    drop(tout);
-    drop(b_members);
-    drop(b_member_offsets);
-
     let mut dual_sum_2x = 0u64;
     for &y in &defect_y_2x {
         dual_sum_2x = dual_sum_2x
@@ -776,42 +601,225 @@ fn verify_edmonds_dual(
         return Err(format!("dual_sum_2x ({}) is odd", dual_sum_2x));
     }
 
-    let mut child_offsets = vec![0u32; n_blossoms + 1];
-    for &db in &deepest_blossom {
-        if db != NONE_U32 {
-            child_offsets[db as usize + 1] += 1;
+    let blossom_plan = if n_blossoms == 0 {
+        drop(b_parent);
+        drop(b_member_offsets);
+        drop(b_members);
+        None
+    } else {
+        for (bi, &p) in b_parent.iter().enumerate() {
+            if p != NONE_U32 {
+                let pidx = p as usize;
+                if pidx >= n_blossoms || pidx == bi {
+                    return Err(format!("invalid parent {} for blossom {}", p, bi));
+                }
+            }
         }
-    }
-    for &p in &b_parent {
-        if p != NONE_U32 {
-            child_offsets[p as usize + 1] += 1;
+
+        let mut b_depth = vec![0u32; n_blossoms];
+        let mut chain: Vec<u32> = Vec::new();
+        for i in 0..n_blossoms {
+            if b_depth[i] != 0 {
+                continue;
+            }
+            let mut cur = i;
+            let mut steps = 0usize;
+            while b_depth[cur] == 0 {
+                steps += 1;
+                if steps > n_blossoms {
+                    return Err("cycle detected in blossom parent hierarchy".to_string());
+                }
+                let p = b_parent[cur];
+                if p == NONE_U32 {
+                    b_depth[cur] = 1;
+                    break;
+                }
+                cur = p as usize;
+            }
+            chain.clear();
+            let mut walk = i;
+            while b_depth[walk] == 0 {
+                chain.push(walk as u32);
+                walk = b_parent[walk] as usize;
+            }
+            let mut d = b_depth[walk];
+            while let Some(node) = chain.pop() {
+                d += 1;
+                b_depth[node as usize] = d;
+            }
         }
-    }
-    for i in 0..n_blossoms {
-        child_offsets[i + 1] += child_offsets[i];
-    }
-    let total_children = child_offsets[n_blossoms] as usize;
-    let mut child_ids = vec![0u32; total_children];
-    let mut child_cursor = child_offsets[..n_blossoms].to_vec();
-    for (di, &db) in deepest_blossom.iter().enumerate() {
-        if db != NONE_U32 {
-            let dbi = db as usize;
-            let pos = child_cursor[dbi] as usize;
-            child_ids[pos] = di as u32;
-            child_cursor[dbi] = (pos + 1) as u32;
+        drop(chain);
+
+        let mut deepest_blossom = vec![NONE_U32; n_def];
+        let mut membership_count = vec![0u32; n_def];
+        let mut seen_epoch = vec![0u32; n_def];
+
+        for bi in 0..n_blossoms {
+            let epoch = (bi + 1) as u32;
+            let bd = b_depth[bi];
+            let lo = b_member_offsets[bi];
+            let hi = b_member_offsets[bi + 1];
+            for &node in &b_members[lo..hi] {
+                let ni = node as usize;
+                if ni >= n || defect_idx[ni] == NONE_U32 {
+                    return Err(format!(
+                        "blossom {} contains non-defect or out-of-range face {}",
+                        bi, node
+                    ));
+                }
+                let di = defect_idx[ni] as usize;
+                if seen_epoch[di] == epoch {
+                    return Err(format!(
+                        "blossom {} contains duplicate defect face {}",
+                        bi, node
+                    ));
+                }
+                seen_epoch[di] = epoch;
+                membership_count[di] += 1;
+                let cur_deep = deepest_blossom[di];
+                if cur_deep == NONE_U32 || bd > b_depth[cur_deep as usize] {
+                    deepest_blossom[di] = bi as u32;
+                }
+            }
         }
-    }
-    drop(deepest_blossom);
-    for (bi, &p) in b_parent.iter().enumerate() {
-        if p != NONE_U32 {
-            let pi = p as usize;
-            let pos = child_cursor[pi] as usize;
-            child_ids[pos] = (n_def + bi) as u32;
-            child_cursor[pi] = (pos + 1) as u32;
+        drop(seen_epoch);
+
+        for di in 0..n_def {
+            let deep = deepest_blossom[di];
+            let expected_cnt = if deep == NONE_U32 {
+                0
+            } else {
+                b_depth[deep as usize]
+            };
+            if membership_count[di] != expected_cnt {
+                return Err(format!(
+                    "non-laminar blossom membership for defect index {}",
+                    di
+                ));
+            }
         }
-    }
-    drop(b_parent);
-    drop(child_cursor);
+        drop(membership_count);
+
+        let mut b_child_offsets = vec![0u32; n_blossoms + 1];
+        let mut n_roots = 0usize;
+        for &p in &b_parent {
+            if p == NONE_U32 {
+                n_roots += 1;
+            } else {
+                b_child_offsets[p as usize + 1] += 1;
+            }
+        }
+        for i in 0..n_blossoms {
+            b_child_offsets[i + 1] += b_child_offsets[i];
+        }
+        let total_b_children = b_child_offsets[n_blossoms] as usize;
+        let mut b_child_ids = vec![0u32; total_b_children];
+        let mut b_child_cursor = b_child_offsets[..n_blossoms].to_vec();
+        let mut b_roots = Vec::with_capacity(n_roots);
+        for (bi, &p) in b_parent.iter().enumerate() {
+            if p == NONE_U32 {
+                b_roots.push(bi as u32);
+            } else {
+                let pi = p as usize;
+                let pos = b_child_cursor[pi] as usize;
+                b_child_ids[pos] = bi as u32;
+                b_child_cursor[pi] = (pos + 1) as u32;
+            }
+        }
+        drop(b_child_cursor);
+
+        let mut tin = vec![0u32; n_blossoms];
+        let mut tout = vec![0u32; n_blossoms];
+        let mut timer = 0u32;
+        let mut euler_stack: Vec<(u32, u32)> = Vec::new();
+        for &root in &b_roots {
+            timer += 1;
+            tin[root as usize] = timer;
+            euler_stack.push((root, b_child_offsets[root as usize]));
+            while let Some((node, cursor)) = euler_stack.last_mut() {
+                let ni = *node as usize;
+                let end = b_child_offsets[ni + 1];
+                if *cursor < end {
+                    let child = b_child_ids[*cursor as usize];
+                    *cursor += 1;
+                    timer += 1;
+                    tin[child as usize] = timer;
+                    euler_stack.push((child, b_child_offsets[child as usize]));
+                } else {
+                    tout[ni] = timer;
+                    euler_stack.pop();
+                }
+            }
+        }
+        drop(b_child_offsets);
+        drop(b_child_ids);
+        drop(b_roots);
+        drop(euler_stack);
+
+        for bi in 0..n_blossoms {
+            let bi_in = tin[bi];
+            let bi_out = tout[bi];
+            let lo = b_member_offsets[bi];
+            let hi = b_member_offsets[bi + 1];
+            for &node in &b_members[lo..hi] {
+                let di = defect_idx[node as usize] as usize;
+                let deep = deepest_blossom[di];
+                if deep == NONE_U32 {
+                    return Err("missing deepest blossom for member defect".to_string());
+                }
+                let d_in = tin[deep as usize];
+                let d_out = tout[deep as usize];
+                if !(bi_in <= d_in && d_out <= bi_out) {
+                    return Err(format!(
+                        "blossom {} violates strict laminarity for defect {}",
+                        bi, node
+                    ));
+                }
+            }
+        }
+        drop(tin);
+        drop(tout);
+        drop(b_members);
+        drop(b_member_offsets);
+
+        let mut child_offsets = vec![0u32; n_blossoms + 1];
+        for &db in &deepest_blossom {
+            if db != NONE_U32 {
+                child_offsets[db as usize + 1] += 1;
+            }
+        }
+        for &p in &b_parent {
+            if p != NONE_U32 {
+                child_offsets[p as usize + 1] += 1;
+            }
+        }
+        for i in 0..n_blossoms {
+            child_offsets[i + 1] += child_offsets[i];
+        }
+        let total_children = child_offsets[n_blossoms] as usize;
+        let mut child_ids = vec![0u32; total_children];
+        let mut child_cursor = child_offsets[..n_blossoms].to_vec();
+        for (di, &db) in deepest_blossom.iter().enumerate() {
+            if db != NONE_U32 {
+                let dbi = db as usize;
+                let pos = child_cursor[dbi] as usize;
+                child_ids[pos] = di as u32;
+                child_cursor[dbi] = (pos + 1) as u32;
+            }
+        }
+        drop(deepest_blossom);
+        for (bi, &p) in b_parent.iter().enumerate() {
+            if p != NONE_U32 {
+                let pi = p as usize;
+                let pos = child_cursor[pi] as usize;
+                child_ids[pos] = (n_def + bi) as u32;
+                child_cursor[pi] = (pos + 1) as u32;
+            }
+        }
+        drop(b_parent);
+        drop(child_cursor);
+        Some((b_depth, child_offsets, child_ids))
+    };
 
     let total_regions = n_def + n_blossoms;
     let mut reg_owner = defect_idx;
@@ -852,9 +860,7 @@ fn verify_edmonds_dual(
         )?;
     }
 
-    let b_order: Vec<u32> = if n_blossoms == 0 {
-        Vec::new()
-    } else {
+    if let Some((b_depth, child_offsets, child_ids)) = blossom_plan {
         let max_depth = b_depth.iter().copied().max().unwrap_or(0) as usize;
         let mut counts = vec![0u32; max_depth + 1];
         for &d in &b_depth {
@@ -866,71 +872,67 @@ fn verify_edmonds_dual(
             counts[d] = acc;
             acc += c;
         }
-        let mut order = vec![0u32; n_blossoms];
+        let mut b_order = vec![0u32; n_blossoms];
         for (bi, &d) in b_depth.iter().enumerate() {
             let pos = counts[d as usize] as usize;
-            order[pos] = bi as u32;
+            b_order[pos] = bi as u32;
             counts[d as usize] = (pos + 1) as u32;
         }
-        order
-    };
-    drop(b_depth);
+        drop(b_depth);
 
-    let mut seeds: Vec<(u32, i32)> = Vec::new();
-    for bi_u32 in b_order {
-        let bi = bi_u32 as usize;
-        let r = (n_def + bi) as u32;
-        let z = b_z_2x[bi] as i32;
-        seeds.clear();
-        let c_lo = child_offsets[bi] as usize;
-        let c_hi = child_offsets[bi + 1] as usize;
-        for &child in &child_ids[c_lo..c_hi] {
-            let mut v = reg_head[child as usize];
+        let mut seeds: Vec<(u32, i32)> = Vec::new();
+        for bi_u32 in b_order {
+            let bi = bi_u32 as usize;
+            let r = (n_def + bi) as u32;
+            let z = b_z_2x[bi] as i32;
+            seeds.clear();
+            let c_lo = child_offsets[bi] as usize;
+            let c_hi = child_offsets[bi + 1] as usize;
+            for &child in &child_ids[c_lo..c_hi] {
+                let mut v = reg_head[child as usize];
+                while v != NONE_U32 {
+                    let vi = v as usize;
+                    let next = vert_next[vi];
+                    reg_owner[vi] = r;
+                    reg_excess[vi] = reg_excess[vi]
+                        .checked_add(z)
+                        .ok_or_else(|| "moat excess overflow".to_string())?;
+                    vert_next[vi] = reg_head[r as usize];
+                    reg_head[r as usize] = v;
+                    v = next;
+                }
+                reg_head[child as usize] = NONE_U32;
+            }
+            let mut v = reg_head[r as usize];
             while v != NONE_U32 {
                 let vi = v as usize;
-                let next = vert_next[vi];
-                reg_owner[vi] = r;
-                reg_excess[vi] = reg_excess[vi]
-                    .checked_add(z)
-                    .ok_or_else(|| "moat excess overflow".to_string())?;
-                vert_next[vi] = reg_head[r as usize];
-                reg_head[r as usize] = v;
-                v = next;
-            }
-            reg_head[child as usize] = NONE_U32;
-        }
-        let mut v = reg_head[r as usize];
-        while v != NONE_U32 {
-            let vi = v as usize;
-            let mut is_frontier = false;
-            for nbr in torus_neighbors_4(width, height, v) {
-                if reg_owner[nbr as usize] != r {
-                    is_frontier = true;
-                    break;
+                let mut is_frontier = false;
+                for nbr in torus_neighbors_4(width, height, v) {
+                    if reg_owner[nbr as usize] != r {
+                        is_frontier = true;
+                        break;
+                    }
                 }
+                if is_frontier {
+                    seeds.push((v, reg_excess[vi]));
+                }
+                v = vert_next[vi];
             }
-            if is_frontier {
-                seeds.push((v, reg_excess[vi]));
-            }
-            v = vert_next[vi];
+            propagate_region(
+                width,
+                height,
+                r,
+                &seeds,
+                &mut reg_owner,
+                &mut reg_excess,
+                &mut reg_head,
+                &mut vert_next,
+                &mut bfs_buckets,
+            )?;
         }
-        propagate_region(
-            width,
-            height,
-            r,
-            &seeds,
-            &mut reg_owner,
-            &mut reg_excess,
-            &mut reg_head,
-            &mut vert_next,
-            &mut bfs_buckets,
-        )?;
     }
-    drop(seeds);
     drop(bfs_buckets);
     drop(b_z_2x);
-    drop(child_offsets);
-    drop(child_ids);
     drop(reg_head);
     drop(vert_next);
 

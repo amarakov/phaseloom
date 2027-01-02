@@ -1031,21 +1031,29 @@ impl<'a> BinaryCandidate<'a> {
         }
         let expected_res = model.compute_scalar_residual(&x);
         let expected_energy = model.eval_binary_from_residual_raw(&x, &expected_res).total;
-        let tol = 1e-9
-            * expected_energy
-                .abs()
-                .max(model.energy_scale)
-                .max(model.b_norm)
-                .max(1.0);
+        if !expected_energy.is_finite() {
+            return Err("expected energy is non-finite".to_string());
+        }
         for (m, (&got, &exp)) in res.iter().zip(expected_res.iter()).enumerate() {
-            if !got.is_finite() || (got - exp).abs() > tol {
+            if !exp.is_finite() {
+                return Err(format!("expected residual at m={} is non-finite", m));
+            }
+            let res_tol = 1e-9 * exp.abs().max(model.b_norm).max(1.0);
+            let res_diff = (got - exp).abs();
+            if !got.is_finite() || !res_tol.is_finite() || !res_diff.is_finite() || res_diff > res_tol {
                 return Err(format!(
                     "stale residual at m={}: got {} expected {}",
                     m, got, exp
                 ));
             }
         }
-        if !energy.is_finite() || (energy - expected_energy).abs() > tol {
+        let energy_tol = 1e-9 * expected_energy.abs().max(model.energy_scale).max(1.0);
+        let energy_diff = (energy - expected_energy).abs();
+        if !energy.is_finite()
+            || !energy_tol.is_finite()
+            || !energy_diff.is_finite()
+            || energy_diff > energy_tol
+        {
             return Err(format!(
                 "stale energy: got {} expected {}",
                 energy, expected_energy
@@ -8700,6 +8708,49 @@ mod tests {
         let b_s3 = FactorizedBatchS3F32::new(&model_a, 4, 2);
         assert_eq!(b_s1.model_id(), model_a.model_id());
         assert_eq!(b_s3.model_id(), model_a.model_id());
+    }
+
+    #[test]
+    fn from_parts_checked_rejects_large_scale_stale_residual_and_nonfinite_energy() {
+        let model_big_b = FactorizedIsing::new(
+            1,
+            1,
+            vec![0, 1],
+            vec![0],
+            vec![1.0],
+            vec![1e10],
+            1.0,
+            Vec::new(),
+            Vec::new(),
+        )
+        .unwrap();
+        let x0 = vec![0u8];
+        let exp_e = model_big_b.eval_binary(&x0);
+        assert!(exp_e.is_finite());
+        assert!(BinaryCandidate::from_parts_checked(&model_big_b, x0.clone(), vec![0.0], exp_e).is_err());
+        assert!(BinaryCandidate::from_parts_checked(&model_big_b, x0, vec![-1e10], exp_e).is_ok());
+
+        let model_ovf = FactorizedIsing::new(
+            1,
+            2,
+            vec![0, 1, 2],
+            vec![0, 0],
+            vec![8e153, -8e153],
+            vec![0.0],
+            2.0,
+            Vec::new(),
+            Vec::new(),
+        )
+        .unwrap();
+        let x_ovf = vec![1u8, 0];
+        let exp_res_ovf = model_ovf.compute_scalar_residual(&x_ovf);
+        assert!(exp_res_ovf[0].is_finite());
+        assert!(!model_ovf.eval_binary(&x_ovf).is_finite());
+        assert!(BinaryCandidate::from_parts_checked(&model_ovf, x_ovf.clone(), vec![0.0], 0.0).is_err());
+        assert!(
+            BinaryCandidate::from_parts_checked(&model_ovf, x_ovf, exp_res_ovf, f64::INFINITY)
+                .is_err()
+        );
     }
 
     #[test]
