@@ -1,3 +1,4 @@
+use crate::bit_torus::project_seam_spins_packed;
 use crate::graph::{
     permute_bits_new_to_old, permute_bits_old_to_new, Graph, VertexColoring, RCM_MIN_NODES,
 };
@@ -173,6 +174,8 @@ pub struct SolveBatchReport {
     pub certification: Option<CertificationSummary>,
     pub checkpoint_curve: Vec<CheckpointSummary>,
     pub trial_records: Vec<TrialSummary>,
+    #[serde(skip)]
+    pub best_witness_bits: Option<Vec<u64>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -485,14 +488,43 @@ impl PreparedSolver {
     }
 
     pub fn unpermute_internal_bits_to_old(&self, internal_bits: &[u64]) -> Vec<u64> {
+        let num_words = self.graph.num_words();
+        let mask = self.graph.last_word_mask();
         match &self.new_to_old {
-            Some(map) => permute_bits_new_to_old(internal_bits, map, self.graph.last_word_mask()),
+            Some(map) => permute_bits_new_to_old(internal_bits, map, mask),
             None => {
-                let mut out = internal_bits.to_vec();
+                assert!(
+                    internal_bits.len() >= num_words,
+                    "internal_bits length {} < required words {}",
+                    internal_bits.len(),
+                    num_words
+                );
+                let mut out = internal_bits[..num_words].to_vec();
                 if let Some(last) = out.last_mut() {
-                    *last &= self.graph.last_word_mask();
+                    *last &= mask;
                 }
                 out
+            }
+        }
+    }
+
+    pub fn into_unpermuted_old_bits(&self, mut internal_bits: Vec<u64>) -> Vec<u64> {
+        let num_words = self.graph.num_words();
+        let mask = self.graph.last_word_mask();
+        match &self.new_to_old {
+            Some(map) => permute_bits_new_to_old(&internal_bits, map, mask),
+            None => {
+                assert!(
+                    internal_bits.len() >= num_words,
+                    "internal_bits length {} < required words {}",
+                    internal_bits.len(),
+                    num_words
+                );
+                internal_bits.truncate(num_words);
+                if let Some(last) = internal_bits.last_mut() {
+                    *last &= mask;
+                }
+                internal_bits
             }
         }
     }
@@ -584,6 +616,60 @@ pub fn estimate_s3_f32_working_set_bytes(
         .saturating_add(align_bytes)
         .saturating_add(rgcx_ws_bytes)
         .max(1)
+}
+
+pub fn estimate_batch_retained_output_bytes(
+    num_nodes: usize,
+    trials: usize,
+    emit_spins: bool,
+) -> usize {
+    if trials == 0 {
+        return 0;
+    }
+    let witness_bytes = num_nodes.div_ceil(64).saturating_mul(8);
+    if emit_spins {
+        trials
+            .saturating_mul(num_nodes)
+            .saturating_add(witness_bytes)
+    } else {
+        witness_bytes
+    }
+}
+
+pub fn check_batch_ram_budget(
+    per_trial_bytes: usize,
+    retained_output_bytes: usize,
+    budget_bytes: usize,
+    allow_oversized: bool,
+) -> Result<usize, String> {
+    if per_trial_bytes == 0 {
+        return Err("trial working set estimate must be >= 1 byte".to_string());
+    }
+    if retained_output_bytes >= budget_bytes {
+        if allow_oversized {
+            return Ok(1);
+        }
+        return Err(format!(
+            "batch estimated retained output ({:.1} MiB) plus trial working set ({:.1} MiB) exceeds RAM budget ({:.1} MiB); reduce trials/problem size, disable --emit-spins, or pass --allow-oversized-trial to override",
+            (retained_output_bytes as f64) / (1024.0 * 1024.0),
+            (per_trial_bytes as f64) / (1024.0 * 1024.0),
+            (budget_bytes as f64) / (1024.0 * 1024.0),
+        ));
+    }
+    let avail = budget_bytes - retained_output_bytes;
+    let max_concurrent = avail / per_trial_bytes;
+    if max_concurrent == 0 {
+        if allow_oversized {
+            return Ok(1);
+        }
+        return Err(format!(
+            "single trial estimated working set ({:.1} MiB) plus retained output ({:.1} MiB) exceeds RAM budget ({:.1} MiB); reduce problem size/replicas/trials or pass --allow-oversized-trial to override",
+            (per_trial_bytes as f64) / (1024.0 * 1024.0),
+            (retained_output_bytes as f64) / (1024.0 * 1024.0),
+            (budget_bytes as f64) / (1024.0 * 1024.0),
+        ));
+    }
+    Ok(max_concurrent)
 }
 
 pub fn check_trial_ram_budget(
@@ -1233,7 +1319,7 @@ fn run_s1_trial(
             best_cut_overall = graph.calculate_cut_bits(&best_bits_overall);
         }
         timing.total_s = t_run.elapsed().as_secs_f64();
-        let best_bits_orig = prepared.unpermute_internal_bits_to_old(&best_bits_overall);
+        let best_bits_orig = prepared.into_unpermuted_old_bits(best_bits_overall);
         let cuts: Vec<i64> = replicas.iter().map(|rep| rep.cut).collect();
         let fingerprint = compute_state_fingerprint(best_cut_overall, &cuts, &best_bits_orig);
 
@@ -1725,7 +1811,7 @@ fn run_s1_trial(
         best_cut_overall = graph.calculate_cut_bits(&best_bits_overall);
     }
     timing.total_s = t_run.elapsed().as_secs_f64();
-    let best_bits_orig = prepared.unpermute_internal_bits_to_old(&best_bits_overall);
+    let best_bits_orig = prepared.into_unpermuted_old_bits(best_bits_overall);
     let cuts: Vec<i64> = replicas.iter().map(|rep| rep.cut).collect();
     let fingerprint = compute_state_fingerprint(best_cut_overall, &cuts, &best_bits_orig);
 
@@ -1967,7 +2053,7 @@ fn run_s3_f32_w8_trial(
             best_cut_overall = graph.calculate_cut_bits(&best_bits_overall);
         }
         timing.total_s = t_run.elapsed().as_secs_f64();
-        let best_bits_orig = prepared.unpermute_internal_bits_to_old(&best_bits_overall);
+        let best_bits_orig = prepared.into_unpermuted_old_bits(best_bits_overall);
         let cuts: Vec<i64> = replicas.iter().map(|rep| rep.cut).collect();
         let fingerprint = compute_state_fingerprint(best_cut_overall, &cuts, &best_bits_orig);
 
@@ -2205,7 +2291,7 @@ fn run_s3_f32_w8_trial(
         best_cut_overall = graph.calculate_cut_bits(&best_bits_overall);
     }
     timing.total_s = t_run.elapsed().as_secs_f64();
-    let best_bits_orig = prepared.unpermute_internal_bits_to_old(&best_bits_overall);
+    let best_bits_orig = prepared.into_unpermuted_old_bits(best_bits_overall);
     let cuts: Vec<i64> = replicas.iter().map(|rep| rep.cut).collect();
     let fingerprint = compute_state_fingerprint(best_cut_overall, &cuts, &best_bits_orig);
 
@@ -2475,7 +2561,7 @@ fn run_s3_f64_trial(
             best_cut_overall = graph.calculate_cut_bits(&best_bits_overall);
         }
         timing.total_s = t_run.elapsed().as_secs_f64();
-        let best_bits_orig = prepared.unpermute_internal_bits_to_old(&best_bits_overall);
+        let best_bits_orig = prepared.into_unpermuted_old_bits(best_bits_overall);
         let cuts: Vec<i64> = replicas.iter().map(|rep| rep.cut).collect();
         let fingerprint = compute_state_fingerprint(best_cut_overall, &cuts, &best_bits_orig);
 
@@ -2848,7 +2934,7 @@ fn run_s3_f64_trial(
         best_cut_overall = graph.calculate_cut_bits(&best_bits_overall);
     }
     timing.total_s = t_run.elapsed().as_secs_f64();
-    let best_bits_orig = prepared.unpermute_internal_bits_to_old(&best_bits_overall);
+    let best_bits_orig = prepared.into_unpermuted_old_bits(best_bits_overall);
     let cuts: Vec<i64> = replicas.iter().map(|rep| rep.cut).collect();
     let fingerprint = compute_state_fingerprint(best_cut_overall, &cuts, &best_bits_orig);
 
@@ -3178,7 +3264,7 @@ fn run_msc_trial(
         best_cut_overall = graph.calculate_cut_bits(&best_bits_overall);
     }
     timing.total_s = t_run.elapsed().as_secs_f64();
-    let best_bits_orig = prepared.unpermute_internal_bits_to_old(&best_bits_overall);
+    let best_bits_orig = prepared.into_unpermuted_old_bits(best_bits_overall);
     let cuts: Vec<i64> = replicas.iter().map(|rep| rep.cut).collect();
     let fingerprint = compute_state_fingerprint(best_cut_overall, &cuts, &best_bits_orig);
 
@@ -3602,7 +3688,7 @@ fn run_general_metropolis_trial(
         best_cut_overall = graph.calculate_cut_bits(&best_bits_overall);
     }
     timing.total_s = t_run.elapsed().as_secs_f64();
-    let best_bits_orig = prepared.unpermute_internal_bits_to_old(&best_bits_overall);
+    let best_bits_orig = prepared.into_unpermuted_old_bits(best_bits_overall);
     let cuts: Vec<i64> = replicas.iter().map(|rep| rep.cut).collect();
     let fingerprint = compute_state_fingerprint(best_cut_overall, &cuts, &best_bits_orig);
 
@@ -3621,14 +3707,23 @@ fn run_general_metropolis_trial(
     }
 }
 
-pub fn build_checkpoint_curve(results: &[TrialResult]) -> Vec<CheckpointSummary> {
-    let ref_trial = results.iter().max_by_key(|r| r.checkpoints.len());
-    let max_ckpts = ref_trial.map(|r| r.checkpoints.len()).unwrap_or(0);
-    let mut curve = Vec::with_capacity(max_ckpts);
-    let total_trials = results.len().max(1) as f64;
+struct BatchTrialRecord {
+    summary: TrialSummary,
+    first_hit: Option<FirstHit>,
+    pass_stats: RgcxPassStats,
+    checkpoints: Vec<TrialCheckpoint>,
+}
 
-    if let Some(rt) = ref_trial {
-        for (c, ref_ck) in rt.checkpoints.iter().enumerate().take(max_ckpts) {
+fn build_checkpoint_curve_from_refs(
+    items: &[(&[TrialCheckpoint], Option<FirstHit>)],
+) -> Vec<CheckpointSummary> {
+    let ref_item = items.iter().max_by_key(|(ck, _)| ck.len());
+    let max_ckpts = ref_item.map(|(ck, _)| ck.len()).unwrap_or(0);
+    let mut curve = Vec::with_capacity(max_ckpts);
+    let total_trials = items.len().max(1) as f64;
+
+    if let Some((ref_cks, _)) = ref_item {
+        for (c, ref_ck) in ref_cks.iter().enumerate().take(max_ckpts) {
             let sweep = ref_ck.sweep;
             let mut el_sum = 0.0_f64;
             let mut dyn_sum = 0.0_f64;
@@ -3636,15 +3731,15 @@ pub fn build_checkpoint_curve(results: &[TrialResult]) -> Vec<CheckpointSummary>
             let mut cl_sum = 0.0_f64;
             let mut reached = 0usize;
             let mut cut_counted = 0usize;
-            for r in results {
-                if let Some(ck) = r.checkpoints.get(c) {
+            for (cks, _) in items {
+                if let Some(ck) = cks.get(c) {
                     el_sum += ck.elapsed_s;
                     dyn_sum += ck.best_cut_post_dynamics as f64;
                     rgcx_sum += ck.best_cut_post_rgcx as f64;
                     cl_sum += ck.mean_clusters_per_pair;
                     reached += 1;
                     cut_counted += 1;
-                } else if let Some(last_ck) = r.checkpoints.last() {
+                } else if let Some(last_ck) = cks.last() {
                     dyn_sum += last_ck.best_cut_post_dynamics as f64;
                     rgcx_sum += last_ck.best_cut_post_rgcx as f64;
                     cut_counted += 1;
@@ -3655,9 +3750,9 @@ pub fn build_checkpoint_curve(results: &[TrialResult]) -> Vec<CheckpointSummary>
             }
             let rf = reached as f64;
             let cf = cut_counted.max(1) as f64;
-            let chits = results
+            let chits = items
                 .iter()
-                .filter(|r| r.first_hit.map(|fh| fh.sweep <= sweep).unwrap_or(false))
+                .filter(|(_, fh)| fh.map(|fh| fh.sweep <= sweep).unwrap_or(false))
                 .count();
             curve.push(CheckpointSummary {
                 sweep,
@@ -3670,6 +3765,14 @@ pub fn build_checkpoint_curve(results: &[TrialResult]) -> Vec<CheckpointSummary>
         }
     }
     curve
+}
+
+pub fn build_checkpoint_curve(results: &[TrialResult]) -> Vec<CheckpointSummary> {
+    let refs: Vec<(&[TrialCheckpoint], Option<FirstHit>)> = results
+        .iter()
+        .map(|r| (r.checkpoints.as_slice(), r.first_hit))
+        .collect();
+    build_checkpoint_curve_from_refs(&refs)
 }
 
 pub fn run_solve_batch(
@@ -3801,6 +3904,24 @@ pub fn run_solve_batch_with_ram_policy(
                 kw_certified: false,
             };
             if direct {
+                let witness = project_seam_spins_packed(
+                    repair.width(),
+                    repair.height(),
+                    repair.prefer_cut_h(),
+                    repair.prefer_cut_v(),
+                    repair.repaired_h(),
+                    repair.repaired_v(),
+                    repair.width() - 1,
+                    repair.height() - 1,
+                    false,
+                );
+                let witness_cut = graph.calculate_cut_bits(&witness);
+                if witness_cut != u {
+                    return Err(format!(
+                        "invariant violation: direct certified witness cut {} != upper bound {}",
+                        witness_cut, u
+                    ));
+                }
                 let best_ising_energy = graph.ising_energy_from_objective(u);
                 return Ok(SolveBatchReport {
                     profile,
@@ -3831,6 +3952,7 @@ pub fn run_solve_batch_with_ram_policy(
                     certification: Some(summary),
                     checkpoint_curve: Vec::new(),
                     trial_records: Vec::new(),
+                    best_witness_bits: Some(witness),
                 });
             }
             let effective_kw_windows = if dec.width >= 4 && dec.height >= 4 {
@@ -3851,10 +3973,15 @@ pub fn run_solve_batch_with_ram_policy(
             summary.kw_best_cut = Some(kw.best_cut);
             summary.kw_certified = kw.certified_optimal && kw.windows_run > 0;
             if kw.certified_optimal {
-                if kw.best_cut != u {
+                let mut witness = kw.best_bits;
+                if let Some(last) = witness.last_mut() {
+                    *last &= graph.last_word_mask();
+                }
+                let witness_cut = graph.calculate_cut_bits(&witness);
+                if kw.best_cut != u || witness_cut != u {
                     return Err(format!(
-                        "invariant violation: certified witness cut {} != upper bound {}",
-                        kw.best_cut, u
+                        "invariant violation: certified witness cut {}/{} != upper bound {}",
+                        kw.best_cut, witness_cut, u
                     ));
                 }
                 summary.certified_optimal = true;
@@ -3899,6 +4026,7 @@ pub fn run_solve_batch_with_ram_policy(
                     certification: Some(summary),
                     checkpoint_curve: Vec::new(),
                     trial_records: Vec::new(),
+                    best_witness_bits: Some(witness),
                 });
             }
             if config.kw_windows > 0 {
@@ -3933,28 +4061,33 @@ pub fn run_solve_batch_with_ram_policy(
         prepared.coloring = VertexColoring::compute(&empty);
     }
 
+    let retained_output_bytes =
+        estimate_batch_retained_output_bytes(num_nodes, opts.trials, opts.emit_spins);
     let requested_cores = opts.cores.max(1);
     let effective_cores = match opts.parallel_mode {
         ParallelMode::Trials => {
             let per_trial = prepared.estimate_trial_working_set_bytes(&config, 1);
-            let max_concurrent = check_trial_ram_budget(
+            let max_concurrent = check_batch_ram_budget(
                 per_trial,
+                retained_output_bytes,
                 TRIAL_RAM_BUDGET_BYTES,
                 allow_oversized_trial,
             )?;
-            if per_trial > TRIAL_RAM_BUDGET_BYTES {
+            if per_trial.saturating_add(retained_output_bytes) > TRIAL_RAM_BUDGET_BYTES {
                 eprintln!(
-                    "Warning: single trial (~{:.1} MiB) exceeds 4.0 GiB RAM guard; proceeding because --allow-oversized-trial is set.",
-                    (per_trial as f64) / (1024.0 * 1024.0)
+                    "Warning: single trial (~{:.1} MiB) plus retained output (~{:.1} MiB) exceeds 4.0 GiB RAM guard; proceeding because --allow-oversized-trial is set.",
+                    (per_trial as f64) / (1024.0 * 1024.0),
+                    (retained_output_bytes as f64) / (1024.0 * 1024.0),
                 );
             }
             let wanted = requested_cores.min(opts.trials).max(1);
             if wanted > max_concurrent {
                 eprintln!(
-                    "Note: capping --parallel-mode trials concurrency from {} to {} workers (~{:.1} MiB/trial, 4.0 GiB RAM guard).",
+                    "Note: capping --parallel-mode trials concurrency from {} to {} workers (~{:.1} MiB/trial, ~{:.1} MiB retained, 4.0 GiB RAM guard).",
                     wanted,
                     max_concurrent,
-                    (per_trial as f64) / (1024.0 * 1024.0)
+                    (per_trial as f64) / (1024.0 * 1024.0),
+                    (retained_output_bytes as f64) / (1024.0 * 1024.0),
                 );
                 max_concurrent
             } else {
@@ -3966,27 +4099,36 @@ pub fn run_solve_batch_with_ram_policy(
             let wanted = requested_cores.min(max_inside).max(1);
             let mut capped = wanted;
             while capped > 1
-                && prepared.estimate_trial_working_set_bytes(&config, capped)
+                && prepared
+                    .estimate_trial_working_set_bytes(&config, capped)
+                    .saturating_add(retained_output_bytes)
                     > TRIAL_RAM_BUDGET_BYTES
             {
                 capped -= 1;
             }
             let min_ws = prepared.estimate_trial_working_set_bytes(&config, capped);
-            check_trial_ram_budget(min_ws, TRIAL_RAM_BUDGET_BYTES, allow_oversized_trial)?;
-            if min_ws > TRIAL_RAM_BUDGET_BYTES {
+            check_batch_ram_budget(
+                min_ws,
+                retained_output_bytes,
+                TRIAL_RAM_BUDGET_BYTES,
+                allow_oversized_trial,
+            )?;
+            if min_ws.saturating_add(retained_output_bytes) > TRIAL_RAM_BUDGET_BYTES {
                 eprintln!(
-                    "Warning: single trial (~{:.1} MiB) exceeds 4.0 GiB RAM guard; proceeding because --allow-oversized-trial is set.",
-                    (min_ws as f64) / (1024.0 * 1024.0)
+                    "Warning: single trial (~{:.1} MiB) plus retained output (~{:.1} MiB) exceeds 4.0 GiB RAM guard; proceeding because --allow-oversized-trial is set.",
+                    (min_ws as f64) / (1024.0 * 1024.0),
+                    (retained_output_bytes as f64) / (1024.0 * 1024.0),
                 );
             }
             if capped < wanted {
                 let per_trial = prepared.estimate_trial_working_set_bytes(&config, wanted);
                 eprintln!(
-                    "Note: capping --parallel-mode inside concurrency from {} to {} workers (~{:.1} MiB at {} workers, 4.0 GiB RAM guard).",
+                    "Note: capping --parallel-mode inside concurrency from {} to {} workers (~{:.1} MiB at {} workers, ~{:.1} MiB retained, 4.0 GiB RAM guard).",
                     wanted,
                     capped,
                     (per_trial as f64) / (1024.0 * 1024.0),
-                    wanted
+                    wanted,
+                    (retained_output_bytes as f64) / (1024.0 * 1024.0),
                 );
             }
             capped
@@ -3998,6 +4140,44 @@ pub fn run_solve_batch_with_ram_policy(
         .map(|i| opts.seed.wrapping_add((i as u64).wrapping_mul(seed_stride)))
         .collect();
 
+    let best_witness: std::sync::Mutex<(i64, usize, Option<Vec<u64>>)> =
+        std::sync::Mutex::new((i64::MIN, usize::MAX, None));
+    let finalize_trial = |mut r: TrialResult| -> BatchTrialRecord {
+        let best_spins = if opts.emit_spins {
+            Some(bits_to_spin_string(&r.best_bits, num_nodes))
+        } else {
+            None
+        };
+        {
+            let mut guard = best_witness.lock().unwrap_or_else(|e| e.into_inner());
+            if r.best_cut > guard.0 || (r.best_cut == guard.0 && r.trial_idx < guard.1) {
+                guard.0 = r.best_cut;
+                guard.1 = r.trial_idx;
+                guard.2 = Some(std::mem::take(&mut r.best_bits));
+            }
+        }
+        drop(r.best_bits);
+        BatchTrialRecord {
+            summary: TrialSummary {
+                trial_idx: r.trial_idx,
+                seed: r.seed,
+                best_cut: r.best_cut,
+                state_fingerprint: r.state_fingerprint,
+                best_spins,
+                first_hit: r.first_hit,
+                sweeps_executed: r.sweeps_executed,
+                rgcx_calls: r.rgcx_calls,
+                total_s: r.timing.total_s,
+                dynamics_s: r.timing.dynamics_s,
+                align_s: r.timing.align_s,
+                rgcx_s: r.timing.rgcx_s,
+            },
+            first_hit: r.first_hit,
+            pass_stats: r.pass_stats,
+            checkpoints: r.checkpoints,
+        }
+    };
+
     let run_trials = || match opts.parallel_mode {
         ParallelMode::Inside => {
             let par_inside = effective_cores > 1;
@@ -4005,7 +4185,7 @@ pub fn run_solve_batch_with_ram_policy(
                 .iter()
                 .enumerate()
                 .map(|(idx, &s)| {
-                    run_single_trial(
+                    finalize_trial(run_single_trial(
                         &prepared,
                         &config,
                         idx,
@@ -4013,7 +4193,7 @@ pub fn run_solve_batch_with_ram_policy(
                         effective_stop_target,
                         effective_stop,
                         par_inside,
-                    )
+                    ))
                 })
                 .collect()
         }
@@ -4023,7 +4203,7 @@ pub fn run_solve_batch_with_ram_policy(
                     .par_iter()
                     .enumerate()
                     .map(|(idx, &s)| {
-                        run_single_trial(
+                        finalize_trial(run_single_trial(
                             &prepared,
                             &config,
                             idx,
@@ -4031,7 +4211,7 @@ pub fn run_solve_batch_with_ram_policy(
                             effective_stop_target,
                             effective_stop,
                             false,
-                        )
+                        ))
                     })
                     .collect()
             } else {
@@ -4039,7 +4219,7 @@ pub fn run_solve_batch_with_ram_policy(
                     .iter()
                     .enumerate()
                     .map(|(idx, &s)| {
-                        run_single_trial(
+                        finalize_trial(run_single_trial(
                             &prepared,
                             &config,
                             idx,
@@ -4047,7 +4227,7 @@ pub fn run_solve_batch_with_ram_policy(
                             effective_stop_target,
                             effective_stop,
                             false,
-                        )
+                        ))
                     })
                     .collect()
             }
@@ -4055,7 +4235,7 @@ pub fn run_solve_batch_with_ram_policy(
     };
 
     let t_batch = Instant::now();
-    let results: Vec<TrialResult> = if effective_cores <= 1 {
+    let batch_records: Vec<BatchTrialRecord> = if effective_cores <= 1 {
         run_trials()
     } else {
         let pool = rayon::ThreadPoolBuilder::new()
@@ -4065,24 +4245,48 @@ pub fn run_solve_batch_with_ram_policy(
         pool.install(run_trials)
     };
     let batch_wall_s = t_batch.elapsed().as_secs_f64();
+    let best_witness_bits = best_witness
+        .into_inner()
+        .unwrap_or_else(|e| e.into_inner())
+        .2;
 
-    let best_cut = results.iter().map(|r| r.best_cut).max().unwrap_or(i64::MIN);
+    let best_cut = batch_records
+        .iter()
+        .map(|r| r.summary.best_cut)
+        .max()
+        .unwrap_or(i64::MIN);
     let best_ising_energy = prepared.graph.ising_energy_from_objective(best_cut);
-    let min_cut = results.iter().map(|r| r.best_cut).min().unwrap_or(i64::MIN);
-    let mean_cut =
-        results.iter().map(|r| r.best_cut as f64).sum::<f64>() / (results.len() as f64);
-    let mean_trial_wall_s =
-        results.iter().map(|r| r.timing.total_s).sum::<f64>() / (results.len() as f64);
+    let min_cut = batch_records
+        .iter()
+        .map(|r| r.summary.best_cut)
+        .min()
+        .unwrap_or(i64::MIN);
+    let mean_cut = batch_records
+        .iter()
+        .map(|r| r.summary.best_cut as f64)
+        .sum::<f64>()
+        / (batch_records.len() as f64);
+    let mean_trial_wall_s = batch_records
+        .iter()
+        .map(|r| r.summary.total_s)
+        .sum::<f64>()
+        / (batch_records.len() as f64);
 
     let hits = if let Some(target) = effective_stop_target {
-        results.iter().filter(|r| r.best_cut >= target).count()
+        batch_records
+            .iter()
+            .filter(|r| r.summary.best_cut >= target)
+            .count()
     } else {
-        results.iter().filter(|r| r.best_cut == best_cut).count()
+        batch_records
+            .iter()
+            .filter(|r| r.summary.best_cut == best_cut)
+            .count()
     };
-    let hit_rate = (hits as f64) / (results.len() as f64);
+    let hit_rate = (hits as f64) / (batch_records.len() as f64);
     let hit_statistics = Some(HitStatistics {
         hits,
-        trials: results.len(),
+        trials: batch_records.len(),
         hit_rate,
     });
 
@@ -4090,41 +4294,29 @@ pub fn run_solve_batch_with_ram_policy(
         finalize_certification_from_best_cut(cs, best_cut)?;
     }
 
-    let total_dyn: f64 = results.iter().map(|r| r.timing.dynamics_s).sum();
-    let total_align: f64 = results.iter().map(|r| r.timing.align_s).sum();
-    let total_rgcx: f64 = results.iter().map(|r| r.timing.rgcx_s).sum();
+    let total_dyn: f64 = batch_records.iter().map(|r| r.summary.dynamics_s).sum();
+    let total_align: f64 = batch_records.iter().map(|r| r.summary.align_s).sum();
+    let total_rgcx: f64 = batch_records.iter().map(|r| r.summary.rgcx_s).sum();
     let total_t = (total_dyn + total_align + total_rgcx).max(1e-12);
 
-    let sum_pairs: usize = results.iter().map(|r| r.pass_stats.total_pairs).sum();
-    let sum_clusters: usize = results.iter().map(|r| r.pass_stats.total_clusters).sum();
+    let sum_pairs: usize = batch_records.iter().map(|r| r.pass_stats.total_pairs).sum();
+    let sum_clusters: usize = batch_records
+        .iter()
+        .map(|r| r.pass_stats.total_clusters)
+        .sum();
     let mean_clusters_per_pair = if sum_pairs > 0 {
         (sum_clusters as f64) / (sum_pairs as f64)
     } else {
         0.0
     };
 
-    let checkpoint_curve = build_checkpoint_curve(&results);
-    let trial_records: Vec<TrialSummary> = results
+    let ckpt_refs: Vec<(&[TrialCheckpoint], Option<FirstHit>)> = batch_records
         .iter()
-        .map(|r| TrialSummary {
-            trial_idx: r.trial_idx,
-            seed: r.seed,
-            best_cut: r.best_cut,
-            state_fingerprint: r.state_fingerprint.clone(),
-            best_spins: if opts.emit_spins {
-                Some(bits_to_spin_string(&r.best_bits, num_nodes))
-            } else {
-                None
-            },
-            first_hit: r.first_hit,
-            sweeps_executed: r.sweeps_executed,
-            rgcx_calls: r.rgcx_calls,
-            total_s: r.timing.total_s,
-            dynamics_s: r.timing.dynamics_s,
-            align_s: r.timing.align_s,
-            rgcx_s: r.timing.rgcx_s,
-        })
+        .map(|r| (r.checkpoints.as_slice(), r.first_hit))
         .collect();
+    let checkpoint_curve = build_checkpoint_curve_from_refs(&ckpt_refs);
+    let trials_count = batch_records.len();
+    let trial_records: Vec<TrialSummary> = batch_records.into_iter().map(|r| r.summary).collect();
 
     let executed_kernel = prepared.executed_kernel_name(&config).to_string();
     Ok(SolveBatchReport {
@@ -4134,7 +4326,7 @@ pub fn run_solve_batch_with_ram_policy(
         cores_requested: requested_cores,
         cores_effective: effective_cores,
         parallel_mode: opts.parallel_mode,
-        trials: results.len(),
+        trials: trials_count,
         base_seed: opts.seed,
         target_cut: effective_stop_target,
         requested_target,
@@ -4156,6 +4348,7 @@ pub fn run_solve_batch_with_ram_policy(
         certification: cert_summary,
         checkpoint_curve,
         trial_records,
+        best_witness_bits,
     })
 }
 
