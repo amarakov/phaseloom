@@ -2166,10 +2166,9 @@ pub(crate) fn align_and_binarize_s3_f32_batch_ro(
                 let base = w << 6;
                 let end = (base + 64).min(chunk_nodes);
                 let mut words = [0u64; 8];
-                for local_i in base..end {
+                for (bit_pos, node) in task.phases[base..end].iter().enumerate() {
                     let mut a0 = [0.0_f32; 8];
-                    task.phases[local_i][0].store_array(&mut a0);
-                    let bit_pos = local_i - base;
+                    node[0].store_array(&mut a0);
                     for (l, word) in words.iter_mut().take(count).enumerate() {
                         *word |= u64::from(a0[l] >= 0.0_f32) << bit_pos;
                     }
@@ -2586,8 +2585,7 @@ pub(crate) fn align_and_binarize_s3_f32_batch_ro(
                 let base = w << 6;
                 let end = (base + 64).min(chunk_nodes);
                 let mut words = [0u64; 8];
-                for local_i in base..end {
-                    let node = &task.phases[local_i];
+                for (bit_pos, node) in task.phases[base..end].iter().enumerate() {
                     let mut a0 = [0.0_f32; 8];
                     let mut a1 = [0.0_f32; 8];
                     let mut a2 = [0.0_f32; 8];
@@ -2596,7 +2594,6 @@ pub(crate) fn align_and_binarize_s3_f32_batch_ro(
                     node[1].store_array(&mut a1);
                     node[2].store_array(&mut a2);
                     node[3].store_array(&mut a3);
-                    let bit_pos = local_i - base;
                     for (l, en_opt) in eval_ns.iter().take(count).enumerate() {
                         if let Some(en) = en_opt {
                             let dot = f64::from(a0[l]) * en[0]
@@ -2804,8 +2801,7 @@ pub(crate) fn align_and_binarize_s3_f32_batch_ro(
                 let base = w << 6;
                 let end = (base + 64).min(chunk_nodes);
                 let mut words = [0u64; 8];
-                for local_i in base..end {
-                    let node = &task.phases[local_i];
+                for (bit_pos, node) in task.phases[base..end].iter().enumerate() {
                     let mut a0 = [0.0_f32; 8];
                     let mut a1 = [0.0_f32; 8];
                     let mut a2 = [0.0_f32; 8];
@@ -2814,7 +2810,6 @@ pub(crate) fn align_and_binarize_s3_f32_batch_ro(
                     node[1].store_array(&mut a1);
                     node[2].store_array(&mut a2);
                     node[3].store_array(&mut a3);
-                    let bit_pos = local_i - base;
                     for (l, op_opt) in ops.iter().take(count).enumerate() {
                         match op_opt {
                             Some(HouseholderOp::Negate) => {
