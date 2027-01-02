@@ -1,4 +1,4 @@
-use crate::rgcx::{build_butterfly_rounds, PairSchedule, ScratchPool};
+use crate::rgcx::{build_butterfly_rounds, PairSchedule};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use rand_distr::{Distribution, StandardNormal, Uniform};
@@ -207,30 +207,82 @@ pub enum FactorizedPrecision {
     F64,
 }
 
+struct ResidualScratchPlan {
+    buf_rows: usize,
+    use_cursor: bool,
+    use_buckets: bool,
+    num_blocks: usize,
+}
+
+fn plan_residual_scratch(
+    num_meas: usize,
+    num_vars: usize,
+    elem_bytes: usize,
+    block_rows_cap: usize,
+) -> ResidualScratchPlan {
+    if num_meas == 0 {
+        return ResidualScratchPlan {
+            buf_rows: 0,
+            use_cursor: false,
+            use_buckets: false,
+            num_blocks: 0,
+        };
+    }
+    let cap = block_rows_cap.max(1);
+    let buf_rows = num_meas.min(cap);
+    if num_meas <= cap {
+        return ResidualScratchPlan {
+            buf_rows,
+            use_cursor: false,
+            use_buckets: false,
+            num_blocks: 1,
+        };
+    }
+    let buf_bytes = buf_rows.saturating_mul(elem_bytes);
+    let num_blocks = num_meas.div_ceil(cap);
+    let u32_bytes = std::mem::size_of::<u32>();
+    let cursor_bytes = num_vars.saturating_mul(u32_bytes);
+    let use_cursor = num_vars <= u32::MAX as usize
+        && cursor_bytes <= MAX_RESIDUAL_CURSOR_BYTES
+        && buf_bytes.saturating_add(cursor_bytes) <= F64_SCRATCH_RAM_BUDGET_BYTES;
+    let bucket_meta_bytes = num_blocks
+        .saturating_add(num_vars.saturating_mul(2))
+        .saturating_mul(u32_bytes);
+    let total_bucket_meta = cursor_bytes.saturating_add(bucket_meta_bytes);
+    let use_buckets = use_cursor
+        && num_blocks > MAX_LINEAR_CURSOR_BLOCKS
+        && num_vars < u32::MAX as usize
+        && total_bucket_meta <= MAX_RESIDUAL_CURSOR_BYTES
+        && buf_bytes.saturating_add(total_bucket_meta) <= F64_SCRATCH_RAM_BUDGET_BYTES;
+    ResidualScratchPlan {
+        buf_rows,
+        use_cursor,
+        use_buckets,
+        num_blocks,
+    }
+}
+
 pub fn factorized_residual_scratch_slot_bytes(
     num_meas: usize,
     num_vars: usize,
     elem_bytes: usize,
     block_rows_cap: usize,
 ) -> usize {
-    if num_meas == 0 {
+    let plan = plan_residual_scratch(num_meas, num_vars, elem_bytes, block_rows_cap);
+    if plan.buf_rows == 0 {
         return 0;
     }
-    let cap = block_rows_cap.max(1);
-    let block_rows = num_meas.min(cap);
-    let buf_bytes = block_rows.saturating_mul(elem_bytes);
-    if num_meas <= cap {
-        return buf_bytes;
-    }
-    let num_blocks = num_meas.div_ceil(cap);
-    let cursor_bytes = num_vars.saturating_mul(std::mem::size_of::<u32>());
-    if cursor_bytes > MAX_RESIDUAL_CURSOR_BYTES {
-        return buf_bytes;
-    }
-    let bucket_bytes = if num_blocks > MAX_LINEAR_CURSOR_BLOCKS && num_vars < u32::MAX as usize {
-        num_blocks
-            .saturating_add(num_vars)
-            .saturating_mul(std::mem::size_of::<u32>())
+    let u32_bytes = std::mem::size_of::<u32>();
+    let buf_bytes = plan.buf_rows.saturating_mul(elem_bytes);
+    let cursor_bytes = if plan.use_cursor {
+        num_vars.saturating_mul(u32_bytes)
+    } else {
+        0
+    };
+    let bucket_bytes = if plan.use_buckets {
+        plan.num_blocks
+            .saturating_add(num_vars.saturating_mul(2))
+            .saturating_mul(u32_bytes)
     } else {
         0
     };
@@ -251,6 +303,41 @@ pub fn estimate_factorized_working_set_bytes(
     precision: FactorizedPrecision,
     rgcx_enabled: bool,
     scratch_slots: usize,
+) -> usize {
+    let r = replicas.max(1);
+    let rgcx_ws_slots = if rgcx_enabled && r >= 2 {
+        scratch_slots.max(1).min((r / 2).max(1))
+    } else {
+        0
+    };
+    estimate_factorized_working_set_bytes_with_rgcx_slots(
+        num_vars,
+        num_meas,
+        nnz,
+        num_reg_edges,
+        kernel,
+        replicas,
+        lanes,
+        precision,
+        rgcx_enabled,
+        scratch_slots,
+        rgcx_ws_slots,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn estimate_factorized_working_set_bytes_with_rgcx_slots(
+    num_vars: usize,
+    num_meas: usize,
+    nnz: usize,
+    num_reg_edges: usize,
+    kernel: FactorizedKernel,
+    replicas: usize,
+    lanes: usize,
+    precision: FactorizedPrecision,
+    rgcx_enabled: bool,
+    scratch_slots: usize,
+    rgcx_ws_slots: usize,
 ) -> usize {
     let r = replicas.max(1);
     let use_f32 = precision == FactorizedPrecision::F32
@@ -309,10 +396,9 @@ pub fn estimate_factorized_working_set_bytes(
     let rgcx_bytes = if rgcx_enabled && r >= 2 {
         let order_bytes = r.saturating_mul(std::mem::size_of::<usize>());
         let one_ws = num_vars
-            .saturating_mul(3)
-            .saturating_add(num_meas.saturating_mul(10))
-            .saturating_add(num_meas.min(4096).saturating_mul(4));
-        let ws_count = scratch_slots.max(1).min((r / 2).max(1));
+            .saturating_mul(7)
+            .saturating_add(num_meas.saturating_mul(14));
+        let ws_count = rgcx_ws_slots.max(1).min((r / 2).max(1));
         order_bytes.saturating_add(ws_count.saturating_mul(one_ws))
     } else {
         0
@@ -1008,7 +1094,7 @@ impl FactorizedIsing {
     }
 
     #[inline]
-    fn linear_coeff(&self, i: usize) -> f64 {
+    pub fn linear_coeff(&self, i: usize) -> f64 {
         match &self.linear {
             Some(lin) => lin[i],
             None => 0.0,
@@ -1022,30 +1108,13 @@ impl FactorizedIsing {
     ) -> usize {
         let replicas = cfg.replicas.max(1);
         if cfg.sweeps == 0 {
-            let rgcx_enabled = !cfg.no_rgcx && replicas >= 2;
-            let base = replicas.saturating_mul(
-                self.num_vars
-                    .saturating_mul(2)
-                    .saturating_add(self.num_meas.saturating_mul(8)),
-            );
-            let rgcx_bytes = if rgcx_enabled {
-                replicas
-                    .saturating_mul(std::mem::size_of::<usize>())
-                    .saturating_add(
-                        scratch_slots
-                            .max(1)
-                            .min((replicas / 2).max(1))
-                            .saturating_mul(
-                                self.num_vars
-                                    .saturating_mul(3)
-                                    .saturating_add(self.num_meas.saturating_mul(10))
-                                    .saturating_add(self.num_meas.min(4096).saturating_mul(4)),
-                            ),
-                    )
-            } else {
-                0
-            };
-            return base.saturating_add(rgcx_bytes).max(1);
+            return replicas
+                .saturating_mul(
+                    self.num_vars
+                        .saturating_mul(2)
+                        .saturating_add(self.num_meas.saturating_mul(8)),
+                )
+                .max(1);
         }
         let alpha_deg = cfg.alpha_deg.unwrap_or(45.0);
         let alpha_eff_f64 = alpha_deg.to_radians() / self.field_scale.max(1e-15);
@@ -1061,7 +1130,18 @@ impl FactorizedIsing {
         };
         let lanes = if use_f32_w8 { 8 } else { 1 };
         let rgcx_enabled = !cfg.no_rgcx && replicas >= 2;
-        estimate_factorized_working_set_bytes(
+        let max_work_threads = if use_f32_w8 && !rgcx_enabled && !cfg.quench {
+            replicas.div_ceil(8).max(1)
+        } else {
+            replicas
+        };
+        let effective_cores = cfg.cores.max(1).min(max_work_threads);
+        let rgcx_ws_slots = if rgcx_enabled {
+            effective_cores.min((replicas / 2).max(1)).max(1)
+        } else {
+            0
+        };
+        estimate_factorized_working_set_bytes_with_rgcx_slots(
             self.num_vars,
             self.num_meas,
             self.values.len(),
@@ -1072,6 +1152,7 @@ impl FactorizedIsing {
             precision,
             rgcx_enabled,
             scratch_slots,
+            rgcx_ws_slots,
         )
     }
 
@@ -3484,29 +3565,28 @@ impl<const C: usize> ResidualBlockScratch<C> {
 
     fn new_with_block_rows(num_meas: usize, num_vars: usize, block_rows_cap: usize) -> Self {
         let cap = block_rows_cap.max(1);
-        let block_rows = num_meas.min(cap);
-        let buf = if block_rows == 0 {
+        let plan = plan_residual_scratch(
+            num_meas,
+            num_vars,
+            std::mem::size_of::<[[f64; 8]; C]>(),
+            cap,
+        );
+        let buf = if plan.buf_rows == 0 {
             Vec::new()
         } else {
-            vec![[[0.0_f64; 8]; C]; block_rows]
+            vec![[[0.0_f64; 8]; C]; plan.buf_rows]
         };
-        let multi = num_meas > cap;
-        let num_blocks = if multi { num_meas.div_ceil(cap) } else { 1 };
-        let use_cursor =
-            multi && num_vars.saturating_mul(std::mem::size_of::<u32>()) <= MAX_RESIDUAL_CURSOR_BYTES;
-        let use_buckets =
-            use_cursor && num_blocks > MAX_LINEAR_CURSOR_BLOCKS && num_vars < u32::MAX as usize;
-        let col_cursor = if use_cursor {
+        let col_cursor = if plan.use_cursor {
             Vec::with_capacity(num_vars)
         } else {
             Vec::new()
         };
-        let bucket_head = if use_buckets {
-            vec![u32::MAX; num_blocks]
+        let bucket_head = if plan.use_buckets {
+            vec![u32::MAX; plan.num_blocks]
         } else {
             Vec::new()
         };
-        let bucket_next = if use_buckets {
+        let bucket_next = if plan.use_buckets {
             vec![u32::MAX; num_vars]
         } else {
             Vec::new()
@@ -3604,7 +3684,7 @@ impl<const C: usize> ResidualBlockScratch<C> {
                 }
                 for block in 0..num_blocks {
                     let row_start = block * block_rows;
-                    let row_end = (row_start + block_rows).min(num_meas);
+                    let row_end = row_start.saturating_add(block_rows).min(num_meas);
                     let row_len = row_end - row_start;
                     active_cols.clear();
                     let mut cur = head[block];
@@ -3658,7 +3738,7 @@ impl<const C: usize> ResidualBlockScratch<C> {
             let col_cursor = &mut self.col_cursor[..num_vars];
             for block in 0..num_blocks {
                 let row_start = block * block_rows;
-                let row_end = (row_start + block_rows).min(num_meas);
+                let row_end = row_start.saturating_add(block_rows).min(num_meas);
                 let row_len = row_end - row_start;
                 let buf = &mut self.buf[..row_len];
                 buf.fill([[0.0_f64; 8]; C]);
@@ -3681,7 +3761,7 @@ impl<const C: usize> ResidualBlockScratch<C> {
 
         for block in 0..num_blocks {
             let row_start = block * block_rows;
-            let row_end = (row_start + block_rows).min(num_meas);
+            let row_end = row_start.saturating_add(block_rows).min(num_meas);
             let row_len = row_end - row_start;
             let buf = &mut self.buf[..row_len];
             buf.fill([[0.0_f64; 8]; C]);
@@ -5472,7 +5552,7 @@ fn fill_all_pairs_round(r: usize, diag: usize, round: &mut Vec<(usize, usize)>) 
 fn run_rgcx_pass(
     model: &FactorizedIsing,
     replicas: &mut [FactorizedReplica],
-    ws_pool: &ScratchPool<ButterflyWorkspace>,
+    ws_pool: &BoundedScratchPool<ButterflyWorkspace>,
     schedule: &FactorizedRgcxSchedule,
     order: &mut Vec<usize>,
     parallel: bool,
@@ -5538,7 +5618,7 @@ fn fill_sorted_order_by_energy(order: &mut Vec<usize>, replicas: &[FactorizedRep
 fn run_all_pairs_streamed(
     model: &FactorizedIsing,
     replicas: &mut [FactorizedReplica],
-    ws_pool: &ScratchPool<ButterflyWorkspace>,
+    ws_pool: &BoundedScratchPool<ButterflyWorkspace>,
     order: &[usize],
     eff_r: usize,
     parallel: bool,
@@ -5594,7 +5674,7 @@ fn run_all_pairs_streamed(
 
 fn run_disjoint_round_parallel<'a>(
     model: &FactorizedIsing,
-    ws_pool: &ScratchPool<ButterflyWorkspace>,
+    ws_pool: &BoundedScratchPool<ButterflyWorkspace>,
     order: &[usize],
     round: &[(usize, usize)],
     slots: &mut [Option<&'a mut FactorizedReplica>],
@@ -5647,7 +5727,7 @@ fn run_disjoint_round_parallel<'a>(
 fn run_disjoint_rounds(
     model: &FactorizedIsing,
     replicas: &mut [FactorizedReplica],
-    ws_pool: &ScratchPool<ButterflyWorkspace>,
+    ws_pool: &BoundedScratchPool<ButterflyWorkspace>,
     order: &[usize],
     rounds: &[Vec<(usize, usize)>],
     parallel: bool,
@@ -5784,6 +5864,10 @@ fn update_global_best(
             best_idx = Some(idx);
         }
     }
+    if best_idx.is_none() && best_x.is_empty() && !replicas.is_empty() {
+        *best_energy = replicas[0].best_energy;
+        best_idx = Some(0);
+    }
     if let Some(idx) = best_idx {
         best_x.clone_from(&replicas[idx].best_x);
     }
@@ -5862,6 +5946,11 @@ pub fn solve_factorized_with_ram_budget(
         FactorizedKernel::S1 => s1_scratch_slots,
         FactorizedKernel::S3 => s3_scratch_slots,
         FactorizedKernel::Sa => effective_cores,
+    };
+    let rgcx_ws_slots = if rgcx_enabled && cfg.sweeps > 0 {
+        effective_cores.min((cfg.replicas / 2).max(1)).max(1)
+    } else {
+        0
     };
     let estimated_ws_bytes = model.estimate_working_set_bytes(cfg, admission_slots);
     check_factorized_ram_budget(estimated_ws_bytes, budget_bytes, allow_oversized)?;
@@ -6042,7 +6131,7 @@ pub fn solve_factorized_with_ram_budget(
             && (model.num_meas >= SCRATCH_MUTEX_RELEASE_THRESHOLD
                 || model.num_vars >= SCRATCH_MUTEX_RELEASE_THRESHOLD);
 
-        let mut ws_pool: Option<ScratchPool<ButterflyWorkspace>> = None;
+        let mut ws_pool: Option<BoundedScratchPool<ButterflyWorkspace>> = None;
         let rgcx_schedule: Option<FactorizedRgcxSchedule> = if rgcx_enabled && cfg.sweeps > 0 {
             Some(FactorizedRgcxSchedule::new(cfg.replicas, cfg.pair_schedule))
         } else {
@@ -6276,7 +6365,8 @@ pub fn solve_factorized_with_ram_budget(
                     s1_f64_scratch.clear();
                     s3_f64_scratch.clear();
                 }
-                let ws_pool_ref = ws_pool.get_or_insert_with(|| ScratchPool::new(Vec::new()));
+                let ws_pool_ref = ws_pool
+                    .get_or_insert_with(|| BoundedScratchPool::new(rgcx_ws_slots.max(1)));
                 let t_r = Instant::now();
                 let pass_st = run_rgcx_pass(
                     model,
@@ -6879,7 +6969,7 @@ mod tests {
             let mut rows = Vec::with_capacity(k);
             while rows.len() < k {
                 let r = rng.random_range(0..m) as u32;
-                if (20..27).contains(&r) {
+                if (21..28).contains(&r) {
                     continue;
                 }
                 if !rows.contains(&r) {
