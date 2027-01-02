@@ -1,7 +1,10 @@
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 use super::bisector::transpose_8x8_u16;
 use super::layout::{Lane16, Lane8};
 use crate::graph::Graph;
-use crate::kernels::phase::{s1_pinned_bit_is_pos, U16_QUARTER_TURN};
+use crate::kernels::phase::s1_pinned_bit_is_pos;
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+use crate::kernels::phase::U16_QUARTER_TURN;
 
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 pub(super) fn unpack_binarize_pinned_w8_neon(

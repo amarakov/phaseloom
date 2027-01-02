@@ -1,5 +1,7 @@
 use super::layout::{for_class_idx, Lane8, Node4U16, Node4U32, Node6U16, Node6U32};
 use crate::graph::{ColorClassRef, INDEX_MASK_U32};
+#[cfg(not(target_arch = "aarch64"))]
+use crate::graph::SIGN_BIT_U32;
 
 #[inline(always)]
 pub(super) fn color_step_deg4_u16_w8(
