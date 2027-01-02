@@ -1,3 +1,4 @@
+#![cfg(feature = "torus-cert")]
 use phaseloom::graph::{generate_torus_edges, Graph, TorusDim, VertexColoring};
 use phaseloom::profile::{GraphProfile, KernelKind, ParallelMode, S3Dynamics, SolveConfig};
 use phaseloom::rgcx::PairSchedule;

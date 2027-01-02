@@ -1,0 +1,784 @@
+use super::args::{Cli, Commands, FactorizedArgs, SolveArgs};
+use super::render::{
+    format_alpha_deg, write_json_pretty_file, write_json_pretty_stdout, FactorizedCliOutput,
+    ProfileOutput,
+};
+#[cfg(feature = "torus-cert")]
+use super::render::{CertifyOutput, TorusCertOutput};
+use clap::Parser;
+#[cfg(feature = "torus-cert")]
+use phaseloom::bit_torus::BitPackedTorus;
+use phaseloom::factorized::{
+    format_binary_spins, solve_factorized, FactorizedIsing, FactorizedKernel,
+    FactorizedSolveConfig,
+};
+use phaseloom::graph::{load_gset_file, write_torus_gset, TorusDim, VertexColoring};
+#[cfg(feature = "torus-cert")]
+use phaseloom::kw_window::solve_kw_from_repair_with_warm;
+use phaseloom::profile::{GraphProfile, KernelKind, ParallelMode, S3Dynamics, SolveConfig};
+use phaseloom::rgcx::PairSchedule;
+use phaseloom::s3::S3RetractionMode;
+use phaseloom::solver::{run_solve_batch_with_ram_policy, BatchRunOptions};
+#[cfg(feature = "torus-cert")]
+use phaseloom::solver::CertificationOutcome;
+#[cfg(feature = "torus-cert")]
+use phaseloom::torus_cert::certify_torus_graph_with_options;
+use std::time::Instant;
+
+pub fn run() -> Result<(), String> {
+    let cli = Cli::parse();
+    match cli.command {
+        Commands::Solve(args) => {
+            let SolveArgs {
+                path,
+                kernel,
+                s3_retraction,
+                s3_dynamics,
+                no_certify,
+                no_warm_start,
+                warm_start_jitter_deg,
+                replicas,
+                interval,
+                sweeps,
+                warmup,
+                alpha,
+                temperature,
+                temp_final,
+                quench,
+                no_rcm_reorder,
+                no_rgcx,
+                pair_schedule,
+                trials,
+                seed,
+                cores,
+                parallel_mode,
+                target,
+                stop_on_target,
+                certify_attempts,
+                kw_windows,
+                emit_spins,
+                allow_oversized_trial,
+                json_out,
+            } = *args;
+            let graph = load_gset_file(&path)?;
+            let coloring = VertexColoring::compute(&graph);
+            let profile = GraphProfile::analyze(&graph, &coloring);
+            let auto_cfg = SolveConfig::auto_for(&profile, cfg!(feature = "torus-cert") && !no_certify);
+            let cert_eligible = auto_cfg.certify_torus;
+            let mut cfg = auto_cfg;
+
+            let parsed_retraction = match s3_retraction.as_deref() {
+                Some(s) => Some(S3RetractionMode::parse(s)?),
+                None => None,
+            };
+            let parsed_s3_dynamics = match s3_dynamics.as_deref() {
+                Some(s) => Some(S3Dynamics::parse(s)?),
+                None => None,
+            };
+            let ps = PairSchedule::parse(&pair_schedule)?;
+            let pmode = ParallelMode::parse(&parallel_mode)?;
+            let n_cores = cores.unwrap_or_else(num_cpus::get).max(1);
+
+            let lower_kernel = kernel.to_ascii_lowercase();
+            let kernel_s3_f32 = matches!(lower_kernel.as_str(), "s3-f32" | "s3-cayley" | "s3-fast");
+            let explicit_k = if kernel_s3_f32 {
+                Some(KernelKind::S3)
+            } else {
+                KernelKind::parse_explicit(&kernel)?
+            };
+
+            if let Some(ek) = explicit_k {
+                if ek == KernelKind::S3 {
+                    cfg = SolveConfig::auto_for_s3(&profile);
+                    if kernel_s3_f32 {
+                        cfg.replicas = 48;
+                        cfg.certify_torus = false;
+                        cfg.kw_windows = 0;
+                    } else {
+                        cfg.certify_torus = cert_eligible;
+                    }
+                    cfg.warm_start_mwpm = false;
+                } else {
+                    cfg.kernel = ek;
+                    if ek == KernelKind::MetropolisMsc {
+                        if replicas.is_none() {
+                            let w = ek.lane_width();
+                            cfg.replicas = cfg.replicas.div_ceil(w) * w;
+                        }
+                        if sweeps.is_none() {
+                            cfg.sweeps = cfg.sweeps.max(8192);
+                        }
+                    }
+                }
+            }
+
+            if cfg.kernel != KernelKind::S3 {
+                if parsed_retraction.is_some() {
+                    return Err(format!(
+                        "--s3-retraction is only supported with S3 kernels, not kernel '{}'",
+                        cfg.kernel.as_str()
+                    ));
+                }
+                if parsed_s3_dynamics.is_some() {
+                    return Err(format!(
+                        "--s3-dynamics is only supported with S3 kernels, not kernel '{}'",
+                        cfg.kernel.as_str()
+                    ));
+                }
+            } else if kernel_s3_f32 {
+                if parsed_s3_dynamics == Some(S3Dynamics::F64Exp) {
+                    return Err(format!(
+                        "--s3-dynamics f64-exp conflicts with --kernel {}",
+                        lower_kernel
+                    ));
+                }
+                if let (Some(d), Some(r)) = (parsed_s3_dynamics, parsed_retraction) {
+                    if let Some(dm) = d.retraction_mode() {
+                        if dm != r {
+                            return Err(format!(
+                                "--s3-dynamics '{}' conflicts with --s3-retraction '{}'",
+                                d.as_str(),
+                                r.as_str()
+                            ));
+                        }
+                    }
+                }
+                let effective_dyn = match (parsed_s3_dynamics, parsed_retraction) {
+                    (Some(S3Dynamics::F32Cayley), _) => S3Dynamics::F32Cayley,
+                    (Some(S3Dynamics::F32Projective), _) => S3Dynamics::F32Projective,
+                    (Some(S3Dynamics::Auto) | None, Some(r)) => S3Dynamics::from_retraction(r),
+                    (Some(S3Dynamics::Auto) | None, None) => S3Dynamics::F32Cayley,
+                    (Some(S3Dynamics::F64Exp), _) => unreachable!(),
+                };
+                if lower_kernel == "s3-cayley" && effective_dyn != S3Dynamics::F32Cayley {
+                    return Err(format!(
+                        "--kernel s3-cayley conflicts with '{}'",
+                        effective_dyn.as_str()
+                    ));
+                }
+                cfg.s3_dynamics = effective_dyn;
+            } else {
+                match (parsed_s3_dynamics, parsed_retraction) {
+                    (Some(S3Dynamics::F64Exp), Some(_)) => {
+                        return Err(
+                            "--s3-retraction is not supported with --s3-dynamics f64-exp"
+                                .to_string(),
+                        );
+                    }
+                    (Some(d), Some(r)) => {
+                        if let Some(dm) = d.retraction_mode() {
+                            if dm != r {
+                                return Err(format!(
+                                    "--s3-dynamics '{}' conflicts with --s3-retraction '{}'",
+                                    d.as_str(),
+                                    r.as_str()
+                                ));
+                            }
+                        }
+                        cfg.s3_dynamics = S3Dynamics::from_retraction(r);
+                    }
+                    (Some(d), None) => {
+                        cfg.s3_dynamics = d;
+                    }
+                    (None, Some(r)) => {
+                        cfg.s3_dynamics = S3Dynamics::from_retraction(r);
+                    }
+                    (None, None) => {
+                        cfg.s3_dynamics = S3Dynamics::Auto;
+                    }
+                }
+            }
+
+            if cfg.kernel != KernelKind::MetropolisMsc {
+                if quench {
+                    return Err(format!(
+                        "--quench is only supported with Metropolis/SA kernels, not kernel '{}'",
+                        if kernel_s3_f32 {
+                            "s3-f32"
+                        } else {
+                            cfg.kernel.as_str()
+                        }
+                    ));
+                }
+                if temp_final.is_some() {
+                    return Err(format!(
+                        "--temp-final is only supported with Metropolis/SA kernels, not kernel '{}'",
+                        if kernel_s3_f32 {
+                            "s3-f32"
+                        } else {
+                            cfg.kernel.as_str()
+                        }
+                    ));
+                }
+            }
+            if no_certify {
+                cfg.certify_torus = false;
+                cfg.warm_start_mwpm = false;
+                cfg.kw_windows = 0;
+            }
+            if no_warm_start {
+                cfg.warm_start_mwpm = false;
+            }
+            if let Some(j) = warm_start_jitter_deg {
+                cfg.warm_start_jitter_deg = j;
+            }
+            if let Some(r) = replicas {
+                cfg.replicas = r;
+            }
+            if let Some(k) = interval {
+                if k == 0 {
+                    cfg.no_rgcx = true;
+                } else {
+                    cfg.interval = k;
+                }
+            }
+            if no_rgcx {
+                cfg.no_rgcx = true;
+            }
+            if no_rcm_reorder {
+                cfg.enable_rcm_reorder = false;
+            }
+            if let Some(s) = sweeps {
+                cfg.sweeps = s;
+            }
+            if let Some(s0) = warmup {
+                cfg.warmup_sweeps = s0;
+            }
+            if let Some(a) = alpha {
+                cfg.alpha_deg = a;
+            }
+            if let Some(t) = temperature {
+                cfg.temperature = t;
+            }
+            if let Some(tf) = temp_final {
+                cfg.temp_final = Some(tf);
+            }
+            if quench {
+                cfg.quench = true;
+            }
+            if let Some(att) = certify_attempts {
+                cfg.certify_attempts = att;
+            }
+            if let Some(kw) = kw_windows {
+                cfg.kw_windows = kw;
+            }
+            if profile.has_fields || !cfg.certify_torus {
+                cfg.kw_windows = 0;
+            }
+            cfg.pair_schedule = ps;
+
+            let report = run_solve_batch_with_ram_policy(
+                graph,
+                coloring,
+                profile,
+                cfg,
+                BatchRunOptions {
+                    trials,
+                    seed,
+                    cores: n_cores,
+                    parallel_mode: pmode,
+                    target_cut: target,
+                    stop_on_target,
+                    emit_spins: emit_spins && json_out.is_some(),
+                },
+                allow_oversized_trial,
+            )?;
+
+            let dyn_param = if report.config.kernel == KernelKind::MetropolisMsc {
+                let q = if report.config.quench { "+quench" } else { "" };
+                if let Some(tf) = report.config.temp_final {
+                    format!("T={:.3}->{:.3}{}", report.config.temperature, tf, q)
+                } else {
+                    format!("T={:.3}{}", report.config.temperature, q)
+                }
+            } else {
+                format!("alpha={}", format_alpha_deg(report.config.alpha_deg))
+            };
+            let sched_label = if report.config.no_rgcx {
+                "none"
+            } else {
+                report.config.pair_schedule.as_str()
+            };
+            let score_label = if report.profile.has_fields {
+                let cut_str = report
+                    .best_edge_cut
+                    .map(|c| c.raw().to_string())
+                    .unwrap_or_else(|| "n/a".to_string());
+                format!("best_obj={} cut={}", report.best_objective.raw(), cut_str)
+            } else {
+                format!("best={}", report.best_edge_cut.map_or(report.best_cut, |c| c.raw()))
+            };
+            if let Some(cert) = &report.certification {
+                let hits_str = match &report.hit_statistics {
+                    Some(hs) => format!("{}/{}", hs.hits, hs.trials),
+                    None => "n/a".to_string(),
+                };
+                println!(
+                    "graph={} N={} M={} colors={} kernel={} R={} k={} s0={} {} sched={}",
+                    path.display(),
+                    report.profile.num_nodes,
+                    report.profile.num_edges,
+                    report.profile.vertex_colors,
+                    report.executed_kernel,
+                    report.config.replicas,
+                    report.config.interval,
+                    report.config.warmup_sweeps,
+                    dyn_param,
+                    sched_label,
+                );
+                println!(
+                    "cert=U:{} direct={} kw={}/{} kw_s={:.4} optimal={} outcome={} gap={:?} cert_s={:.4} ws={} ws_reps={} hits={} {} ising_E={} mean={:.2} mean_trial_s={:.4} batch_s={:.4}",
+                    cert.upper_bound.unwrap_or(0),
+                    cert.certified_direct,
+                    cert.kw_windows_run,
+                    cert.kw_windows_requested,
+                    cert.kw_time_s,
+                    cert.certified_optimal,
+                    cert.outcome.as_str(),
+                    cert.optimality_gap,
+                    cert.certify_time_s,
+                    cert.warm_start_used,
+                    cert.warm_start_replicas,
+                    hits_str,
+                    score_label,
+                    report.best_ising_energy,
+                    report.mean_cut,
+                    report.mean_trial_wall_s,
+                    report.batch_wall_s,
+                );
+            } else {
+                println!(
+                    "graph={} N={} M={} colors={} kernel={} R={} k={} s0={} {} sched={}",
+                    path.display(),
+                    report.profile.num_nodes,
+                    report.profile.num_edges,
+                    report.profile.vertex_colors,
+                    report.executed_kernel,
+                    report.config.replicas,
+                    report.config.interval,
+                    report.config.warmup_sweeps,
+                    dyn_param,
+                    sched_label,
+                );
+                println!(
+                    "hits={}/{} {} ising_E={} mean={:.2} min={} mean_trial_s={:.4} batch_s={:.4} split=dyn:{:.1}%/align:{:.1}%/rgcx:{:.1}%",
+                    report.hits,
+                    report.trials,
+                    score_label,
+                    report.best_ising_energy,
+                    report.mean_cut,
+                    report.min_cut,
+                    report.mean_trial_wall_s,
+                    report.batch_wall_s,
+                    report.dynamics_pct,
+                    report.align_pct,
+                    report.rgcx_pct,
+                );
+            }
+
+            if let Some(out_path) = json_out {
+                write_json_pretty_file(&out_path, &report, "report")?;
+            }
+            Ok(())
+        }
+        Commands::Profile {
+            path,
+            no_certify,
+            json,
+        } => {
+            let graph = load_gset_file(&path)?;
+            let coloring = VertexColoring::compute(&graph);
+            let profile = GraphProfile::analyze(&graph, &coloring);
+            let auto_config = SolveConfig::auto_for(&profile, cfg!(feature = "torus-cert") && !no_certify);
+            let out = ProfileOutput {
+                profile,
+                auto_config,
+            };
+            if json {
+                write_json_pretty_stdout(&out, "profile")?;
+            } else {
+                println!(
+                    "N={} M={} deg=[{},{}] bipartite={} colors={} weights=[{},{}] fields=[{},{}]({}) topology={:?}",
+                    out.profile.num_nodes,
+                    out.profile.num_edges,
+                    out.profile.min_degree,
+                    out.profile.max_degree,
+                    out.profile.is_bipartite,
+                    out.profile.vertex_colors,
+                    out.profile.weight_min,
+                    out.profile.weight_max,
+                    out.profile.field_min,
+                    out.profile.field_max,
+                    out.profile.nonzero_fields,
+                    out.profile.topology,
+                );
+                println!(
+                    "auto: kernel={} R={} k={} s0={} sweeps={} alpha={}deg sched={} certify={} ws={}",
+                    out.auto_config.kernel.as_str(),
+                    out.auto_config.replicas,
+                    out.auto_config.interval,
+                    out.auto_config.warmup_sweeps,
+                    out.auto_config.sweeps,
+                    out.auto_config.alpha_deg,
+                    out.auto_config.pair_schedule.as_str(),
+                    out.auto_config.certify_torus,
+                    out.auto_config.warm_start_mwpm,
+                );
+            }
+            Ok(())
+        }
+        #[cfg(feature = "torus-cert")]
+        Commands::Certify {
+            path,
+            attempts,
+            seed,
+            kw_windows,
+            cores,
+            json,
+        } => {
+            let graph = load_gset_file(&path)?;
+            let n_cores = cores.unwrap_or_else(num_cpus::get).max(1);
+            let t0 = Instant::now();
+            let res = certify_torus_graph_with_options(
+                &graph,
+                attempts,
+                seed,
+                true,
+                n_cores,
+                kw_windows > 0,
+            )?;
+            let dt = t0.elapsed().as_secs_f64();
+            let out = match res {
+                Some((dec, repair, torus_warm)) => {
+                    let direct = dec.has_direct_witness;
+                    let u = dec.upper_bound;
+                    if !direct {
+                        let effective_kw_windows = if dec.width >= 4 && dec.height >= 4 {
+                            kw_windows
+                        } else {
+                            0
+                        };
+                        let kw = solve_kw_from_repair_with_warm(
+                            &graph,
+                            &repair,
+                            torus_warm,
+                            effective_kw_windows,
+                            n_cores,
+                        )?;
+                        let kw_certified = kw.certified_optimal && kw.windows_run > 0;
+                        let outcome = if kw.certified_optimal {
+                            if kw.windows_run == 0 {
+                                CertificationOutcome::CertifiedSeam
+                            } else {
+                                CertificationOutcome::CertifiedKw
+                            }
+                        } else {
+                            CertificationOutcome::NotCertified
+                        };
+                        CertifyOutput {
+                            supported_torus: true,
+                            certify_time_s: dt,
+                            width: Some(dec.width),
+                            height: Some(dec.height),
+                            odd_faces: Some(dec.odd_faces),
+                            upper_bound: Some(u),
+                            attempts_run: dec.attempts.len(),
+                            first_feasible_try: dec.first_feasible_try,
+                            certified_direct: false,
+                            winding: Some(repair.winding()),
+                            kw_windows_requested: kw_windows,
+                            kw_windows_run: kw.windows_run,
+                            kw_time_s: kw.elapsed_s,
+                            kw_init_cut: Some(kw.init_cut),
+                            kw_best_cut: Some(kw.best_cut),
+                            certified_optimal: kw.certified_optimal,
+                            outcome,
+                            kw_certified,
+                            optimality_gap: Some(u - kw.best_cut),
+                            kw_window_records: kw.window_records,
+                        }
+                    } else {
+                        CertifyOutput {
+                            supported_torus: true,
+                            certify_time_s: dt,
+                            width: Some(dec.width),
+                            height: Some(dec.height),
+                            odd_faces: Some(dec.odd_faces),
+                            upper_bound: Some(u),
+                            attempts_run: dec.attempts.len(),
+                            first_feasible_try: dec.first_feasible_try,
+                            certified_direct: true,
+                            winding: Some(repair.winding()),
+                            kw_windows_requested: kw_windows,
+                            kw_windows_run: 0,
+                            kw_time_s: 0.0,
+                            kw_init_cut: Some(u),
+                            kw_best_cut: Some(u),
+                            certified_optimal: true,
+                            outcome: CertificationOutcome::CertifiedDirect,
+                            kw_certified: false,
+                            optimality_gap: Some(0),
+                            kw_window_records: Vec::new(),
+                        }
+                    }
+                }
+                None => CertifyOutput {
+                    supported_torus: false,
+                    certify_time_s: dt,
+                    width: None,
+                    height: None,
+                    odd_faces: None,
+                    upper_bound: None,
+                    attempts_run: 0,
+                    first_feasible_try: None,
+                    certified_direct: false,
+                    winding: None,
+                    kw_windows_requested: kw_windows,
+                    kw_windows_run: 0,
+                    kw_time_s: 0.0,
+                    kw_init_cut: None,
+                    kw_best_cut: None,
+                    certified_optimal: false,
+                    outcome: CertificationOutcome::NotCertified,
+                    kw_certified: false,
+                    optimality_gap: None,
+                    kw_window_records: Vec::new(),
+                },
+            };
+            if json {
+                write_json_pretty_stdout(&out, "certify output")?;
+            } else if out.supported_torus {
+                println!(
+                    "torus={}x{} odd_faces={} upper_bound={} direct={} winding={:?} attempts={} cert_s={:.4} kw={}/{} kw_init={:?} kw_best={:?} optimal={} outcome={} gap={:?} kw_s={:.4} total_s={:.4}",
+                    out.width.unwrap_or(0),
+                    out.height.unwrap_or(0),
+                    out.odd_faces.unwrap_or(0),
+                    out.upper_bound.unwrap_or(0),
+                    out.certified_direct,
+                    out.winding.unwrap_or([false, false]),
+                    out.attempts_run,
+                    out.certify_time_s,
+                    out.kw_windows_run,
+                    out.kw_windows_requested,
+                    out.kw_init_cut,
+                    out.kw_best_cut,
+                    out.certified_optimal,
+                    out.outcome.as_str(),
+                    out.optimality_gap,
+                    out.kw_time_s,
+                    out.certify_time_s + out.kw_time_s,
+                );
+            } else {
+                println!(
+                    "supported_torus=false outcome={} time_s={:.4}",
+                    out.outcome.as_str(),
+                    out.certify_time_s
+                );
+            }
+            Ok(())
+        }
+        #[cfg(feature = "torus-cert")]
+        Commands::TorusCert {
+            width,
+            height,
+            seed,
+            kw_windows,
+            cores,
+            emit_cert_bundle,
+            json_out,
+        } => {
+            let n_cores = cores.unwrap_or_else(num_cpus::get).max(1);
+            let torus = BitPackedTorus::generate_pm1(width, height, seed)?;
+            let (res, bundle_dir_str, sha256_opt) = if let Some(dir) = emit_cert_bundle {
+                let (res, manifest) =
+                    torus.certify_kw_streaming_bundle(kw_windows, n_cores, &dir, seed)?;
+                (res, Some(dir.display().to_string()), Some(manifest.sha256))
+            } else {
+                let res = torus.certify_kw(kw_windows, n_cores, false)?;
+                (res, None, None)
+            };
+            let out = TorusCertOutput {
+                width: res.width,
+                height: res.height,
+                seed,
+                cores: n_cores,
+                positive_edges_p: res.positive_edges_p,
+                odd_faces: res.odd_faces,
+                matching_cost: res.matching_cost,
+                upper_bound_u: res.upper_bound_u,
+                winding: res.winding,
+                init_cut: res.init_cut,
+                witness_cut: res.witness_cut,
+                certified_direct: res.certified_direct,
+                certified_optimal: res.certified_optimal,
+                optimality_gap: res.upper_bound_u - res.witness_cut,
+                kw_windows_requested: kw_windows,
+                windows_used: res.windows_used,
+                cert_s: res.cert_s,
+                kw_s: res.kw_s,
+                total_s: res.total_s,
+                bundle_dir: bundle_dir_str,
+                sha256: sha256_opt,
+            };
+            println!(
+                "torus={}x{} seed={} cores={} P={} odd_faces={} matching_cost={} U={} witness_cut={} gap={} optimal={} direct={} winding={:?} windows={}/{} cert_s={:.4} kw_s={:.4} total_s={:.4}",
+                out.width,
+                out.height,
+                out.seed,
+                out.cores,
+                out.positive_edges_p,
+                out.odd_faces,
+                out.matching_cost,
+                out.upper_bound_u,
+                out.witness_cut,
+                out.optimality_gap,
+                out.certified_optimal,
+                out.certified_direct,
+                out.winding,
+                out.windows_used,
+                out.kw_windows_requested,
+                out.cert_s,
+                out.kw_s,
+                out.total_s,
+            );
+            if let Some(out_path) = json_out {
+                write_json_pretty_file(&out_path, &out, "torus-cert output")?;
+            }
+            Ok(())
+        }
+        Commands::Factorized(args) => {
+            let FactorizedArgs {
+                path,
+                kernel,
+                replicas,
+                sweeps,
+                warmup,
+                interval,
+                alpha,
+                exact_f64,
+                temperature,
+                temp_final,
+                quench,
+                no_rgcx,
+                pair_schedule,
+                time_limit,
+                seed,
+                cores,
+                emit_spins,
+                json_out,
+            } = *args;
+            let k = FactorizedKernel::parse(&kernel)?;
+            let ps = PairSchedule::parse(&pair_schedule)?;
+            let n_cores = cores.unwrap_or_else(num_cpus::get).max(1);
+            let t_load = Instant::now();
+            let model = FactorizedIsing::load_plf_file(&path)?;
+            let load_s = t_load.elapsed().as_secs_f64();
+
+            let cfg = FactorizedSolveConfig {
+                kernel: k,
+                replicas,
+                sweeps,
+                warmup,
+                interval: if interval == 0 { 1 } else { interval },
+                alpha_deg: alpha,
+                temperature,
+                temp_final,
+                quench,
+                no_rgcx: no_rgcx || interval == 0,
+                pair_schedule: ps,
+                time_limit_s: time_limit,
+                seed,
+                cores: n_cores,
+                exact_f64,
+            };
+            let res = solve_factorized(&model, &cfg)?;
+            let spins = if emit_spins {
+                Some(format_binary_spins(&res.best_x))
+            } else {
+                None
+            };
+            println!(
+                "factorized={} N={} M={} nnz={} reg_edges={} R={} sweeps={} rgcx={} quench={} best_E={:.6} data_E={:.6} reg_E={:.6} rel_res={:.5} wall_s={:.4} (dyn={:.4} rgcx={:.4} q={:.4}) exchanged={}/{}",
+                res.kernel.as_str(),
+                res.num_vars,
+                res.num_meas,
+                res.nnz_a,
+                res.num_reg_edges,
+                res.replicas,
+                res.sweeps_executed,
+                res.rgcx_enabled,
+                res.quench,
+                res.best_energy,
+                res.best_data_energy,
+                res.best_reg_energy,
+                res.best_rel_residual,
+                res.wall_s,
+                res.dynamics_s,
+                res.rgcx_s,
+                res.quench_s,
+                res.rgcx_stats.exchanged_clusters,
+                res.rgcx_stats.total_clusters,
+            );
+            if let Some(out_path) = json_out {
+                let out = FactorizedCliOutput {
+                    kernel: res.kernel,
+                    replicas: res.replicas,
+                    sweeps_executed: res.sweeps_executed,
+                    rgcx_enabled: res.rgcx_enabled,
+                    pair_schedule: res.pair_schedule,
+                    quench: res.quench,
+                    seed: res.seed,
+                    cores: res.cores,
+                    alpha_deg_used: res.alpha_deg_used,
+                    f32_simd_used: res.f32_simd_used,
+                    temp_init_used: res.temp_init_used,
+                    temp_final_used: res.temp_final_used,
+                    num_vars: res.num_vars,
+                    num_meas: res.num_meas,
+                    nnz_a: res.nnz_a,
+                    num_reg_edges: res.num_reg_edges,
+                    best_energy: res.best_energy,
+                    best_data_energy: res.best_data_energy,
+                    best_reg_energy: res.best_reg_energy,
+                    best_linear_energy: res.best_linear_energy,
+                    best_rel_residual: res.best_rel_residual,
+                    load_s,
+                    wall_s: res.wall_s,
+                    dynamics_s: res.dynamics_s,
+                    rgcx_s: res.rgcx_s,
+                    quench_s: res.quench_s,
+                    rgcx_passes: res.rgcx_passes,
+                    rgcx_stats: res.rgcx_stats,
+                    quench_flips: res.quench_flips,
+                    best_spins: spins,
+                };
+                write_json_pretty_file(&out_path, &out, "factorized output")?;
+            }
+            Ok(())
+        }
+        Commands::GenerateTorus {
+            dim,
+            length,
+            seed,
+            out,
+        } => {
+            let tdim = match dim {
+                2 => TorusDim::D2,
+                3 => TorusDim::D3,
+                other => return Err(format!("invalid --dim {}: expected 2 or 3", other)),
+            };
+            let (n, m) = write_torus_gset(&out, tdim, length, seed)?;
+            println!(
+                "generated dim={}D L={} N={} M={} seed={} out={}",
+                dim,
+                length,
+                n,
+                m,
+                seed,
+                out.display()
+            );
+            Ok(())
+        }
+    }
+}
+
