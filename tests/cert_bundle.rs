@@ -201,7 +201,7 @@ fn verify_torus_cert_rejects_dos_payloads() {
     let n = torus.num_nodes();
 
     let mut huge_blossoms = Vec::new();
-    huge_blossoms.extend_from_slice(b"PLDC0001");
+    huge_blossoms.extend_from_slice(b"PLDC0002");
     huge_blossoms.extend_from_slice(&side.to_le_bytes());
     huge_blossoms.extend_from_slice(&side.to_le_bytes());
     huge_blossoms.extend_from_slice(&(manifest.odd_faces as u32).to_le_bytes());
@@ -218,7 +218,7 @@ fn verify_torus_cert_rejects_dos_payloads() {
     assert!(err1.contains("blossom count"), "unexpected stderr: {}", err1);
 
     let mut huge_members = Vec::new();
-    huge_members.extend_from_slice(b"PLDC0001");
+    huge_members.extend_from_slice(b"PLDC0002");
     huge_members.extend_from_slice(&side.to_le_bytes());
     huge_members.extend_from_slice(&side.to_le_bytes());
     huge_members.extend_from_slice(&(manifest.odd_faces as u32).to_le_bytes());
@@ -245,7 +245,7 @@ fn verify_torus_cert_rejects_dos_payloads() {
     let defect_face = first_defect.expect("at least one defect with nonzero y_2x");
     let huge_y = (i32::MAX as u32) - 1;
     let mut huge_moat = Vec::new();
-    huge_moat.extend_from_slice(b"PLDC0001");
+    huge_moat.extend_from_slice(b"PLDC0002");
     huge_moat.extend_from_slice(&side.to_le_bytes());
     huge_moat.extend_from_slice(&side.to_le_bytes());
     huge_moat.extend_from_slice(&(manifest.odd_faces as u32).to_le_bytes());
@@ -379,7 +379,7 @@ fn verify_torus_cert_rejects_streaming_and_blossom_tampering() {
             obj += u64::from(z);
         }
         let mut buf = Vec::new();
-        buf.extend_from_slice(b"PLDC0001");
+        buf.extend_from_slice(b"PLDC0002");
         buf.extend_from_slice(&side.to_le_bytes());
         buf.extend_from_slice(&side.to_le_bytes());
         buf.extend_from_slice(&(manifest.odd_faces as u32).to_le_bytes());
@@ -417,7 +417,7 @@ fn verify_torus_cert_rejects_streaming_and_blossom_tampering() {
         true,
     );
     assert!(!out_even.status.success());
-    assert!(String::from_utf8_lossy(&out_even.stderr).contains("invalid member count"));
+    assert!(String::from_utf8_lossy(&out_even.stderr).contains("invalid subtree defect count"));
 
     let odd_members = [defect_faces[0], defect_faces[1], defect_faces[2]];
     let out_zero_z = run_with_dual(
@@ -451,7 +451,7 @@ fn verify_torus_cert_rejects_streaming_and_blossom_tampering() {
         true,
     );
     assert!(!out_non_lam.status.success());
-    assert!(String::from_utf8_lossy(&out_non_lam.stderr).contains("non-laminar"));
+    assert!(String::from_utf8_lossy(&out_non_lam.stderr).contains("duplicate defect"));
 
     fs::write(&dual_path, &orig_dual).unwrap();
     fs::write(&manifest_path, &orig_manifest_raw).unwrap();

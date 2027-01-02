@@ -8,8 +8,8 @@ use std::io::Read;
 use std::path::Path;
 use std::process::ExitCode;
 
-const DUAL_CERT_MAGIC: &[u8; 8] = b"PLDC0001";
-const EXPECTED_SCHEMA: &str = "phaseloom-torus-cert-v1";
+const DUAL_CERT_MAGIC: &[u8; 8] = b"PLDC0002";
+const EXPECTED_SCHEMA: &str = "phaseloom-torus-cert-v2";
 const EXPECTED_GENERATOR: &str = "chacha8_u64_words_jh_then_jv";
 const NONE_U32: u32 = u32::MAX;
 const STREAM_BUF_CAP: usize = 64 * 1024;
@@ -318,7 +318,7 @@ fn parse_dual_cert_reader<R: Read>(
 
     let num_blossoms = r.read_u32_le()? as usize;
     let rem_blossom_bytes = r.remaining_bound();
-    if (num_blossoms as u64) > rem_blossom_bytes / 24 {
+    if (num_blossoms as u64) > rem_blossom_bytes / 12 {
         return Err(format!(
             "blossom count {} exceeds remaining byte capacity ({} bytes)",
             num_blossoms, rem_blossom_bytes
@@ -348,9 +348,7 @@ fn parse_dual_cert_reader<R: Read>(
     } else {
         let member_bytes = rem_blossom_bytes.saturating_sub((num_blossoms as u64) * 12);
         let max_members_by_bytes = member_bytes / 4;
-        let max_members_by_defects =
-            (num_blossoms as u64).saturating_mul(expected_num_defects as u64);
-        let raw_members = max_members_by_bytes.min(max_members_by_defects);
+        let raw_members = max_members_by_bytes.min(expected_num_defects as u64);
         let max_u32_elems = (isize::MAX as u64) / (std::mem::size_of::<u32>() as u64);
         if raw_members > max_u32_elems {
             return Err("blossom member storage size overflow".to_string());
@@ -383,14 +381,8 @@ fn parse_dual_cert_reader<R: Read>(
         if z_2x == 0 || z_2x > i32::MAX as u32 {
             return Err("blossom z_2x out of valid positive range".to_string());
         }
-        if member_count < 3 || (member_count & 1) == 0 {
-            return Err(format!(
-                "blossom has invalid member count {} (must be odd >= 3)",
-                member_count
-            ));
-        }
         let rem_member_bytes = r.remaining_bound();
-        let min_future_bytes = ((num_blossoms - 1 - bi) as u64) * 24;
+        let min_future_bytes = ((num_blossoms - 1 - bi) as u64) * 12;
         if rem_member_bytes < min_future_bytes
             || (member_count as u64) > (rem_member_bytes - min_future_bytes) / 4
         {
@@ -399,7 +391,7 @@ fn parse_dual_cert_reader<R: Read>(
                 member_count, rem_member_bytes
             ));
         }
-        if member_count > expected_num_defects {
+        if b_members.len().saturating_add(member_count) > expected_num_defects {
             return Err(format!(
                 "blossom member count {} exceeds total defect count {}",
                 member_count, expected_num_defects
@@ -651,12 +643,7 @@ fn verify_edmonds_dual(
         drop(chain);
 
         let mut deepest_blossom = vec![NONE_U32; n_def];
-        let mut membership_count = vec![0u32; n_def];
-        let mut seen_epoch = vec![0u32; n_def];
-
         for bi in 0..n_blossoms {
-            let epoch = (bi + 1) as u32;
-            let bd = b_depth[bi];
             let lo = b_member_offsets[bi];
             let hi = b_member_offsets[bi + 1];
             for &node in &b_members[lo..hi] {
@@ -668,117 +655,15 @@ fn verify_edmonds_dual(
                     ));
                 }
                 let di = defect_idx[ni] as usize;
-                if seen_epoch[di] == epoch {
+                if deepest_blossom[di] != NONE_U32 {
                     return Err(format!(
-                        "blossom {} contains duplicate defect face {}",
-                        bi, node
+                        "duplicate defect face {} across blossom direct members",
+                        node
                     ));
                 }
-                seen_epoch[di] = epoch;
-                membership_count[di] += 1;
-                let cur_deep = deepest_blossom[di];
-                if cur_deep == NONE_U32 || bd > b_depth[cur_deep as usize] {
-                    deepest_blossom[di] = bi as u32;
-                }
+                deepest_blossom[di] = bi as u32;
             }
         }
-        drop(seen_epoch);
-
-        for di in 0..n_def {
-            let deep = deepest_blossom[di];
-            let expected_cnt = if deep == NONE_U32 {
-                0
-            } else {
-                b_depth[deep as usize]
-            };
-            if membership_count[di] != expected_cnt {
-                return Err(format!(
-                    "non-laminar blossom membership for defect index {}",
-                    di
-                ));
-            }
-        }
-        drop(membership_count);
-
-        let mut b_child_offsets = vec![0u32; n_blossoms + 1];
-        let mut n_roots = 0usize;
-        for &p in &b_parent {
-            if p == NONE_U32 {
-                n_roots += 1;
-            } else {
-                b_child_offsets[p as usize + 1] += 1;
-            }
-        }
-        for i in 0..n_blossoms {
-            b_child_offsets[i + 1] += b_child_offsets[i];
-        }
-        let total_b_children = b_child_offsets[n_blossoms] as usize;
-        let mut b_child_ids = vec![0u32; total_b_children];
-        let mut b_child_cursor = b_child_offsets[..n_blossoms].to_vec();
-        let mut b_roots = Vec::with_capacity(n_roots);
-        for (bi, &p) in b_parent.iter().enumerate() {
-            if p == NONE_U32 {
-                b_roots.push(bi as u32);
-            } else {
-                let pi = p as usize;
-                let pos = b_child_cursor[pi] as usize;
-                b_child_ids[pos] = bi as u32;
-                b_child_cursor[pi] = (pos + 1) as u32;
-            }
-        }
-        drop(b_child_cursor);
-
-        let mut tin = vec![0u32; n_blossoms];
-        let mut tout = vec![0u32; n_blossoms];
-        let mut timer = 0u32;
-        let mut euler_stack: Vec<(u32, u32)> = Vec::new();
-        for &root in &b_roots {
-            timer += 1;
-            tin[root as usize] = timer;
-            euler_stack.push((root, b_child_offsets[root as usize]));
-            while let Some((node, cursor)) = euler_stack.last_mut() {
-                let ni = *node as usize;
-                let end = b_child_offsets[ni + 1];
-                if *cursor < end {
-                    let child = b_child_ids[*cursor as usize];
-                    *cursor += 1;
-                    timer += 1;
-                    tin[child as usize] = timer;
-                    euler_stack.push((child, b_child_offsets[child as usize]));
-                } else {
-                    tout[ni] = timer;
-                    euler_stack.pop();
-                }
-            }
-        }
-        drop(b_child_offsets);
-        drop(b_child_ids);
-        drop(b_roots);
-        drop(euler_stack);
-
-        for bi in 0..n_blossoms {
-            let bi_in = tin[bi];
-            let bi_out = tout[bi];
-            let lo = b_member_offsets[bi];
-            let hi = b_member_offsets[bi + 1];
-            for &node in &b_members[lo..hi] {
-                let di = defect_idx[node as usize] as usize;
-                let deep = deepest_blossom[di];
-                if deep == NONE_U32 {
-                    return Err("missing deepest blossom for member defect".to_string());
-                }
-                let d_in = tin[deep as usize];
-                let d_out = tout[deep as usize];
-                if !(bi_in <= d_in && d_out <= bi_out) {
-                    return Err(format!(
-                        "blossom {} violates strict laminarity for defect {}",
-                        bi, node
-                    ));
-                }
-            }
-        }
-        drop(tin);
-        drop(tout);
         drop(b_members);
         drop(b_member_offsets);
 
@@ -818,7 +703,55 @@ fn verify_edmonds_dual(
         }
         drop(b_parent);
         drop(child_cursor);
-        Some((b_depth, child_offsets, child_ids))
+
+        let max_depth = b_depth.iter().copied().max().unwrap_or(0) as usize;
+        let mut counts = vec![0u32; max_depth + 1];
+        for &d in &b_depth {
+            counts[d as usize] += 1;
+        }
+        let mut acc = 0u32;
+        for d in (1..=max_depth).rev() {
+            let c = counts[d];
+            counts[d] = acc;
+            acc += c;
+        }
+        let mut b_order = vec![0u32; n_blossoms];
+        for (bi, &d) in b_depth.iter().enumerate() {
+            let pos = counts[d as usize] as usize;
+            b_order[pos] = bi as u32;
+            counts[d as usize] = (pos + 1) as u32;
+        }
+        drop(b_depth);
+        drop(counts);
+
+        let mut subtree_defects = vec![0u64; n_blossoms];
+        for &bi_u32 in &b_order {
+            let bi = bi_u32 as usize;
+            let c_lo = child_offsets[bi] as usize;
+            let c_hi = child_offsets[bi + 1] as usize;
+            if c_hi - c_lo < 2 {
+                return Err(format!("blossom {} has fewer than 2 direct children", bi));
+            }
+            let mut def_cnt = 0u64;
+            for &child in &child_ids[c_lo..c_hi] {
+                let cu = child as usize;
+                if cu < n_def {
+                    def_cnt += 1;
+                } else {
+                    def_cnt += subtree_defects[cu - n_def];
+                }
+            }
+            if def_cnt < 3 || (def_cnt & 1) == 0 {
+                return Err(format!(
+                    "blossom {} has invalid subtree defect count {} (must be odd >= 3)",
+                    bi, def_cnt
+                ));
+            }
+            subtree_defects[bi] = def_cnt;
+        }
+        drop(subtree_defects);
+
+        Some((b_order, child_offsets, child_ids))
     };
 
     let total_regions = n_def + n_blossoms;
@@ -860,26 +793,7 @@ fn verify_edmonds_dual(
         )?;
     }
 
-    if let Some((b_depth, child_offsets, child_ids)) = blossom_plan {
-        let max_depth = b_depth.iter().copied().max().unwrap_or(0) as usize;
-        let mut counts = vec![0u32; max_depth + 1];
-        for &d in &b_depth {
-            counts[d as usize] += 1;
-        }
-        let mut acc = 0u32;
-        for d in (1..=max_depth).rev() {
-            let c = counts[d];
-            counts[d] = acc;
-            acc += c;
-        }
-        let mut b_order = vec![0u32; n_blossoms];
-        for (bi, &d) in b_depth.iter().enumerate() {
-            let pos = counts[d as usize] as usize;
-            b_order[pos] = bi as u32;
-            counts[d as usize] = (pos + 1) as u32;
-        }
-        drop(b_depth);
-
+    if let Some((b_order, child_offsets, child_ids)) = blossom_plan {
         let mut seeds: Vec<(u32, i32)> = Vec::new();
         for bi_u32 in b_order {
             let bi = bi_u32 as usize;
@@ -1459,20 +1373,12 @@ mod tests {
         let mut y_2x = vec![0u32; n];
         y_2x[f(10, 10) as usize] = 2;
         let b_inner = [f(0, 0), f(2, 0), f(0, 2)];
-        let b_mid = [f(0, 0), f(2, 0), f(0, 2), f(4, 0), f(4, 2)];
-        let b_outer = [
-            f(0, 0),
-            f(2, 0),
-            f(0, 2),
-            f(4, 0),
-            f(4, 2),
-            f(6, 0),
-            f(6, 2),
-        ];
+        let b_mid_direct = [f(4, 0), f(4, 2)];
+        let b_outer_direct = [f(6, 0), f(6, 2)];
         let valid_blossoms: Vec<(u32, u32, &[u32])> = vec![
             (2, 2, &b_inner),
-            (NONE_U32, 2, &b_outer),
-            (1, 2, &b_mid),
+            (NONE_U32, 2, &b_outer_direct),
+            (1, 2, &b_mid_direct),
         ];
         let valid_bytes = build_dual_cert_bytes(w, h, defects.len() as u32, 8, &y_2x, &valid_blossoms);
         let valid_hash = sha256_hex(&valid_bytes);
@@ -1490,9 +1396,9 @@ mod tests {
             &valid_hash,
         )
         .unwrap();
-        assert_eq!(valid_cert.b_members.len(), 15);
-        assert_eq!(valid_cert.b_members.capacity(), 15);
-        assert_eq!(valid_cert.b_member_offsets, vec![0, 3, 10, 15]);
+        assert_eq!(valid_cert.b_members.len(), 7);
+        assert_eq!(valid_cert.b_members.capacity(), 7);
+        assert_eq!(valid_cert.b_member_offsets, vec![0, 3, 5, 7]);
         assert_eq!(
             verify_edmonds_dual(w, h, defects.len(), defect_idx.clone(), valid_cert).unwrap(),
             4
@@ -1536,7 +1442,7 @@ mod tests {
         assert!(bad_y_err.contains("non-defect dual face"));
 
         let cycle_blossoms: Vec<(u32, u32, &[u32])> =
-            vec![(1, 2, &b_inner), (0, 2, &b_mid)];
+            vec![(1, 2, &b_inner), (0, 2, &b_mid_direct)];
         let cycle_bytes =
             build_dual_cert_bytes(w, h, defects.len() as u32, 6, &y_2x, &cycle_blossoms);
         let cycle_cert = parse_dual_cert_reader(
@@ -1589,54 +1495,50 @@ mod tests {
             .unwrap_err();
         assert!(dup_err.contains("duplicate defect"));
 
-        let b_euler_root0 = [f(0, 0), f(2, 0), f(4, 0)];
-        let b_euler_child1 = [f(0, 0), f(2, 0), f(0, 2)];
-        let b_euler_root2 = [f(0, 2), f(6, 0), f(6, 2)];
-        let euler_blossoms: Vec<(u32, u32, &[u32])> = vec![
-            (NONE_U32, 2, &b_euler_root0),
-            (0, 2, &b_euler_child1),
-            (NONE_U32, 2, &b_euler_root2),
-        ];
-        let euler_bytes =
-            build_dual_cert_bytes(w, h, defects.len() as u32, 8, &y_2x, &euler_blossoms);
-        let euler_cert = parse_dual_cert_reader(
-            Cursor::new(&euler_bytes),
-            euler_bytes.len() as u64,
+        let dup_across_a = [f(0, 0), f(2, 0), f(0, 2)];
+        let dup_across_b = [f(0, 2), f(4, 0), f(4, 2)];
+        let dup_across_blossoms: Vec<(u32, u32, &[u32])> =
+            vec![(NONE_U32, 2, &dup_across_a), (NONE_U32, 2, &dup_across_b)];
+        let dup_across_bytes =
+            build_dual_cert_bytes(w, h, defects.len() as u32, 6, &y_2x, &dup_across_blossoms);
+        let dup_across_cert = parse_dual_cert_reader(
+            Cursor::new(&dup_across_bytes),
+            dup_across_bytes.len() as u64,
             w,
             h,
             &defect_idx,
             defects.len(),
-            &sha256_hex(&euler_bytes),
+            &sha256_hex(&dup_across_bytes),
         )
         .unwrap();
-        let euler_err =
-            verify_edmonds_dual(w, h, defects.len(), defect_idx.clone(), euler_cert)
+        let dup_across_err =
+            verify_edmonds_dual(w, h, defects.len(), defect_idx.clone(), dup_across_cert)
                 .unwrap_err();
-        assert!(
-            euler_err.contains("strict laminarity"),
-            "expected strict laminarity error, got: {}",
-            euler_err
-        );
+        assert!(dup_across_err.contains("duplicate defect"));
 
-        let overlap_a = [f(0, 0), f(2, 0), f(0, 2)];
-        let overlap_b = [f(0, 2), f(4, 0), f(4, 2)];
-        let overlap_blossoms: Vec<(u32, u32, &[u32])> =
-            vec![(NONE_U32, 2, &overlap_a), (NONE_U32, 2, &overlap_b)];
-        let overlap_bytes =
-            build_dual_cert_bytes(w, h, defects.len() as u32, 6, &y_2x, &overlap_blossoms);
-        let overlap_cert = parse_dual_cert_reader(
-            Cursor::new(&overlap_bytes),
-            overlap_bytes.len() as u64,
+        let even_inner = [f(0, 0), f(2, 0), f(0, 2)];
+        let even_outer_direct = [f(4, 0)];
+        let even_sub_blossoms: Vec<(u32, u32, &[u32])> =
+            vec![(1, 2, &even_inner), (NONE_U32, 2, &even_outer_direct)];
+        let even_sub_bytes =
+            build_dual_cert_bytes(w, h, defects.len() as u32, 6, &y_2x, &even_sub_blossoms);
+        let even_sub_cert = parse_dual_cert_reader(
+            Cursor::new(&even_sub_bytes),
+            even_sub_bytes.len() as u64,
             w,
             h,
             &defect_idx,
             defects.len(),
-            &sha256_hex(&overlap_bytes),
+            &sha256_hex(&even_sub_bytes),
         )
         .unwrap();
-        let overlap_err =
-            verify_edmonds_dual(w, h, defects.len(), defect_idx, overlap_cert).unwrap_err();
-        assert!(overlap_err.contains("non-laminar"));
+        let even_sub_err =
+            verify_edmonds_dual(w, h, defects.len(), defect_idx, even_sub_cert).unwrap_err();
+        assert!(
+            even_sub_err.contains("invalid subtree defect count"),
+            "expected subtree count error, got: {}",
+            even_sub_err
+        );
     }
 
     #[test]
@@ -1806,20 +1708,12 @@ mod tests {
 
         let b_child_a = [f(0, 0), f(2, 0), f(0, 2)];
         let b_child_b = [f(6, 0), f(8, 0), f(6, 2)];
-        let b_root = [
-            f(0, 0),
-            f(2, 0),
-            f(0, 2),
-            f(6, 0),
-            f(8, 0),
-            f(6, 2),
-            f(4, 6),
-        ];
+        let b_root_direct = [f(4, 6)];
 
         let valid_blossoms: Vec<(u32, u32, &[u32])> = vec![
             (2, 2, &b_child_a),
             (2, 2, &b_child_b),
-            (NONE_U32, 2, &b_root),
+            (NONE_U32, 2, &b_root_direct),
         ];
         let valid_bytes =
             build_dual_cert_bytes(w, h, defects.len() as u32, 8, &y_2x, &valid_blossoms);
@@ -1837,9 +1731,9 @@ mod tests {
             &sha256_hex(&valid_bytes),
         )
         .unwrap();
-        assert_eq!(valid_cert.b_members.len(), 13);
-        assert_eq!(valid_cert.b_members.capacity(), 13);
-        assert_eq!(valid_cert.b_member_offsets, vec![0, 3, 6, 13]);
+        assert_eq!(valid_cert.b_members.len(), 7);
+        assert_eq!(valid_cert.b_members.capacity(), 7);
+        assert_eq!(valid_cert.b_member_offsets, vec![0, 3, 6, 7]);
         assert_eq!(
             verify_edmonds_dual(w, h, defects.len(), defect_idx.clone(), valid_cert).unwrap(),
             4
@@ -1848,7 +1742,7 @@ mod tests {
         let overlap_dual_blossoms: Vec<(u32, u32, &[u32])> = vec![
             (2, 8, &b_child_a),
             (2, 2, &b_child_b),
-            (NONE_U32, 2, &b_root),
+            (NONE_U32, 2, &b_root_direct),
         ];
         let overlap_dual_bytes =
             build_dual_cert_bytes(w, h, defects.len() as u32, 14, &y_2x, &overlap_dual_blossoms);
@@ -1875,7 +1769,7 @@ mod tests {
         let bad_lam_blossoms: Vec<(u32, u32, &[u32])> = vec![
             (2, 2, &b_child_a),
             (2, 2, &bad_child_b),
-            (NONE_U32, 2, &b_root),
+            (NONE_U32, 2, &b_root_direct),
         ];
         let bad_lam_bytes =
             build_dual_cert_bytes(w, h, defects.len() as u32, 8, &y_2x, &bad_lam_blossoms);
@@ -1890,11 +1784,101 @@ mod tests {
         )
         .unwrap();
         let bad_lam_err =
-            verify_edmonds_dual(w, h, defects.len(), defect_idx, bad_lam_cert).unwrap_err();
+            verify_edmonds_dual(w, h, defects.len(), defect_idx.clone(), bad_lam_cert)
+                .unwrap_err();
         assert!(
-            bad_lam_err.contains("non-laminar"),
+            bad_lam_err.contains("duplicate defect"),
             "unexpected err: {}",
             bad_lam_err
+        );
+
+        let empty_outer_err_bytes =
+            build_dual_cert_bytes(w, h, defects.len() as u32, 4, &y_2x, &[(NONE_U32, 2, &[])]);
+        let empty_outer_cert = parse_dual_cert_reader(
+            Cursor::new(&empty_outer_err_bytes),
+            empty_outer_err_bytes.len() as u64,
+            w,
+            h,
+            &defect_idx,
+            defects.len(),
+            &sha256_hex(&empty_outer_err_bytes),
+        )
+        .unwrap();
+        let empty_outer_err =
+            verify_edmonds_dual(w, h, defects.len(), defect_idx.clone(), empty_outer_cert)
+                .unwrap_err();
+        assert!(
+            empty_outer_err.contains("fewer than 2 direct children"),
+            "unexpected err: {}",
+            empty_outer_err
+        );
+
+        let single_child_wrapper: Vec<(u32, u32, &[u32])> =
+            vec![(1, 2, &b_child_a), (NONE_U32, 2, &[])];
+        let wrapper_bytes =
+            build_dual_cert_bytes(w, h, defects.len() as u32, 6, &y_2x, &single_child_wrapper);
+        let wrapper_cert = parse_dual_cert_reader(
+            Cursor::new(&wrapper_bytes),
+            wrapper_bytes.len() as u64,
+            w,
+            h,
+            &defect_idx,
+            defects.len(),
+            &sha256_hex(&wrapper_bytes),
+        )
+        .unwrap();
+        let wrapper_err =
+            verify_edmonds_dual(w, h, defects.len(), defect_idx, wrapper_cert).unwrap_err();
+        assert!(
+            wrapper_err.contains("fewer than 2 direct children"),
+            "unexpected err: {}",
+            wrapper_err
+        );
+
+        let z_defects = [
+            f(0, 0),
+            f(2, 0),
+            f(0, 2),
+            f(8, 0),
+            f(10, 0),
+            f(8, 2),
+            f(0, 8),
+            f(2, 8),
+            f(0, 10),
+            f(16, 16),
+        ];
+        let mut z_defect_idx = vec![NONE_U32; n];
+        for (di, &v) in z_defects.iter().enumerate() {
+            z_defect_idx[v as usize] = di as u32;
+        }
+        let mut z_y_2x = vec![0u32; n];
+        z_y_2x[f(16, 16) as usize] = 2;
+        let zc0 = [f(0, 0), f(2, 0), f(0, 2)];
+        let zc1 = [f(8, 0), f(10, 0), f(8, 2)];
+        let zc2 = [f(0, 8), f(2, 8), f(0, 10)];
+        let zero_direct_outer: Vec<(u32, u32, &[u32])> = vec![
+            (3, 2, &zc0),
+            (3, 2, &zc1),
+            (3, 2, &zc2),
+            (NONE_U32, 2, &[]),
+        ];
+        let zd_bytes =
+            build_dual_cert_bytes(w, h, z_defects.len() as u32, 10, &z_y_2x, &zero_direct_outer);
+        let zd_cert = parse_dual_cert_reader(
+            Cursor::new(&zd_bytes),
+            zd_bytes.len() as u64,
+            w,
+            h,
+            &z_defect_idx,
+            z_defects.len(),
+            &sha256_hex(&zd_bytes),
+        )
+        .unwrap();
+        assert_eq!(zd_cert.b_members.len(), 9);
+        assert_eq!(zd_cert.b_member_offsets, vec![0, 3, 6, 9, 9]);
+        assert_eq!(
+            verify_edmonds_dual(w, h, z_defects.len(), z_defect_idx, zd_cert).unwrap(),
+            5
         );
     }
 
