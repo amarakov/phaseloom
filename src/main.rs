@@ -118,7 +118,7 @@ struct SolveArgs {
     cores: Option<usize>,
     #[arg(long, default_value = "inside", help = "Parallel mode: inside or trials")]
     parallel_mode: String,
-    #[arg(long, allow_hyphen_values = true, help = "Known target cut for hit tracking and optional early stop")]
+    #[arg(long, allow_hyphen_values = true, help = "Known target objective (edge cut without fields, or 2*cut - sum(h_i*s_i) with fields) for hit tracking and optional early stop")]
     target: Option<i64>,
     #[arg(long, default_value_t = false, help = "Stop a trial immediately upon reaching target")]
     stop_on_target: bool,
@@ -608,6 +608,15 @@ fn run() -> Result<(), String> {
             } else {
                 report.config.pair_schedule.as_str()
             };
+            let score_label = if report.profile.has_fields {
+                let cut_str = report
+                    .best_edge_cut
+                    .map(|c| c.raw().to_string())
+                    .unwrap_or_else(|| "n/a".to_string());
+                format!("best_obj={} cut={}", report.best_objective.raw(), cut_str)
+            } else {
+                format!("best={}", report.best_edge_cut.map_or(report.best_cut, |c| c.raw()))
+            };
             if let Some(cert) = &report.certification {
                 let hits_str = match &report.hit_statistics {
                     Some(hs) => format!("{}/{}", hs.hits, hs.trials),
@@ -627,7 +636,7 @@ fn run() -> Result<(), String> {
                     sched_label,
                 );
                 println!(
-                    "cert=U:{} direct={} kw={}/{} kw_s={:.4} optimal={} outcome={} gap={:?} cert_s={:.4} ws={} ws_reps={} hits={} best={} ising_E={} mean={:.2} mean_trial_s={:.4} batch_s={:.4}",
+                    "cert=U:{} direct={} kw={}/{} kw_s={:.4} optimal={} outcome={} gap={:?} cert_s={:.4} ws={} ws_reps={} hits={} {} ising_E={} mean={:.2} mean_trial_s={:.4} batch_s={:.4}",
                     cert.upper_bound.unwrap_or(0),
                     cert.certified_direct,
                     cert.kw_windows_run,
@@ -640,7 +649,7 @@ fn run() -> Result<(), String> {
                     cert.warm_start_used,
                     cert.warm_start_replicas,
                     hits_str,
-                    report.best_cut,
+                    score_label,
                     report.best_ising_energy,
                     report.mean_cut,
                     report.mean_trial_wall_s,
@@ -661,10 +670,10 @@ fn run() -> Result<(), String> {
                     sched_label,
                 );
                 println!(
-                    "hits={}/{} best={} ising_E={} mean={:.2} min={} mean_trial_s={:.4} batch_s={:.4} split=dyn:{:.1}%/align:{:.1}%/rgcx:{:.1}%",
+                    "hits={}/{} {} ising_E={} mean={:.2} min={} mean_trial_s={:.4} batch_s={:.4} split=dyn:{:.1}%/align:{:.1}%/rgcx:{:.1}%",
                     report.hits,
                     report.trials,
-                    report.best_cut,
+                    score_label,
                     report.best_ising_energy,
                     report.mean_cut,
                     report.min_cut,
