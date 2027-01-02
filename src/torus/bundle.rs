@@ -221,8 +221,8 @@ fn write_dual_cert_stream<W: Write>(
     }
 
     for b in blossom_duals {
-        let member_count = u32::try_from(b.member_nodes.len())
-            .map_err(|_| "blossom member count exceeds u32".to_string())?;
+        let member_count = u32::try_from(b.direct_member_nodes.len())
+            .map_err(|_| "blossom direct member count exceeds u32".to_string())?;
         let parent_dense = if b.parent.is_none() {
             u32::MAX
         } else {
@@ -233,7 +233,7 @@ fn write_dual_cert_stream<W: Write>(
         cw.write_bytes(&parent_dense.to_le_bytes())?;
         cw.write_bytes(&b.z_2x.to_le_bytes())?;
         cw.write_bytes(&member_count.to_le_bytes())?;
-        for &node in &b.member_nodes {
+        for &node in &b.direct_member_nodes {
             cw.write_bytes(&node.0.to_le_bytes())?;
         }
     }
@@ -304,8 +304,8 @@ pub(super) fn encode_dual_cert_bytes(
             .ok_or_else(|| "dual certificate size overflow".to_string())?;
     }
     for b in blossom_duals {
-        let member_count = u32::try_from(b.member_nodes.len())
-            .map_err(|_| "blossom member count exceeds u32".to_string())?;
+        let member_count = u32::try_from(b.direct_member_nodes.len())
+            .map_err(|_| "blossom direct member count exceeds u32".to_string())?;
         let entry_bytes = (member_count as usize)
             .checked_mul(4)
             .and_then(|m| m.checked_add(12))

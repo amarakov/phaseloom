@@ -132,11 +132,9 @@ pub(super) fn solve_window_packed_into(
 
     let placement = WindowPlacement::from_kw_anchor(w as u32, h as u32, ax as u32, ay as u32);
     let (sol, next_warm) = if let Some(ws) = warm_state {
-        let out = solver
-            .re_solve_window(&ws, placement, &defects, None)
-            .map_err(|e| format!("warpblossom window warm solve failed: {}", e))?;
-        drop(ws);
-        out
+        solver
+            .re_solve_window_owned(ws, placement, &defects, None)
+            .map_err(|e| format!("warpblossom window warm solve failed: {}", e))?
     } else {
         let (sol, ws) = solver
             .solve_with_warm_state(&defects, None)

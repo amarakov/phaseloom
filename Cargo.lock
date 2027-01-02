@@ -480,8 +480,8 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "warpblossom"
-version = "0.4.0"
-source = "git+https://github.com/amarakov/warpblossom.git?rev=5f40d50252df9a44f5e015b786922a06b2aae855#5f40d50252df9a44f5e015b786922a06b2aae855"
+version = "0.5.0"
+source = "git+https://github.com/amarakov/warpblossom.git?rev=3cdc9707891df488451c30c74d13dd0fdaa969e2#3cdc9707891df488451c30c74d13dd0fdaa969e2"
 dependencies = [
  "rayon",
 ]

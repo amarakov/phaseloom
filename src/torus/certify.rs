@@ -868,7 +868,7 @@ impl BitPackedTorus {
                     ay as u32,
                 );
                 let (win_sol, next_warm) = kw_solver
-                    .re_solve_window(&cur_warm, placement, &win_defects, None)
+                    .re_solve_window_owned(cur_warm, placement, &win_defects, None)
                     .map_err(|e| format!("warpblossom kw window {} failed: {}", win_idx, e))?;
                 drop(win_defects);
                 cur_warm = next_warm;

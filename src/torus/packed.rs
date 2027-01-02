@@ -1,7 +1,7 @@
 use warpblossom::{MatchingSolution, NodeId};
 
-pub const DUAL_CERT_MAGIC: &[u8; 8] = b"PLDC0001";
-pub const CERT_BUNDLE_SCHEMA: &str = "phaseloom-torus-cert-v1";
+pub const DUAL_CERT_MAGIC: &[u8; 8] = b"PLDC0002";
+pub const CERT_BUNDLE_SCHEMA: &str = "phaseloom-torus-cert-v2";
 pub const BIT_TORUS_GENERATOR: &str = "chacha8_u64_words_jh_then_jv";
 
 #[derive(Debug, Clone, PartialEq, Eq)]

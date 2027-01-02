@@ -204,7 +204,7 @@ use warpblossom::{BlossomDualEntry, NodeId};
             blossom_id: warpblossom::BlossomId(10),
             z_2x: 2,
             parent: warpblossom::BlossomId(99),
-            member_nodes: vec![NodeId(0), NodeId(1), NodeId(2)],
+            direct_member_nodes: vec![NodeId(0), NodeId(1), NodeId(2)],
         };
         let err_parent = encode_dual_cert_bytes(4, 4, 0, 0, &[0i32; 16], &[bad_blossom]);
         assert!(err_parent.is_err());

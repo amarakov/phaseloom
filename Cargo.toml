@@ -34,7 +34,7 @@ rayon = "1.11.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
-warpblossom = { git = "https://github.com/amarakov/warpblossom.git", rev = "5f40d50252df9a44f5e015b786922a06b2aae855", optional = true }
+warpblossom = { git = "https://github.com/amarakov/warpblossom.git", rev = "3cdc9707891df488451c30c74d13dd0fdaa969e2", optional = true }
 
 [profile.release]
 lto = "thin"
