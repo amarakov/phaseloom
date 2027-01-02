@@ -1,4 +1,6 @@
-use crate::graph::{Adjacency, Graph, VertexColoring, INDEX_MASK_U32, SIGN_BIT_U32};
+use crate::graph::{
+    Adjacency, ColorClassRef, Graph, VertexColoring, INDEX_MASK_U32, SIGN_BIT_U32,
+};
 use rand::distr::{Distribution, Uniform};
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
@@ -65,6 +67,9 @@ enum S1ColorStorage {
     },
     Deg4U32 {
         colors: Vec<(Vec<u32>, Vec<Node4U32>)>,
+    },
+    Deg4Ref {
+        num_colors: usize,
     },
     Deg6U16 {
         colors: Vec<(Vec<u16>, Vec<Node6U16>)>,
@@ -141,20 +146,33 @@ impl S1ColorGraph {
         force_u32: bool,
         force_csr: bool,
         force_i64_fallback: bool,
-        borrow_csr: bool,
+        borrow_graph: bool,
     ) -> Self {
         let n = graph.num_nodes();
         assert_eq!(coloring.graph_id(), graph.graph_id());
         assert_eq!(coloring.num_nodes(), n);
         let storage = match graph.adj() {
             Adjacency::UnitDeg4(adj4) if !force_csr => {
-                if !force_u32 && n <= (u16::MAX as usize) + 1 {
+                assert_eq!(adj4.len(), n);
+                if borrow_graph {
+                    for row in adj4 {
+                        for &entry in row {
+                            assert!(((entry & INDEX_MASK_U32) as usize) < n);
+                        }
+                    }
+                    for c in 0..coloring.num_colors() {
+                        coloring.color_class(c).for_each_usize(|ui| assert!(ui < n));
+                    }
+                    S1ColorStorage::Deg4Ref {
+                        num_colors: coloring.num_colors(),
+                    }
+                } else if !force_u32 && n <= (u16::MAX as usize) + 1 {
                     let mut colors = Vec::with_capacity(coloring.num_colors());
-                    for verts in coloring.colors() {
-                        let mut idxs = Vec::with_capacity(verts.len());
-                        let mut nodes = Vec::with_capacity(verts.len());
-                        for &u in verts {
-                            let ui = u as usize;
+                    for c in 0..coloring.num_colors() {
+                        let cls = coloring.color_class(c);
+                        let mut idxs = Vec::with_capacity(cls.len());
+                        let mut nodes = Vec::with_capacity(cls.len());
+                        cls.for_each_usize(|ui| {
                             assert!(ui < n);
                             let raw = adj4[ui];
                             let mut nbr = [0u16; 4];
@@ -171,17 +189,17 @@ impl S1ColorGraph {
                             }
                             idxs.push(ui as u16);
                             nodes.push(Node4U16 { nbr, sign });
-                        }
+                        });
                         colors.push((idxs, nodes));
                     }
                     S1ColorStorage::Deg4U16 { colors }
                 } else {
                     let mut colors = Vec::with_capacity(coloring.num_colors());
-                    for verts in coloring.colors() {
-                        let mut idxs = Vec::with_capacity(verts.len());
-                        let mut nodes = Vec::with_capacity(verts.len());
-                        for &u in verts {
-                            let ui = u as usize;
+                    for c in 0..coloring.num_colors() {
+                        let cls = coloring.color_class(c);
+                        let mut idxs = Vec::with_capacity(cls.len());
+                        let mut nodes = Vec::with_capacity(cls.len());
+                        cls.for_each_usize(|ui| {
                             assert!(ui < n);
                             let raw = adj4[ui];
                             let mut nbr = [0u32; 4];
@@ -196,9 +214,9 @@ impl S1ColorGraph {
                                     0x0000
                                 };
                             }
-                            idxs.push(u);
+                            idxs.push(ui as u32);
                             nodes.push(Node4U32 { nbr, sign });
-                        }
+                        });
                         colors.push((idxs, nodes));
                     }
                     S1ColorStorage::Deg4U32 { colors }
@@ -218,22 +236,20 @@ impl S1ColorGraph {
                     }
                     offsets.push(nbr_idx.len() as u32);
                 }
-                for verts in coloring.colors() {
-                    for &u in verts {
-                        assert!((u as usize) < n);
-                    }
+                for c in 0..coloring.num_colors() {
+                    coloring.color_class(c).for_each_usize(|ui| assert!(ui < n));
                 }
                 if !force_i64_fallback {
                     let nbr_w_i8: Vec<i8> = nbr_w.iter().map(|&w| w as i8).collect();
                     S1ColorStorage::CsrI8 {
-                        colors: coloring.colors().to_vec(),
+                        colors: coloring.colors_to_vec(),
                         offsets,
                         nbr_idx,
                         nbr_w: nbr_w_i8,
                     }
                 } else {
                     S1ColorStorage::CsrFieldI32 {
-                        colors: coloring.colors().to_vec(),
+                        colors: coloring.colors_to_vec(),
                         offsets,
                         nbr_idx,
                         nbr_w,
@@ -255,10 +271,8 @@ impl S1ColorGraph {
                 for &v in nbr_idx {
                     assert!((v as usize) < n);
                 }
-                for verts in coloring.colors() {
-                    for &u in verts {
-                        assert!((u as usize) < n);
-                    }
+                for c in 0..coloring.num_colors() {
+                    coloring.color_class(c).for_each_usize(|ui| assert!(ui < n));
                 }
                 if !force_csr
                     && !force_i64_fallback
@@ -270,11 +284,11 @@ impl S1ColorGraph {
                     let uniform_deg6 = graph.min_degree() == 6 && graph.max_degree() == 6;
                     if !force_u32 && n <= (u16::MAX as usize) + 1 {
                         let mut colors = Vec::with_capacity(coloring.num_colors());
-                        for verts in coloring.colors() {
-                            let mut idxs = Vec::with_capacity(verts.len());
-                            let mut nodes = Vec::with_capacity(verts.len());
-                            for &u in verts {
-                                let ui = u as usize;
+                        for c in 0..coloring.num_colors() {
+                            let cls = coloring.color_class(c);
+                            let mut idxs = Vec::with_capacity(cls.len());
+                            let mut nodes = Vec::with_capacity(cls.len());
+                            cls.for_each_usize(|ui| {
                                 let lo = offsets[ui] as usize;
                                 let hi = offsets[ui + 1] as usize;
                                 let deg = hi - lo;
@@ -294,7 +308,7 @@ impl S1ColorGraph {
                                     _pad: [0u16; 2],
                                     sign,
                                 });
-                            }
+                            });
                             colors.push((idxs, nodes));
                         }
                         S1ColorStorage::Deg6U16 {
@@ -303,16 +317,16 @@ impl S1ColorGraph {
                         }
                     } else {
                         let mut colors = Vec::with_capacity(coloring.num_colors());
-                        for verts in coloring.colors() {
-                            let mut idxs = Vec::with_capacity(verts.len());
-                            let mut nodes = Vec::with_capacity(verts.len());
-                            for &u in verts {
-                                let ui = u as usize;
+                        for c in 0..coloring.num_colors() {
+                            let cls = coloring.color_class(c);
+                            let mut idxs = Vec::with_capacity(cls.len());
+                            let mut nodes = Vec::with_capacity(cls.len());
+                            cls.for_each_usize(|ui| {
                                 let lo = offsets[ui] as usize;
                                 let hi = offsets[ui + 1] as usize;
                                 let deg = hi - lo;
                                 assert!(deg <= 6);
-                                let mut nbr = [u; 6];
+                                let mut nbr = [ui as u32; 6];
                                 let mut sign = [0u16; 8];
                                 for k in 0..deg {
                                     nbr[k] = nbr_idx[lo + k];
@@ -320,9 +334,9 @@ impl S1ColorGraph {
                                 }
                                 sign[6] = (deg as u16).wrapping_neg();
                                 sign[7] = deg as u16;
-                                idxs.push(u);
+                                idxs.push(ui as u32);
                                 nodes.push(Node6U32 { nbr, sign });
-                            }
+                            });
                             colors.push((idxs, nodes));
                         }
                         S1ColorStorage::Deg6U32 {
@@ -332,14 +346,14 @@ impl S1ColorGraph {
                     }
                 } else if !force_i64_fallback && !graph.has_fields() && graph.weights_fit_i8() {
                     let nbr_w_i8: Vec<i8> = nbr_w.iter().map(|&w| w as i8).collect();
-                    if borrow_csr {
+                    if borrow_graph {
                         S1ColorStorage::CsrI8Ref {
                             num_colors: coloring.num_colors(),
                             nbr_w: nbr_w_i8,
                         }
                     } else {
                         S1ColorStorage::CsrI8 {
-                            colors: coloring.colors().to_vec(),
+                            colors: coloring.colors_to_vec(),
                             offsets: offsets.clone(),
                             nbr_idx: nbr_idx.clone(),
                             nbr_w: nbr_w_i8,
@@ -373,7 +387,7 @@ impl S1ColorGraph {
                     let force_fits_i32 =
                         !force_i64_fallback && max_abs_force <= u128::from(i32::MAX as u32);
                     let max_abs_force_u64 = max_abs_force.min(u128::from(u64::MAX)) as u64;
-                    if borrow_csr {
+                    if borrow_graph {
                         S1ColorStorage::CsrFieldI32Ref {
                             num_colors: coloring.num_colors(),
                             num_half_edges: nbr_idx.len(),
@@ -385,7 +399,7 @@ impl S1ColorGraph {
                         }
                     } else {
                         S1ColorStorage::CsrFieldI32 {
-                            colors: coloring.colors().to_vec(),
+                            colors: coloring.colors_to_vec(),
                             offsets: offsets.clone(),
                             nbr_idx: nbr_idx.clone(),
                             nbr_w: nbr_w.clone(),
@@ -446,6 +460,16 @@ impl S1ColorGraph {
     }
 
     #[inline]
+    pub fn is_borrowed(&self) -> bool {
+        matches!(
+            self.storage,
+            S1ColorStorage::Deg4Ref { .. }
+                | S1ColorStorage::CsrI8Ref { .. }
+                | S1ColorStorage::CsrFieldI32Ref { .. }
+        )
+    }
+
+    #[inline]
     pub fn is_borrowed_csr(&self) -> bool {
         matches!(
             self.storage,
@@ -469,6 +493,7 @@ impl S1ColorGraph {
                         + n.len() * std::mem::size_of::<Node4U32>()
                 })
                 .sum(),
+            S1ColorStorage::Deg4Ref { .. } => 0,
             S1ColorStorage::Deg6U16 { colors, .. } => colors
                 .iter()
                 .map(|(i, n)| {
@@ -518,6 +543,7 @@ impl S1ColorGraph {
         match &self.storage {
             S1ColorStorage::Deg4U16 { colors } => colors.len(),
             S1ColorStorage::Deg4U32 { colors } => colors.len(),
+            S1ColorStorage::Deg4Ref { num_colors } => *num_colors,
             S1ColorStorage::Deg6U16 { colors, .. } => colors.len(),
             S1ColorStorage::Deg6U32 { colors, .. } => colors.len(),
             S1ColorStorage::CsrI8 { colors, .. } => colors.len(),
@@ -526,6 +552,24 @@ impl S1ColorGraph {
             S1ColorStorage::CsrFieldI32Ref { num_colors, .. } => *num_colors,
         }
     }
+}
+
+macro_rules! for_class_idx {
+    ($cls:expr, $i:ident, $body:block) => {
+        match $cls {
+            ColorClassRef::Range { start, len } => {
+                let s = start as usize;
+                let e = s + len as usize;
+                for $i in s..e $body
+            }
+            ColorClassRef::Slice(verts) => {
+                for &u in verts {
+                    let $i = u as usize;
+                    $body
+                }
+            }
+        }
+    };
 }
 
 #[inline(always)]
@@ -672,6 +716,133 @@ fn color_step_deg4_u32_w8(
                 }
             }
             phases[i].0 = out;
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn deg4_ref_step_node_w8(
+    base: *mut u16,
+    ui: usize,
+    row: &[u32; 4],
+    v_neg2step: std::arch::aarch64::uint16x8_t,
+    v_neg4step: std::arch::aarch64::uint16x8_t,
+) {
+    use std::arch::aarch64::*;
+    let pi_ptr = base.add(ui * 8);
+    let pi = vld1q_u16(pi_ptr);
+    let raw_v = vld1q_u32(row.as_ptr());
+    let signs = vmovn_u32(vreinterpretq_u32_s32(vshrq_n_s32::<31>(
+        vreinterpretq_s32_u32(raw_v),
+    )));
+
+    let p0 = vld1q_u16(base.add(((row[0] & INDEX_MASK_U32) as usize) * 8));
+    let p1 = vld1q_u16(base.add(((row[1] & INDEX_MASK_U32) as usize) * 8));
+    let p2 = vld1q_u16(base.add(((row[2] & INDEX_MASK_U32) as usize) * 8));
+    let p3 = vld1q_u16(base.add(((row[3] & INDEX_MASK_U32) as usize) * 8));
+
+    let m0 = veorq_u16(
+        vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(p0, pi))),
+        vdupq_lane_u16::<0>(signs),
+    );
+    let m1 = veorq_u16(
+        vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(p1, pi))),
+        vdupq_lane_u16::<1>(signs),
+    );
+    let m2 = veorq_u16(
+        vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(p2, pi))),
+        vdupq_lane_u16::<2>(signs),
+    );
+    let m3 = veorq_u16(
+        vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(p3, pi))),
+        vdupq_lane_u16::<3>(signs),
+    );
+
+    let c = vaddq_u16(vaddq_u16(m0, m1), vaddq_u16(m2, m3));
+    let net_delta = vmlaq_u16(v_neg4step, c, v_neg2step);
+    vst1q_u16(pi_ptr, vaddq_u16(pi, net_delta));
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+#[inline(always)]
+fn deg4_ref_step_node_w8_scalar(
+    phases: &mut [Lane8],
+    ui: usize,
+    row: &[u32; 4],
+    pos_delta: u16,
+    neg_delta: u16,
+) {
+    let pi = phases[ui].0;
+    let mut out = pi;
+    for &entry in row {
+        let pj = phases[(entry & INDEX_MASK_U32) as usize].0;
+        let neg_w = (entry & SIGN_BIT_U32) != 0;
+        for lane in 0..8 {
+            let diff = pj[lane].wrapping_sub(pi[lane]);
+            let take_pos = ((diff as i16) < 0) ^ neg_w;
+            out[lane] = out[lane].wrapping_add(if take_pos { pos_delta } else { neg_delta });
+        }
+    }
+    phases[ui].0 = out;
+}
+
+#[inline(always)]
+fn color_step_deg4_ref_w8(
+    phases: &mut [Lane8],
+    class: ColorClassRef<'_>,
+    adj4: &[[u32; 4]],
+    pos_delta: u16,
+) {
+    assert_eq!(adj4.len(), phases.len());
+    #[cfg(target_arch = "aarch64")]
+    {
+        #[cfg(debug_assertions)]
+        class.for_each_usize(|ui| {
+            debug_assert!(ui < phases.len());
+            debug_assert!(adj4[ui]
+                .iter()
+                .all(|&e| ((e & INDEX_MASK_U32) as usize) < phases.len()));
+        });
+        unsafe {
+            use std::arch::aarch64::*;
+            let v_neg2step = vdupq_n_u16(pos_delta.wrapping_neg().wrapping_shl(1));
+            let v_neg4step = vdupq_n_u16(pos_delta.wrapping_neg().wrapping_shl(2));
+            let base = phases.as_mut_ptr() as *mut u16;
+            match class {
+                ColorClassRef::Range { start, len } => {
+                    let s = start as usize;
+                    let e = s + len as usize;
+                    for (off, row) in adj4[s..e].iter().enumerate() {
+                        deg4_ref_step_node_w8(base, s + off, row, v_neg2step, v_neg4step);
+                    }
+                }
+                ColorClassRef::Slice(verts) => {
+                    for &u in verts {
+                        let ui = u as usize;
+                        deg4_ref_step_node_w8(base, ui, &adj4[ui], v_neg2step, v_neg4step);
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let neg_delta = pos_delta.wrapping_neg();
+        match class {
+            ColorClassRef::Range { start, len } => {
+                let s = start as usize;
+                let e = s + len as usize;
+                for (off, row) in adj4[s..e].iter().enumerate() {
+                    deg4_ref_step_node_w8_scalar(phases, s + off, row, pos_delta, neg_delta);
+                }
+            }
+            ColorClassRef::Slice(verts) => {
+                for &u in verts {
+                    let ui = u as usize;
+                    deg4_ref_step_node_w8_scalar(phases, ui, &adj4[ui], pos_delta, neg_delta);
+                }
+            }
         }
     }
 }
@@ -957,7 +1128,7 @@ fn color_step_deg6_u32_w8(
 #[inline(always)]
 fn color_step_csr_w8(
     phases: &mut [Lane8],
-    indices: &[u32],
+    indices: ColorClassRef<'_>,
     offsets: &[u32],
     nbr_idx: &[u32],
     nbr_w: &[i8],
@@ -967,14 +1138,14 @@ fn color_step_csr_w8(
     assert_eq!(nbr_idx.len(), nbr_w.len());
     #[cfg(target_arch = "aarch64")]
     {
-        debug_assert!(indices.iter().all(|&i| (i as usize) < phases.len()));
+        #[cfg(debug_assertions)]
+        indices.for_each_usize(|i| debug_assert!(i < phases.len()));
         debug_assert!(nbr_idx.iter().all(|&j| (j as usize) < phases.len()));
         unsafe {
             use std::arch::aarch64::*;
             let v_step = vdupq_n_u16(step_u16);
             let base = phases.as_mut_ptr() as *mut u16;
-            for &idx_u32 in indices {
-                let i = idx_u32 as usize;
+            for_class_idx!(indices, i, {
                 let pi_ptr = base.add(i * 8);
                 let pi = vld1q_u16(pi_ptr);
                 let mut acc = vdupq_n_u16(0);
@@ -992,13 +1163,12 @@ fn color_step_csr_w8(
                 let force = vsubq_u16(vshlq_n_u16::<1>(acc), vdupq_n_u16(w_sum));
                 let net = vmulq_u16(force, v_step);
                 vst1q_u16(pi_ptr, vaddq_u16(pi, net));
-            }
+            });
         }
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
-        for &idx_u32 in indices {
-            let i = idx_u32 as usize;
+        for_class_idx!(indices, i, {
             let pi = phases[i].0;
             let mut acc = [0u16; 8];
             let mut w_sum = 0u16;
@@ -1021,7 +1191,7 @@ fn color_step_csr_w8(
                 out[lane] = out[lane].wrapping_add(force.wrapping_mul(step_u16));
             }
             phases[i].0 = out;
-        }
+        });
     }
 }
 
@@ -1058,7 +1228,7 @@ unsafe fn scale_i32x4_pair_f64_to_u16x8(
 #[allow(clippy::too_many_arguments)]
 fn color_step_csr_field_i32_w8(
     phases: &mut [Lane8],
-    indices: &[u32],
+    indices: ColorClassRef<'_>,
     offsets: &[u32],
     nbr_idx: &[u32],
     nbr_w: &[i32],
@@ -1081,7 +1251,8 @@ fn color_step_csr_field_i32_w8(
                 || (step_f64.is_finite()
                     && (max_abs_force as f64) * step_f64.abs() < ((1i64 << 62) as f64)));
         if can_use_neon_i32 {
-            debug_assert!(indices.iter().all(|&i| (i as usize) < phases.len()));
+            #[cfg(debug_assertions)]
+            indices.for_each_usize(|i| debug_assert!(i < phases.len()));
             debug_assert!(nbr_idx.iter().all(|&j| (j as usize) < phases.len()));
             let use_i16_widen = weights_fit_i16 && max_abs_force <= (i32::MAX as u64) / 2;
             unsafe {
@@ -1090,8 +1261,7 @@ fn color_step_csr_field_i32_w8(
                 let v_zero_u16 = vdupq_n_u16(0);
                 if use_exact_u16 {
                     let v_step_u16 = vdupq_n_u16(step_u16);
-                    for &idx_u32 in indices {
-                        let i = idx_u32 as usize;
+                    for_class_idx!(indices, i, {
                         let pi_ptr = base.add(i * 8);
                         let pi = vld1q_u16(pi_ptr);
                         let mut acc = vdupq_n_u16(0);
@@ -1119,11 +1289,10 @@ fn color_step_csr_field_i32_w8(
                         let force = vsubq_u16(vshlq_n_u16::<1>(acc), vdupq_n_u16(w_sum));
                         let delta = vmulq_u16(force, v_step_u16);
                         vst1q_u16(pi_ptr, vaddq_u16(pi, delta));
-                    }
+                    });
                 } else if use_i16_widen {
                     let v_step_f64 = vdupq_n_f64(step_f64);
-                    for &idx_u32 in indices {
-                        let i = idx_u32 as usize;
+                    for_class_idx!(indices, i, {
                         let pi_ptr = base.add(i * 8);
                         let pi = vld1q_u16(pi_ptr);
                         let mut f0 = vdupq_n_s32(0);
@@ -1162,11 +1331,10 @@ fn color_step_csr_field_i32_w8(
                         }
                         let delta = scale_i32x4_pair_f64_to_u16x8(f0, f1, v_step_f64);
                         vst1q_u16(pi_ptr, vaddq_u16(pi, delta));
-                    }
+                    });
                 } else {
                     let v_step_f64 = vdupq_n_f64(step_f64);
-                    for &idx_u32 in indices {
-                        let i = idx_u32 as usize;
+                    for_class_idx!(indices, i, {
                         let pi_ptr = base.add(i * 8);
                         let pi = vld1q_u16(pi_ptr);
                         let mut f0 = vdupq_n_s32(0);
@@ -1203,7 +1371,7 @@ fn color_step_csr_field_i32_w8(
                         }
                         let delta = scale_i32x4_pair_f64_to_u16x8(f0, f1, v_step_f64);
                         vst1q_u16(pi_ptr, vaddq_u16(pi, delta));
-                    }
+                    });
                 }
             }
             return;
@@ -1215,8 +1383,7 @@ fn color_step_csr_field_i32_w8(
     }
 
     let step_i64 = step_u16 as i64;
-    for &idx_u32 in indices {
-        let i = idx_u32 as usize;
+    for_class_idx!(indices, i, {
         let pi = phases[i].0;
         let mut force = [0i64; 8];
         let lo = offsets[i] as usize;
@@ -1252,7 +1419,7 @@ fn color_step_csr_field_i32_w8(
             }
         }
         phases[i].0 = out;
-    }
+    });
 }
 
 #[inline(always)]
@@ -1475,6 +1642,171 @@ fn color_step_deg4_u32_w16(
                 }
             }
             phases[i].0 = out;
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn deg4_ref_step_node_w16(
+    base: *mut u16,
+    ui: usize,
+    row: &[u32; 4],
+    v_neg2step: std::arch::aarch64::uint16x8_t,
+    v_neg4step: std::arch::aarch64::uint16x8_t,
+) {
+    use std::arch::aarch64::*;
+    let pi_ptr = base.add(ui * 16);
+    let pi_lo = vld1q_u16(pi_ptr);
+    let pi_hi = vld1q_u16(pi_ptr.add(8));
+    let raw_v = vld1q_u32(row.as_ptr());
+    let signs = vmovn_u32(vreinterpretq_u32_s32(vshrq_n_s32::<31>(
+        vreinterpretq_s32_u32(raw_v),
+    )));
+
+    let s0 = vdupq_lane_u16::<0>(signs);
+    let s1 = vdupq_lane_u16::<1>(signs);
+    let s2 = vdupq_lane_u16::<2>(signs);
+    let s3 = vdupq_lane_u16::<3>(signs);
+
+    let n0 = base.add(((row[0] & INDEX_MASK_U32) as usize) * 16);
+    let n1 = base.add(((row[1] & INDEX_MASK_U32) as usize) * 16);
+    let n2 = base.add(((row[2] & INDEX_MASK_U32) as usize) * 16);
+    let n3 = base.add(((row[3] & INDEX_MASK_U32) as usize) * 16);
+
+    let m0_lo = veorq_u16(
+        vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(vld1q_u16(n0), pi_lo))),
+        s0,
+    );
+    let m1_lo = veorq_u16(
+        vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(vld1q_u16(n1), pi_lo))),
+        s1,
+    );
+    let m2_lo = veorq_u16(
+        vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(vld1q_u16(n2), pi_lo))),
+        s2,
+    );
+    let m3_lo = veorq_u16(
+        vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(vld1q_u16(n3), pi_lo))),
+        s3,
+    );
+
+    let m0_hi = veorq_u16(
+        vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(
+            vld1q_u16(n0.add(8)),
+            pi_hi,
+        ))),
+        s0,
+    );
+    let m1_hi = veorq_u16(
+        vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(
+            vld1q_u16(n1.add(8)),
+            pi_hi,
+        ))),
+        s1,
+    );
+    let m2_hi = veorq_u16(
+        vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(
+            vld1q_u16(n2.add(8)),
+            pi_hi,
+        ))),
+        s2,
+    );
+    let m3_hi = veorq_u16(
+        vcltzq_s16(vreinterpretq_s16_u16(vsubq_u16(
+            vld1q_u16(n3.add(8)),
+            pi_hi,
+        ))),
+        s3,
+    );
+
+    let c_lo = vaddq_u16(vaddq_u16(m0_lo, m1_lo), vaddq_u16(m2_lo, m3_lo));
+    let c_hi = vaddq_u16(vaddq_u16(m0_hi, m1_hi), vaddq_u16(m2_hi, m3_hi));
+    let net_lo = vmlaq_u16(v_neg4step, c_lo, v_neg2step);
+    let net_hi = vmlaq_u16(v_neg4step, c_hi, v_neg2step);
+    vst1q_u16(pi_ptr, vaddq_u16(pi_lo, net_lo));
+    vst1q_u16(pi_ptr.add(8), vaddq_u16(pi_hi, net_hi));
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+#[inline(always)]
+fn deg4_ref_step_node_w16_scalar(
+    phases: &mut [Lane16],
+    ui: usize,
+    row: &[u32; 4],
+    pos_delta: u16,
+    neg_delta: u16,
+) {
+    let pi = phases[ui].0;
+    let mut out = pi;
+    for &entry in row {
+        let pj = phases[(entry & INDEX_MASK_U32) as usize].0;
+        let neg_w = (entry & SIGN_BIT_U32) != 0;
+        for lane in 0..16 {
+            let diff = pj[lane].wrapping_sub(pi[lane]);
+            let take_pos = ((diff as i16) < 0) ^ neg_w;
+            out[lane] = out[lane].wrapping_add(if take_pos { pos_delta } else { neg_delta });
+        }
+    }
+    phases[ui].0 = out;
+}
+
+#[inline(always)]
+fn color_step_deg4_ref_w16(
+    phases: &mut [Lane16],
+    class: ColorClassRef<'_>,
+    adj4: &[[u32; 4]],
+    pos_delta: u16,
+) {
+    assert_eq!(adj4.len(), phases.len());
+    #[cfg(target_arch = "aarch64")]
+    {
+        #[cfg(debug_assertions)]
+        class.for_each_usize(|ui| {
+            debug_assert!(ui < phases.len());
+            debug_assert!(adj4[ui]
+                .iter()
+                .all(|&e| ((e & INDEX_MASK_U32) as usize) < phases.len()));
+        });
+        unsafe {
+            use std::arch::aarch64::*;
+            let v_neg2step = vdupq_n_u16(pos_delta.wrapping_neg().wrapping_shl(1));
+            let v_neg4step = vdupq_n_u16(pos_delta.wrapping_neg().wrapping_shl(2));
+            let base = phases.as_mut_ptr() as *mut u16;
+            match class {
+                ColorClassRef::Range { start, len } => {
+                    let s = start as usize;
+                    let e = s + len as usize;
+                    for (off, row) in adj4[s..e].iter().enumerate() {
+                        deg4_ref_step_node_w16(base, s + off, row, v_neg2step, v_neg4step);
+                    }
+                }
+                ColorClassRef::Slice(verts) => {
+                    for &u in verts {
+                        let ui = u as usize;
+                        deg4_ref_step_node_w16(base, ui, &adj4[ui], v_neg2step, v_neg4step);
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let neg_delta = pos_delta.wrapping_neg();
+        match class {
+            ColorClassRef::Range { start, len } => {
+                let s = start as usize;
+                let e = s + len as usize;
+                for (off, row) in adj4[s..e].iter().enumerate() {
+                    deg4_ref_step_node_w16_scalar(phases, s + off, row, pos_delta, neg_delta);
+                }
+            }
+            ColorClassRef::Slice(verts) => {
+                for &u in verts {
+                    let ui = u as usize;
+                    deg4_ref_step_node_w16_scalar(phases, ui, &adj4[ui], pos_delta, neg_delta);
+                }
+            }
         }
     }
 }
@@ -1988,7 +2320,7 @@ fn color_step_deg6_u32_w16(
 #[inline(always)]
 fn color_step_csr_w16(
     phases: &mut [Lane16],
-    indices: &[u32],
+    indices: ColorClassRef<'_>,
     offsets: &[u32],
     nbr_idx: &[u32],
     nbr_w: &[i8],
@@ -1998,14 +2330,14 @@ fn color_step_csr_w16(
     assert_eq!(nbr_idx.len(), nbr_w.len());
     #[cfg(target_arch = "aarch64")]
     {
-        debug_assert!(indices.iter().all(|&i| (i as usize) < phases.len()));
+        #[cfg(debug_assertions)]
+        indices.for_each_usize(|i| debug_assert!(i < phases.len()));
         debug_assert!(nbr_idx.iter().all(|&j| (j as usize) < phases.len()));
         unsafe {
             use std::arch::aarch64::*;
             let v_step = vdupq_n_u16(step_u16);
             let base = phases.as_mut_ptr() as *mut u16;
-            for &idx_u32 in indices {
-                let i = idx_u32 as usize;
+            for_class_idx!(indices, i, {
                 let pi_ptr = base.add(i * 16);
                 let pi_lo = vld1q_u16(pi_ptr);
                 let pi_hi = vld1q_u16(pi_ptr.add(8));
@@ -2032,13 +2364,12 @@ fn color_step_csr_w16(
                 let net_hi = vmulq_u16(vsubq_u16(vshlq_n_u16::<1>(acc_hi), v_wsum), v_step);
                 vst1q_u16(pi_ptr, vaddq_u16(pi_lo, net_lo));
                 vst1q_u16(pi_ptr.add(8), vaddq_u16(pi_hi, net_hi));
-            }
+            });
         }
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
-        for &idx_u32 in indices {
-            let i = idx_u32 as usize;
+        for_class_idx!(indices, i, {
             let pi = phases[i].0;
             let mut acc = [0u16; 16];
             let mut w_sum = 0u16;
@@ -2061,7 +2392,7 @@ fn color_step_csr_w16(
                 out[lane] = out[lane].wrapping_add(force.wrapping_mul(step_u16));
             }
             phases[i].0 = out;
-        }
+        });
     }
 }
 
@@ -2069,7 +2400,7 @@ fn color_step_csr_w16(
 #[allow(clippy::too_many_arguments)]
 fn color_step_csr_field_i32_w16(
     phases: &mut [Lane16],
-    indices: &[u32],
+    indices: ColorClassRef<'_>,
     offsets: &[u32],
     nbr_idx: &[u32],
     nbr_w: &[i32],
@@ -2092,7 +2423,8 @@ fn color_step_csr_field_i32_w16(
                 || (step_f64.is_finite()
                     && (max_abs_force as f64) * step_f64.abs() < ((1i64 << 62) as f64)));
         if can_use_neon_i32 {
-            debug_assert!(indices.iter().all(|&i| (i as usize) < phases.len()));
+            #[cfg(debug_assertions)]
+            indices.for_each_usize(|i| debug_assert!(i < phases.len()));
             debug_assert!(nbr_idx.iter().all(|&j| (j as usize) < phases.len()));
             let use_i16_widen = weights_fit_i16 && max_abs_force <= (i32::MAX as u64) / 2;
             unsafe {
@@ -2101,8 +2433,7 @@ fn color_step_csr_field_i32_w16(
                 let v_zero_u16 = vdupq_n_u16(0);
                 if use_exact_u16 {
                     let v_step_u16 = vdupq_n_u16(step_u16);
-                    for &idx_u32 in indices {
-                        let i = idx_u32 as usize;
+                    for_class_idx!(indices, i, {
                         let pi_ptr = base.add(i * 16);
                         let pi_lo = vld1q_u16(pi_ptr);
                         let pi_hi = vld1q_u16(pi_ptr.add(8));
@@ -2149,11 +2480,10 @@ fn color_step_csr_field_i32_w16(
                             vmulq_u16(vsubq_u16(vshlq_n_u16::<1>(acc_hi), v_wsum), v_step_u16);
                         vst1q_u16(pi_ptr, vaddq_u16(pi_lo, d_lo));
                         vst1q_u16(pi_ptr.add(8), vaddq_u16(pi_hi, d_hi));
-                    }
+                    });
                 } else if use_i16_widen {
                     let v_step_f64 = vdupq_n_f64(step_f64);
-                    for &idx_u32 in indices {
-                        let i = idx_u32 as usize;
+                    for_class_idx!(indices, i, {
                         let pi_ptr = base.add(i * 16);
                         let pi_lo = vld1q_u16(pi_ptr);
                         let pi_hi = vld1q_u16(pi_ptr.add(8));
@@ -2219,11 +2549,10 @@ fn color_step_csr_field_i32_w16(
                         let d_hi = scale_i32x4_pair_f64_to_u16x8(f2, f3, v_step_f64);
                         vst1q_u16(pi_ptr, vaddq_u16(pi_lo, d_lo));
                         vst1q_u16(pi_ptr.add(8), vaddq_u16(pi_hi, d_hi));
-                    }
+                    });
                 } else {
                     let v_step_f64 = vdupq_n_f64(step_f64);
-                    for &idx_u32 in indices {
-                        let i = idx_u32 as usize;
+                    for_class_idx!(indices, i, {
                         let pi_ptr = base.add(i * 16);
                         let pi_lo = vld1q_u16(pi_ptr);
                         let pi_hi = vld1q_u16(pi_ptr.add(8));
@@ -2285,7 +2614,7 @@ fn color_step_csr_field_i32_w16(
                         let d_hi = scale_i32x4_pair_f64_to_u16x8(f2, f3, v_step_f64);
                         vst1q_u16(pi_ptr, vaddq_u16(pi_lo, d_lo));
                         vst1q_u16(pi_ptr.add(8), vaddq_u16(pi_hi, d_hi));
-                    }
+                    });
                 }
             }
             return;
@@ -2297,8 +2626,7 @@ fn color_step_csr_field_i32_w16(
     }
 
     let step_i64 = step_u16 as i64;
-    for &idx_u32 in indices {
-        let i = idx_u32 as usize;
+    for_class_idx!(indices, i, {
         let pi = phases[i].0;
         let mut force = [0i64; 16];
         let lo = offsets[i] as usize;
@@ -2334,7 +2662,7 @@ fn color_step_csr_field_i32_w16(
             }
         }
         phases[i].0 = out;
-    }
+    });
 }
 
 pub struct S1StateW8 {
@@ -2414,6 +2742,32 @@ impl S1StateW8 {
                     }
                 }
             }
+            S1ColorStorage::Deg4Ref { num_colors } => {
+                let (ext_graph, ext_coloring) =
+                    ext.expect("borrowed S1ColorGraph requires step_sweeps_with_graph");
+                assert_eq!(ext_coloring.graph_id(), ext_graph.graph_id());
+                let n = graph.num_nodes;
+                assert_eq!(ext_graph.num_nodes(), n);
+                assert_eq!(ext_coloring.num_nodes(), n);
+                assert_eq!(ext_coloring.num_colors(), *num_colors);
+                if step_u16 == 0 {
+                    return;
+                }
+                let Adjacency::UnitDeg4(adj4) = ext_graph.adj() else {
+                    panic!("borrowed S1 Deg4Ref requires Adjacency::UnitDeg4");
+                };
+                assert_eq!(adj4.len(), n);
+                for _ in 0..num_sweeps {
+                    for c in 0..ext_coloring.num_colors() {
+                        color_step_deg4_ref_w8(
+                            &mut self.phases,
+                            ext_coloring.color_class(c),
+                            adj4,
+                            step_u16,
+                        );
+                    }
+                }
+            }
             S1ColorStorage::Deg6U16 {
                 colors,
                 uniform_deg6,
@@ -2465,7 +2819,7 @@ impl S1StateW8 {
                     for idxs in colors {
                         color_step_csr_w8(
                             &mut self.phases,
-                            idxs,
+                            ColorClassRef::Slice(idxs),
                             offsets,
                             nbr_idx,
                             nbr_w,
@@ -2474,13 +2828,14 @@ impl S1StateW8 {
                     }
                 }
             }
-            S1ColorStorage::CsrI8Ref { nbr_w, .. } => {
+            S1ColorStorage::CsrI8Ref { num_colors, nbr_w } => {
                 let (ext_graph, ext_coloring) =
                     ext.expect("borrowed S1ColorGraph requires step_sweeps_with_graph");
                 assert_eq!(ext_coloring.graph_id(), ext_graph.graph_id());
                 let n = graph.num_nodes;
                 assert_eq!(ext_graph.num_nodes(), n);
                 assert_eq!(ext_coloring.num_nodes(), n);
+                assert_eq!(ext_coloring.num_colors(), *num_colors);
                 if step_u16 == 0 {
                     return;
                 }
@@ -2494,10 +2849,10 @@ impl S1StateW8 {
                 assert_eq!(nbr_idx.len(), nbr_w.len());
                 assert_eq!(offsets[n] as usize, nbr_idx.len());
                 for _ in 0..num_sweeps {
-                    for idxs in ext_coloring.colors() {
+                    for c in 0..ext_coloring.num_colors() {
                         color_step_csr_w8(
                             &mut self.phases,
-                            idxs,
+                            ext_coloring.color_class(c),
                             offsets,
                             nbr_idx,
                             nbr_w,
@@ -2522,7 +2877,7 @@ impl S1StateW8 {
                     for idxs in colors {
                         color_step_csr_field_i32_w8(
                             &mut self.phases,
-                            idxs,
+                            ColorClassRef::Slice(idxs),
                             offsets,
                             nbr_idx,
                             nbr_w,
@@ -2538,13 +2893,13 @@ impl S1StateW8 {
                 }
             }
             S1ColorStorage::CsrFieldI32Ref {
+                num_colors,
                 num_half_edges,
                 has_fields,
                 small_coeffs,
                 weights_fit_i16,
                 force_fits_i32,
                 max_abs_force,
-                ..
             } => {
                 let (ext_graph, ext_coloring) =
                     ext.expect("borrowed S1ColorGraph requires step_sweeps_with_graph");
@@ -2552,6 +2907,7 @@ impl S1StateW8 {
                 let n = graph.num_nodes;
                 assert_eq!(ext_graph.num_nodes(), n);
                 assert_eq!(ext_coloring.num_nodes(), n);
+                assert_eq!(ext_coloring.num_colors(), *num_colors);
                 let Adjacency::Csr {
                     offsets,
                     nbr_idx,
@@ -2569,10 +2925,10 @@ impl S1StateW8 {
                 assert!(fields.is_empty() || fields.len() == n);
                 let use_exact_u16 = *small_coeffs && step_u16 > 0;
                 for _ in 0..num_sweeps {
-                    for idxs in ext_coloring.colors() {
+                    for c in 0..ext_coloring.num_colors() {
                         color_step_csr_field_i32_w8(
                             &mut self.phases,
-                            idxs,
+                            ext_coloring.color_class(c),
                             offsets,
                             nbr_idx,
                             nbr_w,
@@ -2886,6 +3242,32 @@ impl S1StateW16 {
                     }
                 }
             }
+            S1ColorStorage::Deg4Ref { num_colors } => {
+                let (ext_graph, ext_coloring) =
+                    ext.expect("borrowed S1ColorGraph requires step_sweeps_with_graph");
+                assert_eq!(ext_coloring.graph_id(), ext_graph.graph_id());
+                let n = graph.num_nodes;
+                assert_eq!(ext_graph.num_nodes(), n);
+                assert_eq!(ext_coloring.num_nodes(), n);
+                assert_eq!(ext_coloring.num_colors(), *num_colors);
+                if step_u16 == 0 {
+                    return;
+                }
+                let Adjacency::UnitDeg4(adj4) = ext_graph.adj() else {
+                    panic!("borrowed S1 Deg4Ref requires Adjacency::UnitDeg4");
+                };
+                assert_eq!(adj4.len(), n);
+                for _ in 0..num_sweeps {
+                    for c in 0..ext_coloring.num_colors() {
+                        color_step_deg4_ref_w16(
+                            &mut self.phases,
+                            ext_coloring.color_class(c),
+                            adj4,
+                            step_u16,
+                        );
+                    }
+                }
+            }
             S1ColorStorage::Deg6U16 {
                 colors,
                 uniform_deg6,
@@ -2937,7 +3319,7 @@ impl S1StateW16 {
                     for idxs in colors {
                         color_step_csr_w16(
                             &mut self.phases,
-                            idxs,
+                            ColorClassRef::Slice(idxs),
                             offsets,
                             nbr_idx,
                             nbr_w,
@@ -2946,13 +3328,14 @@ impl S1StateW16 {
                     }
                 }
             }
-            S1ColorStorage::CsrI8Ref { nbr_w, .. } => {
+            S1ColorStorage::CsrI8Ref { num_colors, nbr_w } => {
                 let (ext_graph, ext_coloring) =
                     ext.expect("borrowed S1ColorGraph requires step_sweeps_with_graph");
                 assert_eq!(ext_coloring.graph_id(), ext_graph.graph_id());
                 let n = graph.num_nodes;
                 assert_eq!(ext_graph.num_nodes(), n);
                 assert_eq!(ext_coloring.num_nodes(), n);
+                assert_eq!(ext_coloring.num_colors(), *num_colors);
                 if step_u16 == 0 {
                     return;
                 }
@@ -2966,10 +3349,10 @@ impl S1StateW16 {
                 assert_eq!(nbr_idx.len(), nbr_w.len());
                 assert_eq!(offsets[n] as usize, nbr_idx.len());
                 for _ in 0..num_sweeps {
-                    for idxs in ext_coloring.colors() {
+                    for c in 0..ext_coloring.num_colors() {
                         color_step_csr_w16(
                             &mut self.phases,
-                            idxs,
+                            ext_coloring.color_class(c),
                             offsets,
                             nbr_idx,
                             nbr_w,
@@ -2994,7 +3377,7 @@ impl S1StateW16 {
                     for idxs in colors {
                         color_step_csr_field_i32_w16(
                             &mut self.phases,
-                            idxs,
+                            ColorClassRef::Slice(idxs),
                             offsets,
                             nbr_idx,
                             nbr_w,
@@ -3010,13 +3393,13 @@ impl S1StateW16 {
                 }
             }
             S1ColorStorage::CsrFieldI32Ref {
+                num_colors,
                 num_half_edges,
                 has_fields,
                 small_coeffs,
                 weights_fit_i16,
                 force_fits_i32,
                 max_abs_force,
-                ..
             } => {
                 let (ext_graph, ext_coloring) =
                     ext.expect("borrowed S1ColorGraph requires step_sweeps_with_graph");
@@ -3024,6 +3407,7 @@ impl S1StateW16 {
                 let n = graph.num_nodes;
                 assert_eq!(ext_graph.num_nodes(), n);
                 assert_eq!(ext_coloring.num_nodes(), n);
+                assert_eq!(ext_coloring.num_colors(), *num_colors);
                 let Adjacency::Csr {
                     offsets,
                     nbr_idx,
@@ -3041,10 +3425,10 @@ impl S1StateW16 {
                 assert!(fields.is_empty() || fields.len() == n);
                 let use_exact_u16 = *small_coeffs && step_u16 > 0;
                 for _ in 0..num_sweeps {
-                    for idxs in ext_coloring.colors() {
+                    for c in 0..ext_coloring.num_colors() {
                         color_step_csr_field_i32_w16(
                             &mut self.phases,
-                            idxs,
+                            ext_coloring.color_class(c),
                             offsets,
                             nbr_idx,
                             nbr_w,
@@ -4952,7 +5336,7 @@ mod tests {
             {
                 color_step_csr_field_i32_w8(
                     &mut st_tie.phases,
-                    &[0],
+                    ColorClassRef::Slice(&[0]),
                     offsets,
                     nbr_idx,
                     nbr_w,
@@ -5282,8 +5666,22 @@ mod tests {
             let mut ref16: Vec<[u16; 16]> = st16.phases.iter().map(|p| p.0).collect();
 
             for idxs in colors {
-                color_step_csr_w8(&mut st8.phases, idxs, offsets, nbr_idx, nbr_w, step_u16);
-                color_step_csr_w16(&mut st16.phases, idxs, offsets, nbr_idx, nbr_w, step_u16);
+                color_step_csr_w8(
+                    &mut st8.phases,
+                    ColorClassRef::Slice(idxs),
+                    offsets,
+                    nbr_idx,
+                    nbr_w,
+                    step_u16,
+                );
+                color_step_csr_w16(
+                    &mut st16.phases,
+                    ColorClassRef::Slice(idxs),
+                    offsets,
+                    nbr_idx,
+                    nbr_w,
+                    step_u16,
+                );
 
                 for &u in idxs {
                     let i = u as usize;
@@ -5611,5 +6009,112 @@ mod tests {
             st16_sm.binarize_pinned_axis_bits_only(&gf_small, &mut bs16r_arr)
         );
         assert_eq!(bs16f_arr, bs16r_arr);
+    }
+
+    #[test]
+    fn deg4_ref_matches_owned_u16_and_u32_for_indexed_and_contiguous_colorings() {
+        let (n, edges) = generate_torus_edges(TorusDim::D2, 16, 404).unwrap();
+        let g = Graph::from_edges(n, edges).unwrap();
+        assert!(matches!(g.adj(), Adjacency::UnitDeg4(_)));
+        let vc = VertexColoring::compute(&g);
+        let (g_rcm, _map) = g.clone().into_reordered_color_contiguous_rcm_guarded(&vc);
+        let vc_rcm_indexed = VertexColoring::compute(&g_rcm);
+        let vc_rcm_ranges = vc.to_rcm_contiguous_ranges(g_rcm.graph_id());
+        assert!(vc_rcm_ranges.is_stored_contiguous());
+        assert!(vc_rcm_ranges.heap_bytes() < vc_rcm_indexed.heap_bytes());
+
+        let seeds8: [u64; 8] = std::array::from_fn(|k| 100 + k as u64);
+        let seeds16: [u64; 16] = std::array::from_fn(|k| 200 + k as u64);
+        let alpha = 2.5_f64.to_radians();
+
+        for (graph, vc_idx, vc_rng) in [
+            (&g_rcm, &vc_rcm_indexed, &vc_rcm_ranges),
+            (&g, &vc, &vc),
+        ] {
+            let owned_u16 = S1ColorGraph::from_graph(graph, vc_idx);
+            let owned_u32 = S1ColorGraph::from_graph_force_u32(graph, vc_idx);
+            let borrowed = S1ColorGraph::from_graph_ref(graph, vc_rng);
+            assert!(borrowed.is_borrowed());
+            assert!(!borrowed.is_borrowed_csr());
+            assert_eq!(borrowed.heap_bytes(), 0);
+            assert!(owned_u16.heap_bytes() > 0);
+            assert!(owned_u32.heap_bytes() > 0);
+            assert_eq!(borrowed.num_colors(), owned_u16.num_colors());
+
+            let nn = graph.num_nodes();
+            let mut a8 = S1StateW8::new(nn, &seeds8);
+            let mut b8 = S1StateW8::new(nn, &seeds8);
+            let mut c8 = S1StateW8::new(nn, &seeds8);
+            let mut d8 = S1StateW8::new(nn, &seeds8);
+            a8.step_sweeps(&owned_u16, 20, alpha);
+            b8.step_sweeps(&owned_u32, 20, alpha);
+            c8.step_sweeps_with_graph(&borrowed, graph, vc_idx, 20, alpha);
+            d8.step_sweeps_with_graph(&borrowed, graph, vc_rng, 20, alpha);
+            let p_a: Vec<[u16; 8]> = a8.phases.iter().map(|p| p.0).collect();
+            let p_b: Vec<[u16; 8]> = b8.phases.iter().map(|p| p.0).collect();
+            let p_c: Vec<[u16; 8]> = c8.phases.iter().map(|p| p.0).collect();
+            let p_d: Vec<[u16; 8]> = d8.phases.iter().map(|p| p.0).collect();
+            assert_eq!(p_a, p_b);
+            assert_eq!(p_a, p_c);
+            assert_eq!(p_a, p_d);
+
+            let mut a16 = S1StateW16::new(nn, &seeds16);
+            let mut b16 = S1StateW16::new(nn, &seeds16);
+            let mut c16 = S1StateW16::new(nn, &seeds16);
+            let mut d16 = S1StateW16::new(nn, &seeds16);
+            a16.step_sweeps(&owned_u16, 20, alpha);
+            b16.step_sweeps(&owned_u32, 20, alpha);
+            c16.step_sweeps_with_graph(&borrowed, graph, vc_idx, 20, alpha);
+            d16.step_sweeps_with_graph(&borrowed, graph, vc_rng, 20, alpha);
+            let q_a: Vec<[u16; 16]> = a16.phases.iter().map(|p| p.0).collect();
+            let q_b: Vec<[u16; 16]> = b16.phases.iter().map(|p| p.0).collect();
+            let q_c: Vec<[u16; 16]> = c16.phases.iter().map(|p| p.0).collect();
+            let q_d: Vec<[u16; 16]> = d16.phases.iter().map(|p| p.0).collect();
+            assert_eq!(q_a, q_b);
+            assert_eq!(q_a, q_c);
+            assert_eq!(q_a, q_d);
+        }
+    }
+
+    #[test]
+    fn deg4_ref_edge_cases_empty_and_non_mult4_and_empty_class() {
+        let g_empty = Graph::from_edges(0, Vec::new()).unwrap();
+        let vc_empty = VertexColoring::from_contiguous_ranges(g_empty.graph_id(), 0, true, vec![]);
+        let s1_empty = S1ColorGraph::from_graph_ref(&g_empty, &vc_empty);
+        assert!(s1_empty.is_borrowed());
+        assert_eq!(s1_empty.heap_bytes(), 0);
+        let mut st8_e = S1StateW8::new(0, &[1; 8]);
+        st8_e.step_sweeps_with_graph(&s1_empty, &g_empty, &vc_empty, 4, 0.1);
+
+        let (n6, e6) = generate_torus_edges(TorusDim::D2, 6, 808).unwrap();
+        let g6 = Graph::from_edges(n6, e6).unwrap();
+        let (g6_rcm, _) = g6.reorder_color_contiguous_rcm();
+        let vc6_idx = VertexColoring::compute(&g6_rcm);
+        let vc6_empty_mid = VertexColoring::from_contiguous_ranges(
+            g6_rcm.graph_id(),
+            n6,
+            true,
+            vec![(0, 18), (18, 0), (18, 18)],
+        );
+        let owned = S1ColorGraph::from_graph(&g6_rcm, &vc6_idx);
+        let borrowed = S1ColorGraph::from_graph_ref(&g6_rcm, &vc6_empty_mid);
+        let mut a8 = S1StateW8::new(n6, &[7; 8]);
+        let mut b8 = S1StateW8::new(n6, &[7; 8]);
+        a8.step_sweeps(&owned, 8, 2.0_f64.to_radians());
+        b8.step_sweeps_with_graph(&borrowed, &g6_rcm, &vc6_empty_mid, 8, 2.0_f64.to_radians());
+        let pa: Vec<[u16; 8]> = a8.phases.iter().map(|p| p.0).collect();
+        let pb: Vec<[u16; 8]> = b8.phases.iter().map(|p| p.0).collect();
+        assert_eq!(pa, pb);
+    }
+
+    #[test]
+    #[should_panic(expected = "step_sweeps_with_graph")]
+    fn deg4_ref_step_sweeps_without_graph_panics() {
+        let (n, e) = generate_torus_edges(TorusDim::D2, 6, 809).unwrap();
+        let g = Graph::from_edges(n, e).unwrap();
+        let vc = VertexColoring::compute(&g);
+        let s1_ref = S1ColorGraph::from_graph_ref(&g, &vc);
+        let mut st8 = S1StateW8::new(n, &[1; 8]);
+        st8.step_sweeps(&s1_ref, 1, 0.1);
     }
 }
