@@ -468,8 +468,9 @@ fn issue46_interleaved_disconnected_bipartite_unit_and_csr_match_unpacked_ref() 
         let prof_disc = GraphProfile::analyze(&g_disc, &vc_disc);
         let mg_bfs = MscBipartiteGraph::try_from_graph(&g_disc).unwrap();
         let mg_vc = MscBipartiteGraph::try_from_graph_with_coloring(&g_disc, &vc_disc).unwrap();
-        assert_eq!(mg_bfs.even_len(), mg_vc.even_len());
-        assert_eq!(mg_bfs.odd_len(), mg_vc.odd_len());
+        assert_eq!(mg_bfs.num_nodes(), mg_vc.num_nodes());
+        assert_eq!(mg_bfs.pack_chunk_count(), mg_vc.pack_chunk_count());
+        assert_eq!(mg_bfs.heap_bytes(), mg_vc.heap_bytes());
 
         let prep_disc = PreparedSolver::build_with_rcm(
             g_disc.clone(),

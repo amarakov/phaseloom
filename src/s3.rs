@@ -1024,7 +1024,6 @@ enum S3ExtRef<'a> {
 pub struct S3ColorGraph {
     graph_id: u64,
     num_nodes: usize,
-    is_bipartite: bool,
     storage: S3ColorStorage,
 }
 
@@ -1109,7 +1108,6 @@ impl S3ColorGraph {
         Self {
             graph_id: graph.graph_id(),
             num_nodes: n,
-            is_bipartite: coloring.is_bipartite(),
             storage,
         }
     }
@@ -1122,11 +1120,6 @@ impl S3ColorGraph {
     #[inline]
     pub fn num_nodes(&self) -> usize {
         self.num_nodes
-    }
-
-    #[inline]
-    pub fn is_bipartite(&self) -> bool {
-        self.is_bipartite
     }
 
     #[inline]
@@ -1168,19 +1161,9 @@ impl S3ColorGraph {
             S3ColorStorage::CsrRef { .. } => 0,
         }
     }
-
-    #[inline]
-    pub fn num_colors(&self) -> usize {
-        match &self.storage {
-            S3ColorStorage::UnitDeg4 { colors } => colors.len(),
-            S3ColorStorage::UnitDeg4Ref { num_colors } => *num_colors,
-            S3ColorStorage::Csr { colors, .. } => colors.len(),
-            S3ColorStorage::CsrRef { num_colors, .. } => *num_colors,
-        }
-    }
 }
 
-fn random_unit_4d(rng: &mut ChaCha8Rng) -> [f64; 4] {
+pub(crate) fn random_unit_4d(rng: &mut ChaCha8Rng) -> [f64; 4] {
     loop {
         let x0: f64 = StandardNormal.sample(rng);
         let x1: f64 = StandardNormal.sample(rng);
@@ -6556,7 +6539,6 @@ mod tests {
             assert!(!borrowed.is_borrowed_csr());
             assert_eq!(borrowed.heap_bytes(), 0);
             assert!(owned.heap_bytes() > 0);
-            assert_eq!(borrowed.num_colors(), owned.num_colors());
 
             let nn = graph.num_nodes();
             let mut a64 = S3StateF64::new(nn, &seeds2);

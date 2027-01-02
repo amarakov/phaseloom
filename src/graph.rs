@@ -616,7 +616,9 @@ impl Graph {
             Vec::new()
         } else {
             match &self.adj {
-                Adjacency::UnitDeg4(_) => Vec::new(),
+                Adjacency::UnitDeg4(_) => {
+                    unreachable!("nonregular graph cannot use Adjacency::UnitDeg4")
+                }
                 Adjacency::Csr { offsets, .. } => {
                     let min_d = self.min_degree;
                     let span = self.max_degree - min_d + 1;
@@ -742,6 +744,11 @@ impl Graph {
         debug_assert_eq!(rcm_order.len(), n);
 
         let num_colors = coloring.num_colors();
+        assert!(
+            num_colors <= u16::MAX as usize + 1,
+            "num_colors {} exceeds u16::MAX + 1",
+            num_colors
+        );
         let mut color_offsets = Vec::with_capacity(num_colors);
         let mut acc = 0usize;
         for c in 0..num_colors {
@@ -750,53 +757,39 @@ impl Graph {
         }
         debug_assert_eq!(acc, n);
 
-        let mut new_to_old = vec![0u32; n];
-        if num_colors <= u8::MAX as usize + 1 {
-            let mut vertex_color = vec![0u8; n];
+        fn scatter_color_order<C: Copy + TryFrom<usize> + Into<usize>>(
+            coloring: &VertexColoring,
+            rcm_order: &[u32],
+            color_offsets: &mut [usize],
+            n: usize,
+            zero: C,
+        ) -> Vec<u32> {
+            let num_colors = coloring.num_colors();
+            let mut vertex_color = vec![zero; n];
             for c in 0..num_colors {
-                let c_u8 = c as u8;
+                let c_val = match C::try_from(c) {
+                    Ok(v) => v,
+                    Err(_) => unreachable!("color index out of range"),
+                };
                 coloring.color_class(c).for_each_usize(|u| {
-                    vertex_color[u] = c_u8;
+                    vertex_color[u] = c_val;
                 });
             }
-            for &old_u in &rcm_order {
-                let c = vertex_color[old_u as usize] as usize;
+            let mut new_to_old = vec![0u32; n];
+            for &old_u in rcm_order {
+                let c = vertex_color[old_u as usize].into();
                 let pos = color_offsets[c];
                 new_to_old[pos] = old_u;
                 color_offsets[c] = pos + 1;
             }
-            drop(vertex_color);
-        } else if num_colors <= u16::MAX as usize + 1 {
-            let mut vertex_color = vec![0u16; n];
-            for c in 0..num_colors {
-                let c_u16 = c as u16;
-                coloring.color_class(c).for_each_usize(|u| {
-                    vertex_color[u] = c_u16;
-                });
-            }
-            for &old_u in &rcm_order {
-                let c = vertex_color[old_u as usize] as usize;
-                let pos = color_offsets[c];
-                new_to_old[pos] = old_u;
-                color_offsets[c] = pos + 1;
-            }
-            drop(vertex_color);
-        } else {
-            let mut vertex_color = vec![0u32; n];
-            for c in 0..num_colors {
-                let c_u32 = c as u32;
-                coloring.color_class(c).for_each_usize(|u| {
-                    vertex_color[u] = c_u32;
-                });
-            }
-            for &old_u in &rcm_order {
-                let c = vertex_color[old_u as usize] as usize;
-                let pos = color_offsets[c];
-                new_to_old[pos] = old_u;
-                color_offsets[c] = pos + 1;
-            }
-            drop(vertex_color);
+            new_to_old
         }
+
+        let new_to_old = if num_colors <= u8::MAX as usize + 1 {
+            scatter_color_order(coloring, &rcm_order, &mut color_offsets, n, 0u8)
+        } else {
+            scatter_color_order(coloring, &rcm_order, &mut color_offsets, n, 0u16)
+        };
         drop(color_offsets);
         drop(rcm_order);
 
@@ -1565,27 +1558,30 @@ fn greedy_vertex_color(graph: &Graph) -> Vec<Vec<u32>> {
     let mut overflow_mark: Vec<u32> = Vec::new();
     let mut overflow_stamp = 0u32;
 
-    for u in 0..n {
-        let mut mask = 0u64;
-        let mut has_high = false;
-
-        match graph.adj() {
-            Adjacency::UnitDeg4(adj4) => {
-                for &entry in &adj4[u] {
-                    let v = (entry & INDEX_MASK_U32) as usize;
-                    let cv = color[v];
+    match graph.adj() {
+        Adjacency::UnitDeg4(adj4) => {
+            for (u, row) in adj4.iter().enumerate() {
+                let mut mask = 0u64;
+                for &entry in row {
+                    let cv = color[(entry & INDEX_MASK_U32) as usize];
                     if cv != u32::MAX {
-                        if cv < 64 {
-                            mask |= 1u64 << cv;
-                        } else {
-                            has_high = true;
-                        }
+                        debug_assert!(cv < 5);
+                        mask |= 1u64 << cv;
                     }
                 }
+                let chosen = (!mask).trailing_zeros();
+                color[u] = chosen;
+                if (chosen as usize) + 1 > num_colors {
+                    num_colors = (chosen as usize) + 1;
+                }
             }
-            Adjacency::Csr {
-                offsets, nbr_idx, ..
-            } => {
+        }
+        Adjacency::Csr {
+            offsets, nbr_idx, ..
+        } => {
+            for u in 0..n {
+                let mut mask = 0u64;
+                let mut has_high = false;
                 let lo = offsets[u] as usize;
                 let hi = offsets[u + 1] as usize;
                 for &v_u32 in &nbr_idx[lo..hi] {
@@ -1598,35 +1594,15 @@ fn greedy_vertex_color(graph: &Graph) -> Vec<Vec<u32>> {
                         }
                     }
                 }
-            }
-        }
 
-        let chosen = if mask != u64::MAX {
-            (!mask).trailing_zeros()
-        } else {
-            overflow_stamp = overflow_stamp.wrapping_add(1);
-            if overflow_stamp == 0 {
-                overflow_mark.fill(0);
-                overflow_stamp = 1;
-            }
-            if overflow_mark.len() < num_colors + 1 {
-                overflow_mark.resize(num_colors + 1, 0);
-            }
-            if has_high {
-                match graph.adj() {
-                    Adjacency::UnitDeg4(adj4) => {
-                        for &entry in &adj4[u] {
-                            let cv = color[(entry & INDEX_MASK_U32) as usize];
-                            if cv != u32::MAX && cv >= 64 {
-                                overflow_mark[cv as usize] = overflow_stamp;
-                            }
-                        }
+                let chosen = if mask != u64::MAX {
+                    (!mask).trailing_zeros()
+                } else {
+                    overflow_stamp += 1;
+                    if overflow_mark.len() < num_colors + 1 {
+                        overflow_mark.resize(num_colors + 1, 0);
                     }
-                    Adjacency::Csr {
-                        offsets, nbr_idx, ..
-                    } => {
-                        let lo = offsets[u] as usize;
-                        let hi = offsets[u + 1] as usize;
+                    if has_high {
                         for &v_u32 in &nbr_idx[lo..hi] {
                             let cv = color[v_u32 as usize];
                             if cv != u32::MAX && cv >= 64 {
@@ -1634,18 +1610,18 @@ fn greedy_vertex_color(graph: &Graph) -> Vec<Vec<u32>> {
                             }
                         }
                     }
+                    let mut c = 64usize;
+                    while c < overflow_mark.len() && overflow_mark[c] == overflow_stamp {
+                        c += 1;
+                    }
+                    c as u32
+                };
+
+                color[u] = chosen;
+                if (chosen as usize) + 1 > num_colors {
+                    num_colors = (chosen as usize) + 1;
                 }
             }
-            let mut c = 64usize;
-            while c < overflow_mark.len() && overflow_mark[c] == overflow_stamp {
-                c += 1;
-            }
-            c as u32
-        };
-
-        color[u] = chosen;
-        if (chosen as usize) + 1 > num_colors {
-            num_colors = (chosen as usize) + 1;
         }
     }
 

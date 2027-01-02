@@ -1,7 +1,8 @@
-use crate::rgcx::{build_butterfly_rounds, PairSchedule};
+use crate::rgcx::{build_butterfly_rounds, fill_all_pairs_round, PairSchedule};
+use crate::s3::random_unit_4d;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
-use rand_distr::{Distribution, StandardNormal, Uniform};
+use rand_distr::{Distribution, Uniform};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::BinaryHeap;
@@ -3606,7 +3607,7 @@ impl<T> Drop for BoundedScratchGuard<'_, T> {
 #[derive(Debug, Clone, Copy)]
 enum ReplicaContInit {
     None,
-    F64 { init_ray_res: bool },
+    F64,
     F32,
 }
 
@@ -3754,7 +3755,7 @@ impl FactorizedReplica {
                         }
                         (x, ContState::S1F32 { u, dirty: true })
                     }
-                    ReplicaContInit::F64 { init_ray_res } => {
+                    ReplicaContInit::F64 => {
                         let mut u = Vec::with_capacity(n);
                         let mut x = Vec::with_capacity(n);
                         for _ in 0..n {
@@ -3763,17 +3764,13 @@ impl FactorizedReplica {
                             u.push([c, s]);
                             x.push(u8::from(c >= 0.0));
                         }
-                        let ray_res = if init_ray_res {
-                            model.compute_ray_residual_s1(&u)
-                        } else {
-                            Vec::new()
-                        };
+                        let ray_res = model.compute_ray_residual_s1(&u);
                         (
                             x,
                             ContState::S1 {
                                 u,
                                 ray_res,
-                                dirty: !init_ray_res,
+                                dirty: false,
                             },
                         )
                     }
@@ -3798,7 +3795,7 @@ impl FactorizedReplica {
                     }
                     (x, ContState::S3F32 { q, dirty: true })
                 }
-                ReplicaContInit::F64 { init_ray_res } => {
+                ReplicaContInit::F64 => {
                     let mut q = Vec::with_capacity(n);
                     let mut x = Vec::with_capacity(n);
                     for _ in 0..n {
@@ -3806,17 +3803,13 @@ impl FactorizedReplica {
                         x.push(u8::from(v[0] >= 0.0));
                         q.push(v);
                     }
-                    let ray_res = if init_ray_res {
-                        model.compute_ray_residual_s3(&q)
-                    } else {
-                        Vec::new()
-                    };
+                    let ray_res = model.compute_ray_residual_s3(&q);
                     (
                         x,
                         ContState::S3 {
                             q,
                             ray_res,
-                            dirty: !init_ray_res,
+                            dirty: false,
                         },
                     )
                 }
@@ -4155,20 +4148,6 @@ impl FactorizedReplica {
                 self.best_energy = cur_e;
                 self.best_x.clone_from(&self.x);
             }
-        }
-    }
-}
-
-fn random_unit_4d(rng: &mut ChaCha8Rng) -> [f64; 4] {
-    loop {
-        let x0: f64 = StandardNormal.sample(rng);
-        let x1: f64 = StandardNormal.sample(rng);
-        let x2: f64 = StandardNormal.sample(rng);
-        let x3: f64 = StandardNormal.sample(rng);
-        let n2 = x0 * x0 + x1 * x1 + x2 * x2 + x3 * x3;
-        if n2 > 1e-24 && n2.is_finite() {
-            let inv = 1.0 / n2.sqrt();
-            return [x0 * inv, x1 * inv, x2 * inv, x3 * inv];
         }
     }
 }
@@ -6705,18 +6684,6 @@ impl FactorizedRgcxSchedule {
     }
 }
 
-fn fill_all_pairs_round(r: usize, diag: usize, round: &mut Vec<(usize, usize)>) {
-    round.clear();
-    let p_min = diag.saturating_sub(r - 1);
-    let p_max = ((diag - 1) / 2).min(r - 2);
-    if p_min > p_max {
-        return;
-    }
-    for p in p_min..=p_max {
-        round.push((p, diag - p));
-    }
-}
-
 fn run_rgcx_pass(
     model: &FactorizedIsing,
     replicas: &mut [FactorizedReplica],
@@ -7245,7 +7212,7 @@ pub fn solve_factorized_with_ram_budget(
             let cont_init = if use_f32_w8 {
                 ReplicaContInit::F32
             } else {
-                ReplicaContInit::F64 { init_ray_res: true }
+                ReplicaContInit::F64
             };
             let alloc_order = !use_f32_w8;
             let reps = if need_pool {
@@ -7832,15 +7799,8 @@ mod tests {
         assert_eq!(rep_s3_f32.order.capacity(), 0);
         assert!(matches!(rep_s3_f32.cont, ContState::S3F32 { .. }));
 
-        let rep_s1_f64 = FactorizedReplica::new(
-            &model,
-            FactorizedKernel::S1,
-            3,
-            ReplicaContInit::F64 {
-                init_ray_res: false,
-            },
-            true,
-        );
+        let rep_s1_f64 =
+            FactorizedReplica::new(&model, FactorizedKernel::S1, 3, ReplicaContInit::F64, true);
         assert_eq!(rep_s1_f64.order.len(), 32);
         assert!(matches!(rep_s1_f64.cont, ContState::S1 { .. }));
 
@@ -8260,9 +8220,7 @@ mod tests {
                 for diag in 1..=max_diag {
                     let p_min = diag.saturating_sub(r - 1);
                     let p_max = ((diag - 1) / 2).min(r - 2);
-                    if p_min > p_max {
-                        continue;
-                    }
+                    assert!(p_min <= p_max);
                     let mut round = Vec::with_capacity(p_max - p_min + 1);
                     for p in p_min..=p_max {
                         round.push((p, diag - p));
