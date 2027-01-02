@@ -89,36 +89,99 @@ impl MscBipartiteGraph {
                     .to_string(),
             );
         }
-        let Adjacency::UnitDeg4(adj4) = graph.adj() else {
-            return Err(
-                "metropolis-msc requires a bipartite 4-regular +-1 graph".to_string(),
-            );
-        };
         let n = graph.num_nodes();
         if n == 0 {
             return Err("metropolis-msc requires a non-empty graph".to_string());
         }
+        if !graph.is_unit_weight_4_regular() {
+            return Err(
+                "metropolis-msc requires a bipartite 4-regular +-1 graph".to_string(),
+            );
+        }
 
         let mut color = vec![-1i8; n];
         let mut queue = VecDeque::new();
-        for start in 0..n {
-            if color[start] != -1 {
-                continue;
+        match graph.adj() {
+            Adjacency::UnitDeg4(adj4) => {
+                if adj4.len() != n {
+                    return Err(
+                        "metropolis-msc requires a bipartite 4-regular +-1 graph".to_string(),
+                    );
+                }
+                for start in 0..n {
+                    if color[start] != -1 {
+                        continue;
+                    }
+                    color[start] = 0;
+                    queue.push_back(start);
+                    while let Some(u) = queue.pop_front() {
+                        let next_c = 1 - color[u];
+                        for &entry in &adj4[u] {
+                            let v = (entry & INDEX_MASK_U32) as usize;
+                            if color[v] == -1 {
+                                color[v] = next_c;
+                                queue.push_back(v);
+                            } else if color[v] != next_c {
+                                return Err(
+                                    "graph is non-bipartite; metropolis-msc requires a bipartite 4-regular +-1 graph"
+                                        .to_string(),
+                                );
+                            }
+                        }
+                    }
+                }
             }
-            color[start] = 0;
-            queue.push_back(start);
-            while let Some(u) = queue.pop_front() {
-                let next_c = 1 - color[u];
-                for &entry in &adj4[u] {
-                    let v = (entry & INDEX_MASK_U32) as usize;
-                    if color[v] == -1 {
-                        color[v] = next_c;
-                        queue.push_back(v);
-                    } else if color[v] != next_c {
+            Adjacency::Csr {
+                offsets,
+                nbr_idx,
+                nbr_w,
+            } => {
+                if offsets.len() != n + 1
+                    || nbr_idx.len() != nbr_w.len()
+                    || offsets[n] as usize != nbr_idx.len()
+                {
+                    return Err(
+                        "metropolis-msc requires a bipartite 4-regular +-1 graph".to_string(),
+                    );
+                }
+                for u in 0..n {
+                    let lo = offsets[u] as usize;
+                    let hi = offsets[u + 1] as usize;
+                    if hi - lo != 4 {
                         return Err(
-                            "graph is non-bipartite; metropolis-msc requires a bipartite 4-regular +-1 graph"
-                                .to_string(),
+                            "metropolis-msc requires a bipartite 4-regular +-1 graph".to_string(),
                         );
+                    }
+                    for &w in &nbr_w[lo..hi] {
+                        if w != 1 && w != -1 {
+                            return Err(
+                                "metropolis-msc requires a bipartite 4-regular +-1 graph".to_string(),
+                            );
+                        }
+                    }
+                }
+                for start in 0..n {
+                    if color[start] != -1 {
+                        continue;
+                    }
+                    color[start] = 0;
+                    queue.push_back(start);
+                    while let Some(u) = queue.pop_front() {
+                        let next_c = 1 - color[u];
+                        let lo = offsets[u] as usize;
+                        let hi = offsets[u + 1] as usize;
+                        for &v_u32 in &nbr_idx[lo..hi] {
+                            let v = v_u32 as usize;
+                            if color[v] == -1 {
+                                color[v] = next_c;
+                                queue.push_back(v);
+                            } else if color[v] != next_c {
+                                return Err(
+                                    "graph is non-bipartite; metropolis-msc requires a bipartite 4-regular +-1 graph"
+                                        .to_string(),
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -140,25 +203,53 @@ impl MscBipartiteGraph {
         let storage = if even_len <= (u16::MAX as usize) + 1 && odd_len <= (u16::MAX as usize) + 1 {
             let mut even_nbrs = Vec::with_capacity(even_len);
             let mut odd_nbrs = Vec::with_capacity(odd_len);
-            for (u, &entries) in adj4.iter().enumerate() {
-                let mut nbr = [0u16; 4];
-                let mut sign = [0i8; 4];
-                for k in 0..4 {
-                    let v = (entries[k] & INDEX_MASK_U32) as usize;
-                    let sub_v = orig_to_sub[v];
-                    debug_assert_ne!(color[u], (sub_v >> 31) as i8);
-                    nbr[k] = (sub_v & INDEX_MASK_U32) as u16;
-                    sign[k] = if (entries[k] & SIGN_BIT_U32) != 0 {
-                        -1i8
-                    } else {
-                        0i8
-                    };
+            match graph.adj() {
+                Adjacency::UnitDeg4(adj4) => {
+                    for (u, &entries) in adj4.iter().enumerate() {
+                        let mut nbr = [0u16; 4];
+                        let mut sign = [0i8; 4];
+                        for k in 0..4 {
+                            let v = (entries[k] & INDEX_MASK_U32) as usize;
+                            let sub_v = orig_to_sub[v];
+                            debug_assert_ne!(color[u], (sub_v >> 31) as i8);
+                            nbr[k] = (sub_v & INDEX_MASK_U32) as u16;
+                            sign[k] = if (entries[k] & SIGN_BIT_U32) != 0 {
+                                -1i8
+                            } else {
+                                0i8
+                            };
+                        }
+                        let node = MscNode4U16 { nbr, sign };
+                        if color[u] == 0 {
+                            even_nbrs.push(node);
+                        } else {
+                            odd_nbrs.push(node);
+                        }
+                    }
                 }
-                let node = MscNode4U16 { nbr, sign };
-                if color[u] == 0 {
-                    even_nbrs.push(node);
-                } else {
-                    odd_nbrs.push(node);
+                Adjacency::Csr {
+                    offsets,
+                    nbr_idx,
+                    nbr_w,
+                } => {
+                    for u in 0..n {
+                        let lo = offsets[u] as usize;
+                        let mut nbr = [0u16; 4];
+                        let mut sign = [0i8; 4];
+                        for k in 0..4 {
+                            let v = nbr_idx[lo + k] as usize;
+                            let sub_v = orig_to_sub[v];
+                            debug_assert_ne!(color[u], (sub_v >> 31) as i8);
+                            nbr[k] = (sub_v & INDEX_MASK_U32) as u16;
+                            sign[k] = if nbr_w[lo + k] < 0 { -1i8 } else { 0i8 };
+                        }
+                        let node = MscNode4U16 { nbr, sign };
+                        if color[u] == 0 {
+                            even_nbrs.push(node);
+                        } else {
+                            odd_nbrs.push(node);
+                        }
+                    }
                 }
             }
             MscStorage::Deg4U16 {
@@ -168,25 +259,53 @@ impl MscBipartiteGraph {
         } else {
             let mut even_nbrs = Vec::with_capacity(even_len);
             let mut odd_nbrs = Vec::with_capacity(odd_len);
-            for (u, &entries) in adj4.iter().enumerate() {
-                let mut nbr = [0u32; 4];
-                let mut sign = [0i8; 4];
-                for k in 0..4 {
-                    let v = (entries[k] & INDEX_MASK_U32) as usize;
-                    let sub_v = orig_to_sub[v];
-                    debug_assert_ne!(color[u], (sub_v >> 31) as i8);
-                    nbr[k] = sub_v & INDEX_MASK_U32;
-                    sign[k] = if (entries[k] & SIGN_BIT_U32) != 0 {
-                        -1i8
-                    } else {
-                        0i8
-                    };
+            match graph.adj() {
+                Adjacency::UnitDeg4(adj4) => {
+                    for (u, &entries) in adj4.iter().enumerate() {
+                        let mut nbr = [0u32; 4];
+                        let mut sign = [0i8; 4];
+                        for k in 0..4 {
+                            let v = (entries[k] & INDEX_MASK_U32) as usize;
+                            let sub_v = orig_to_sub[v];
+                            debug_assert_ne!(color[u], (sub_v >> 31) as i8);
+                            nbr[k] = sub_v & INDEX_MASK_U32;
+                            sign[k] = if (entries[k] & SIGN_BIT_U32) != 0 {
+                                -1i8
+                            } else {
+                                0i8
+                            };
+                        }
+                        let node = MscNode4U32 { nbr, sign };
+                        if color[u] == 0 {
+                            even_nbrs.push(node);
+                        } else {
+                            odd_nbrs.push(node);
+                        }
+                    }
                 }
-                let node = MscNode4U32 { nbr, sign };
-                if color[u] == 0 {
-                    even_nbrs.push(node);
-                } else {
-                    odd_nbrs.push(node);
+                Adjacency::Csr {
+                    offsets,
+                    nbr_idx,
+                    nbr_w,
+                } => {
+                    for u in 0..n {
+                        let lo = offsets[u] as usize;
+                        let mut nbr = [0u32; 4];
+                        let mut sign = [0i8; 4];
+                        for k in 0..4 {
+                            let v = nbr_idx[lo + k] as usize;
+                            let sub_v = orig_to_sub[v];
+                            debug_assert_ne!(color[u], (sub_v >> 31) as i8);
+                            nbr[k] = sub_v & INDEX_MASK_U32;
+                            sign[k] = if nbr_w[lo + k] < 0 { -1i8 } else { 0i8 };
+                        }
+                        let node = MscNode4U32 { nbr, sign };
+                        if color[u] == 0 {
+                            even_nbrs.push(node);
+                        } else {
+                            odd_nbrs.push(node);
+                        }
+                    }
                 }
             }
             MscStorage::Deg4U32 {
@@ -231,33 +350,72 @@ impl MscBipartiteGraph {
             self.graph_id,
             "MscBipartiteGraph graph_id mismatch"
         );
-        let Adjacency::UnitDeg4(adj4) = graph.adj() else {
-            return 0;
-        };
         let mut delta_cut = 0i64;
-        loop {
-            let mut flipped_any = false;
-            for (i, row) in adj4.iter().enumerate() {
-                let si = (bits[i >> 6] >> (i & 63)) & 1;
-                let mut g_pair = 0i64;
-                for &entry in row {
-                    let j = (entry & INDEX_MASK_U32) as usize;
-                    let sj = (bits[j >> 6] >> (j & 63)) & 1;
-                    let w = if (entry & SIGN_BIT_U32) != 0 {
-                        -1i64
-                    } else {
-                        1i64
-                    };
-                    g_pair += if si == sj { w } else { -w };
+        match graph.adj() {
+            Adjacency::UnitDeg4(adj4) => loop {
+                let mut flipped_any = false;
+                for (i, row) in adj4.iter().enumerate() {
+                    let si = (bits[i >> 6] >> (i & 63)) & 1;
+                    let mut g_pair = 0i64;
+                    for &entry in row {
+                        let j = (entry & INDEX_MASK_U32) as usize;
+                        let sj = (bits[j >> 6] >> (j & 63)) & 1;
+                        let w = if (entry & SIGN_BIT_U32) != 0 {
+                            -1i64
+                        } else {
+                            1i64
+                        };
+                        g_pair += if si == sj { w } else { -w };
+                    }
+                    if g_pair > 0 {
+                        bits[i >> 6] ^= 1u64 << (i & 63);
+                        delta_cut += g_pair;
+                        flipped_any = true;
+                    }
                 }
-                if g_pair > 0 {
-                    bits[i >> 6] ^= 1u64 << (i & 63);
-                    delta_cut += g_pair;
-                    flipped_any = true;
+                if !flipped_any {
+                    break;
                 }
-            }
-            if !flipped_any {
-                break;
+            },
+            Adjacency::Csr {
+                offsets,
+                nbr_idx,
+                nbr_w,
+            } => {
+                let n = self.num_nodes;
+                if !graph.is_unit_weight_4_regular()
+                    || offsets.len() != n + 1
+                    || nbr_idx.len() != nbr_w.len()
+                    || offsets[n] as usize != nbr_idx.len()
+                {
+                    return 0;
+                }
+                loop {
+                    let mut flipped_any = false;
+                    for i in 0..n {
+                        let lo = offsets[i] as usize;
+                        let hi = offsets[i + 1] as usize;
+                        if hi - lo != 4 {
+                            return delta_cut;
+                        }
+                        let si = (bits[i >> 6] >> (i & 63)) & 1;
+                        let mut g_pair = 0i64;
+                        for e in lo..hi {
+                            let j = nbr_idx[e] as usize;
+                            let sj = (bits[j >> 6] >> (j & 63)) & 1;
+                            let w = if nbr_w[e] < 0 { -1i64 } else { 1i64 };
+                            g_pair += if si == sj { w } else { -w };
+                        }
+                        if g_pair > 0 {
+                            bits[i >> 6] ^= 1u64 << (i & 63);
+                            delta_cut += g_pair;
+                            flipped_any = true;
+                        }
+                    }
+                    if !flipped_any {
+                        break;
+                    }
+                }
             }
         }
         delta_cut

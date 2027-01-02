@@ -409,6 +409,20 @@ impl Graph {
     }
 
     #[inline]
+    pub fn is_unit_weight_4_regular(&self) -> bool {
+        !self.has_fields()
+            && self.num_nodes > 0
+            && self.unit_weights
+            && self.min_degree == 4
+            && self.max_degree == 4
+    }
+
+    #[inline]
+    pub fn uses_unit_deg4_storage(&self) -> bool {
+        matches!(self.adj, Adjacency::UnitDeg4(_))
+    }
+
+    #[inline]
     pub fn weights_fit_i8(&self) -> bool {
         self.weights_fit_i8
     }

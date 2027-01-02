@@ -121,19 +121,13 @@ impl TorusMatchingRepair {
         {
             return Err("repair buffer lengths do not match torus dimensions".into());
         }
-        if graph.has_fields() || !graph.unit_weights() {
+        if !graph.is_unit_weight_4_regular() {
             return Err("graph does not match repair torus topology".into());
         }
         if self.width < 3 || self.height < 3 || n < 9 || n > u32::MAX as usize {
             return Err("repair torus dimensions out of valid range".into());
         }
         if n.checked_mul(2) != Some(graph.num_edges()) {
-            return Err("graph does not match repair torus topology".into());
-        }
-        let Adjacency::UnitDeg4(adj4) = graph.adj() else {
-            return Err("graph does not match repair torus topology".into());
-        };
-        if adj4.len() != n {
             return Err("graph does not match repair torus topology".into());
         }
         if n_words > 0 {
@@ -148,19 +142,30 @@ impl TorusMatchingRepair {
         }
         let w = self.width;
         let h = self.height;
-        for y in 0..h {
-            let row = y * w;
-            let next_row = if y + 1 == h { 0 } else { row + w };
-            for x in 0..w {
-                let u = row + x;
-                let right = row + if x + 1 == w { 0 } else { x + 1 };
-                let down = next_row + x;
-                if lookup_prefer_cut(&adj4[u], right) != Some(get_bit(&self.prefer_cut_h, u))
-                    || lookup_prefer_cut(&adj4[u], down) != Some(get_bit(&self.prefer_cut_v, u))
-                {
-                    return Err("repair bond data does not match graph bonds".into());
+        let matches_bonds = match graph.adj() {
+            Adjacency::UnitDeg4(adj4) => {
+                if adj4.len() != n {
+                    return Err("graph does not match repair torus topology".into());
                 }
+                verify_torus_bonds(w, h, &self.prefer_cut_h, &self.prefer_cut_v, |u, target| {
+                    lookup_prefer_cut(&adj4[u], target)
+                })
             }
+            Adjacency::Csr {
+                offsets,
+                nbr_idx,
+                nbr_w,
+            } => {
+                if !validate_csr_deg4_buffers(offsets, nbr_idx, nbr_w, n) {
+                    return Err("graph does not match repair torus topology".into());
+                }
+                verify_torus_bonds(w, h, &self.prefer_cut_h, &self.prefer_cut_v, |u, target| {
+                    lookup_prefer_cut_csr(offsets, nbr_idx, nbr_w, u, target)
+                })
+            }
+        };
+        if !matches_bonds {
+            return Err("repair bond data does not match graph bonds".into());
         }
         Ok(())
     }
@@ -263,24 +268,79 @@ fn lookup_prefer_cut(row: &[u32; 4], target: usize) -> Option<bool> {
     None
 }
 
-pub fn detect_signed_torus_dimensions(graph: &Graph) -> Option<(usize, usize)> {
-    if graph.has_fields() {
-        return None;
-    }
-    let n = graph.num_nodes();
-    if n < 9 || n > u32::MAX as usize || !graph.unit_weights() {
-        return None;
-    }
-    let Adjacency::UnitDeg4(adj4) = graph.adj() else {
-        return None;
+#[inline]
+fn validate_csr_deg4_buffers(offsets: &[u32], nbr_idx: &[u32], nbr_w: &[i32], n: usize) -> bool {
+    let Some(half_edges) = n.checked_mul(2) else {
+        return false;
     };
-    if n.checked_mul(2) != Some(graph.num_edges()) {
+    let Some(expected_edges) = half_edges.checked_mul(2) else {
+        return false;
+    };
+    offsets.len() == n + 1
+        && nbr_idx.len() == expected_edges
+        && nbr_w.len() == expected_edges
+        && offsets[n] as usize == expected_edges
+}
+
+#[inline]
+fn lookup_prefer_cut_csr(
+    offsets: &[u32],
+    nbr_idx: &[u32],
+    nbr_w: &[i32],
+    u: usize,
+    target: usize,
+) -> Option<bool> {
+    let lo = offsets[u] as usize;
+    let hi = offsets[u + 1] as usize;
+    if hi - lo != 4 {
         return None;
     }
-    let mut candidates = [0u32; 4];
-    for (dst, &src) in candidates.iter_mut().zip(adj4[0].iter()) {
-        *dst = src & INDEX_MASK_U32;
+    let t = target as u32;
+    for e in lo..hi {
+        if nbr_idx[e] == t {
+            return match nbr_w[e] {
+                1 => Some(true),
+                -1 => Some(false),
+                _ => None,
+            };
+        }
     }
+    None
+}
+
+#[inline]
+fn verify_torus_bonds<F>(
+    width: usize,
+    height: usize,
+    prefer_cut_h: &[u64],
+    prefer_cut_v: &[u64],
+    mut lookup: F,
+) -> bool
+where
+    F: FnMut(usize, usize) -> Option<bool>,
+{
+    for y in 0..height {
+        let row = y * width;
+        let next_row = if y + 1 == height { 0 } else { row + width };
+        for x in 0..width {
+            let u = row + x;
+            let right = row + if x + 1 == width { 0 } else { x + 1 };
+            let down = next_row + x;
+            if lookup(u, right) != Some(get_bit(prefer_cut_h, u))
+                || lookup(u, down) != Some(get_bit(prefer_cut_v, u))
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[inline]
+fn verify_torus_topology<F>(n: usize, mut candidates: [u32; 4], mut has_edge: F) -> Option<(usize, usize)>
+where
+    F: FnMut(usize, u32) -> bool,
+{
     candidates.sort_unstable();
     for width_u32 in candidates {
         let width = width_u32 as usize;
@@ -303,10 +363,7 @@ pub fn detect_signed_torus_dimensions(graph: &Graph) -> Option<(usize, usize)> {
                 let u = row_base + x;
                 let right = (row_base + if x + 1 == width { 0 } else { x + 1 }) as u32;
                 let down = (next_row + x) as u32;
-                let row = adj4[u];
-                let has_right = row.iter().any(|&e| (e & INDEX_MASK_U32) == right);
-                let has_down = row.iter().any(|&e| (e & INDEX_MASK_U32) == down);
-                if !(has_right && has_down) {
+                if !(has_edge(u, right) && has_edge(u, down)) {
                     matches = false;
                     break;
                 }
@@ -322,11 +379,85 @@ pub fn detect_signed_torus_dimensions(graph: &Graph) -> Option<(usize, usize)> {
     None
 }
 
+#[inline]
+fn fill_prefer_cuts<F>(width: usize, height: usize, mut lookup: F) -> Option<(Vec<u64>, Vec<u64>, i64)>
+where
+    F: FnMut(usize, usize) -> Option<bool>,
+{
+    let n = width * height;
+    let n_words = n.div_ceil(64);
+    let mut prefer_cut_h = vec![0u64; n_words];
+    let mut prefer_cut_v = vec![0u64; n_words];
+    let mut positive = 0i64;
+    for y in 0..height {
+        let row = y * width;
+        let next_row = if y + 1 == height { 0 } else { row + width };
+        for x in 0..width {
+            let u = row + x;
+            let right = row + if x + 1 == width { 0 } else { x + 1 };
+            let down = next_row + x;
+            let h_pos = lookup(u, right)?;
+            let v_pos = lookup(u, down)?;
+            let word_idx = u >> 6;
+            let shift = u & 63;
+            prefer_cut_h[word_idx] |= u64::from(h_pos) << shift;
+            prefer_cut_v[word_idx] |= u64::from(v_pos) << shift;
+            positive += i64::from(h_pos) + i64::from(v_pos);
+        }
+    }
+    Some((prefer_cut_h, prefer_cut_v, positive))
+}
+
+pub fn detect_signed_torus_dimensions(graph: &Graph) -> Option<(usize, usize)> {
+    let n = graph.num_nodes();
+    if n < 9 || n > u32::MAX as usize || !graph.is_unit_weight_4_regular() {
+        return None;
+    }
+    if n.checked_mul(2) != Some(graph.num_edges()) {
+        return None;
+    }
+    match graph.adj() {
+        Adjacency::UnitDeg4(adj4) => {
+            if adj4.len() != n {
+                return None;
+            }
+            let mut candidates = [0u32; 4];
+            for (dst, &src) in candidates.iter_mut().zip(adj4[0].iter()) {
+                *dst = src & INDEX_MASK_U32;
+            }
+            verify_torus_topology(n, candidates, |u, target| {
+                adj4[u].iter().any(|&e| (e & INDEX_MASK_U32) == target)
+            })
+        }
+        Adjacency::Csr {
+            offsets,
+            nbr_idx,
+            nbr_w,
+        } => {
+            if !validate_csr_deg4_buffers(offsets, nbr_idx, nbr_w, n) {
+                return None;
+            }
+            let lo0 = offsets[0] as usize;
+            let hi0 = offsets[1] as usize;
+            if hi0 - lo0 != 4 {
+                return None;
+            }
+            let mut candidates = [0u32; 4];
+            candidates.copy_from_slice(&nbr_idx[lo0..hi0]);
+            verify_torus_topology(n, candidates, |u, target| {
+                let lo = offsets[u] as usize;
+                let hi = offsets[u + 1] as usize;
+                hi - lo == 4 && nbr_idx[lo..hi].contains(&target)
+            })
+        }
+    }
+}
+
 impl Grid {
     fn from_graph_with_dims(graph: &Graph, dims: Option<(usize, usize)>) -> Option<Self> {
         let (width, height) = match dims {
             Some((w, h)) => {
-                if graph.has_fields() || !graph.unit_weights() {
+                if !graph.is_unit_weight_4_regular() {
                     return None;
                 }
                 let n = graph.num_nodes();
@@ -340,33 +471,29 @@ impl Grid {
             }
             None => detect_signed_torus_dimensions(graph)?,
         };
-        let Adjacency::UnitDeg4(adj4) = graph.adj() else {
-            return None;
-        };
         let n = width * height;
-        if adj4.len() != n {
-            return None;
-        }
-        let n_words = n.div_ceil(64);
-        let mut prefer_cut_h = vec![0u64; n_words];
-        let mut prefer_cut_v = vec![0u64; n_words];
-        let mut positive = 0i64;
-        for y in 0..height {
-            let row = y * width;
-            let next_row = if y + 1 == height { 0 } else { row + width };
-            for x in 0..width {
-                let u = row + x;
-                let right = row + if x + 1 == width { 0 } else { x + 1 };
-                let down = next_row + x;
-                let h_pos = lookup_prefer_cut(&adj4[u], right)?;
-                let v_pos = lookup_prefer_cut(&adj4[u], down)?;
-                let word_idx = u >> 6;
-                let shift = u & 63;
-                prefer_cut_h[word_idx] |= u64::from(h_pos) << shift;
-                prefer_cut_v[word_idx] |= u64::from(v_pos) << shift;
-                positive += i64::from(h_pos) + i64::from(v_pos);
+        let (prefer_cut_h, prefer_cut_v, positive) = match graph.adj() {
+            Adjacency::UnitDeg4(adj4) => {
+                if adj4.len() != n {
+                    return None;
+                }
+                fill_prefer_cuts(width, height, |u, target| {
+                    lookup_prefer_cut(&adj4[u], target)
+                })?
             }
-        }
+            Adjacency::Csr {
+                offsets,
+                nbr_idx,
+                nbr_w,
+            } => {
+                if !validate_csr_deg4_buffers(offsets, nbr_idx, nbr_w, n) {
+                    return None;
+                }
+                fill_prefer_cuts(width, height, |u, target| {
+                    lookup_prefer_cut_csr(offsets, nbr_idx, nbr_w, u, target)
+                })?
+            }
+        };
         let defects = odd_face_defects_packed(width, height, &prefer_cut_h, &prefer_cut_v);
         Some(Self {
             width,
@@ -1046,5 +1173,32 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn verify_matches_graph_accepts_matching_csr_and_rejects_mismatch() {
+        let (n, edges) = generate_torus_edges(TorusDim::D2, 4, 19).unwrap();
+        let g_csr = Graph::from_edges_csr(n, edges.clone()).unwrap();
+        let g_unit = Graph::from_edges(n, edges).unwrap();
+        assert!(!g_csr.uses_unit_deg4_storage());
+        assert!(g_unit.uses_unit_deg4_storage());
+
+        let (dec_csr, rep_csr) = certify_torus_graph(&g_csr, 1, 19, true).unwrap().unwrap();
+        let (dec_unit, _rep_unit) = certify_torus_graph(&g_unit, 1, 19, true).unwrap().unwrap();
+        assert_eq!(dec_csr, dec_unit);
+        assert!(rep_csr.verify_matches_graph(&g_csr).is_ok());
+        assert!(rep_csr.verify_matches_graph(&g_unit).is_err());
+
+        let mut flipped_h = rep_csr.prefer_cut_h().to_vec();
+        flipped_h[0] ^= 1;
+        let bad = rep_csr.clone().with_test_overrides(
+            rep_csr.width(),
+            rep_csr.height(),
+            flipped_h,
+            rep_csr.upper_bound(),
+            rep_csr.graph_id(),
+            true,
+        );
+        assert!(bad.verify_matches_graph(&g_csr).is_err());
     }
 }

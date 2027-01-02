@@ -13,12 +13,41 @@ pub enum TopologyClass {
     GeneralSparse,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RecognizedTopology {
+    SignedTorus2D { width: usize, height: usize },
+    None,
+}
+
+impl RecognizedTopology {
+    pub fn recognize(graph: &Graph) -> Self {
+        match detect_signed_torus_dimensions(graph) {
+            Some((width, height)) => Self::SignedTorus2D { width, height },
+            None => Self::None,
+        }
+    }
+
+    #[inline]
+    pub const fn signed_torus_2d(self) -> Option<(usize, usize)> {
+        match self {
+            Self::SignedTorus2D { width, height } => Some((width, height)),
+            Self::None => None,
+        }
+    }
+
+    #[inline]
+    pub const fn is_validated_periodic(self) -> bool {
+        matches!(self, Self::SignedTorus2D { .. })
+    }
+}
+
 fn default_mean_abs_weight() -> f64 {
     1.0
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct GraphProfile {
+pub struct GraphFacts {
     pub num_nodes: usize,
     pub num_edges: usize,
     pub min_degree: usize,
@@ -35,11 +64,10 @@ pub struct GraphProfile {
     pub nonzero_fields: usize,
     pub field_min: i32,
     pub field_max: i32,
-    pub topology: TopologyClass,
 }
 
-impl GraphProfile {
-    pub fn analyze(graph: &Graph, coloring: &VertexColoring) -> Self {
+impl GraphFacts {
+    pub fn measure(graph: &Graph, coloring: &VertexColoring) -> Self {
         assert_eq!(
             coloring.graph_id(),
             graph.graph_id(),
@@ -81,24 +109,6 @@ impl GraphProfile {
         } else {
             1.0
         };
-        let has_non_unit_weight = !graph.unit_weights()
-            && (graph.weight_min().unsigned_abs() > 1 || graph.weight_max().unsigned_abs() > 1);
-
-        let topology = if graph.has_fields() {
-            TopologyClass::FieldIsing
-        } else if let Some((width, height)) = detect_signed_torus_dimensions(graph) {
-            TopologyClass::SignedTorus2D { width, height }
-        } else if has_non_unit_weight && graph.max_degree() <= 8 {
-            TopologyClass::WeightedBimodal2D
-        } else if coloring.is_bipartite()
-            && graph.unit_weights()
-            && graph.min_degree() == 6
-            && graph.max_degree() == 6
-        {
-            TopologyClass::Bipartite3D
-        } else {
-            TopologyClass::GeneralSparse
-        };
 
         Self {
             num_nodes: n,
@@ -116,7 +126,439 @@ impl GraphProfile {
             nonzero_fields: graph.nonzero_fields(),
             field_min: graph.field_min(),
             field_max: graph.field_max(),
+        }
+    }
+
+    #[inline]
+    pub fn has_non_unit_weights(&self) -> bool {
+        !self.unit_weights
+            && (self.weight_min.unsigned_abs() > 1 || self.weight_max.unsigned_abs() > 1)
+    }
+
+    #[inline]
+    pub fn is_4_regular_unit_field_free(&self) -> bool {
+        !self.has_fields
+            && self.num_nodes > 0
+            && self.unit_weights
+            && self.min_degree == 4
+            && self.max_degree == 4
+    }
+
+    #[inline]
+    pub fn is_bipartite_4_regular_unit_field_free(&self) -> bool {
+        self.is_bipartite && self.is_4_regular_unit_field_free()
+    }
+
+    #[inline]
+    pub fn max_abs_weight(&self) -> u32 {
+        self.weight_min
+            .unsigned_abs()
+            .max(self.weight_max.unsigned_abs())
+    }
+
+    #[inline]
+    pub fn max_abs_field(&self) -> u32 {
+        self.field_min
+            .unsigned_abs()
+            .max(self.field_max.unsigned_abs())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackendCapabilities {
+    pub torus_certification_eligible: bool,
+    pub packed_msc_eligible: bool,
+    pub unit_deg4_fast_path: bool,
+}
+
+impl BackendCapabilities {
+    pub fn mathematical(facts: &GraphFacts, recognized: RecognizedTopology) -> Self {
+        Self {
+            torus_certification_eligible: recognized.is_validated_periodic() && !facts.has_fields,
+            packed_msc_eligible: facts.is_bipartite_4_regular_unit_field_free(),
+            unit_deg4_fast_path: false,
+        }
+    }
+
+    pub fn from_graph(
+        graph: &Graph,
+        facts: &GraphFacts,
+        recognized: RecognizedTopology,
+    ) -> Self {
+        let mut caps = Self::mathematical(facts, recognized);
+        caps.unit_deg4_fast_path = graph.uses_unit_deg4_storage();
+        caps
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GraphProfile {
+    pub num_nodes: usize,
+    pub num_edges: usize,
+    pub min_degree: usize,
+    pub max_degree: usize,
+    pub mean_degree: f64,
+    pub is_bipartite: bool,
+    pub vertex_colors: usize,
+    pub weight_min: i32,
+    pub weight_max: i32,
+    #[serde(default = "default_mean_abs_weight")]
+    pub mean_abs_weight: f64,
+    pub unit_weights: bool,
+    pub has_fields: bool,
+    pub nonzero_fields: usize,
+    pub field_min: i32,
+    pub field_max: i32,
+    pub topology: TopologyClass,
+}
+
+impl GraphProfile {
+    pub fn analyze(graph: &Graph, coloring: &VertexColoring) -> Self {
+        let facts = GraphFacts::measure(graph, coloring);
+        let recognized = RecognizedTopology::recognize(graph);
+        let topology = RoutingPolicy::classify(&facts, recognized);
+        Self::from_facts_and_topology(facts, topology)
+    }
+
+    pub fn from_facts_and_topology(facts: GraphFacts, topology: TopologyClass) -> Self {
+        Self {
+            num_nodes: facts.num_nodes,
+            num_edges: facts.num_edges,
+            min_degree: facts.min_degree,
+            max_degree: facts.max_degree,
+            mean_degree: facts.mean_degree,
+            is_bipartite: facts.is_bipartite,
+            vertex_colors: facts.vertex_colors,
+            weight_min: facts.weight_min,
+            weight_max: facts.weight_max,
+            mean_abs_weight: facts.mean_abs_weight,
+            unit_weights: facts.unit_weights,
+            has_fields: facts.has_fields,
+            nonzero_fields: facts.nonzero_fields,
+            field_min: facts.field_min,
+            field_max: facts.field_max,
             topology,
+        }
+    }
+
+    pub fn facts(&self) -> GraphFacts {
+        GraphFacts {
+            num_nodes: self.num_nodes,
+            num_edges: self.num_edges,
+            min_degree: self.min_degree,
+            max_degree: self.max_degree,
+            mean_degree: self.mean_degree,
+            is_bipartite: self.is_bipartite,
+            vertex_colors: self.vertex_colors,
+            weight_min: self.weight_min,
+            weight_max: self.weight_max,
+            mean_abs_weight: self.mean_abs_weight,
+            unit_weights: self.unit_weights,
+            has_fields: self.has_fields,
+            nonzero_fields: self.nonzero_fields,
+            field_min: self.field_min,
+            field_max: self.field_max,
+        }
+    }
+
+    pub fn recognized_topology(&self) -> RecognizedTopology {
+        match self.topology {
+            TopologyClass::SignedTorus2D { width, height } if !self.has_fields => {
+                RecognizedTopology::SignedTorus2D { width, height }
+            }
+            _ => RecognizedTopology::None,
+        }
+    }
+
+    pub fn mathematical_capabilities(&self) -> BackendCapabilities {
+        let facts = self.facts();
+        let recognized = self.recognized_topology();
+        BackendCapabilities::mathematical(&facts, recognized)
+    }
+
+    pub fn capabilities(&self, graph: &Graph) -> BackendCapabilities {
+        let facts = self.facts();
+        let recognized = RecognizedTopology::recognize(graph);
+        BackendCapabilities::from_graph(graph, &facts, recognized)
+    }
+}
+
+pub struct RoutingPolicy;
+
+impl RoutingPolicy {
+    pub fn classify(facts: &GraphFacts, recognized: RecognizedTopology) -> TopologyClass {
+        if facts.has_fields {
+            TopologyClass::FieldIsing
+        } else if let RecognizedTopology::SignedTorus2D { width, height } = recognized {
+            TopologyClass::SignedTorus2D { width, height }
+        } else if facts.has_non_unit_weights()
+            && facts.num_nodes >= 4
+            && facts.min_degree >= 2
+            && facts.max_degree <= 8
+        {
+            TopologyClass::WeightedBimodal2D
+        } else if facts.is_bipartite
+            && facts.unit_weights
+            && facts.min_degree == 6
+            && facts.max_degree == 6
+            && facts.num_nodes >= 12
+        {
+            TopologyClass::Bipartite3D
+        } else {
+            TopologyClass::GeneralSparse
+        }
+    }
+
+    pub fn route(
+        facts: &GraphFacts,
+        recognized: RecognizedTopology,
+        capabilities: &BackendCapabilities,
+        certify_enabled: bool,
+    ) -> SolveConfig {
+        let topology = Self::classify(facts, recognized);
+        Self::route_for_class(facts, topology, capabilities, certify_enabled)
+    }
+
+    fn route_for_class(
+        facts: &GraphFacts,
+        topology: TopologyClass,
+        capabilities: &BackendCapabilities,
+        certify_enabled: bool,
+    ) -> SolveConfig {
+        let char_scale = if facts.mean_abs_weight.is_finite() && facts.mean_abs_weight > 0.0 {
+            facts.mean_abs_weight
+        } else {
+            1.0
+        };
+        let auto_temp = 0.46 * char_scale;
+        let enable_rcm_reorder = facts.num_nodes >= RCM_MIN_NODES;
+        match topology {
+            TopologyClass::SignedTorus2D { .. } => {
+                let n = facts.num_nodes;
+                let replicas = if n <= 1_500 {
+                    32
+                } else if n < 150_000 {
+                    64
+                } else {
+                    128
+                };
+                let sweeps = if n >= 150_000 { 8192 } else { 4096 };
+                let certify_torus = certify_enabled && capabilities.torus_certification_eligible;
+                if certify_torus {
+                    SolveConfig {
+                        kernel: KernelKind::S1,
+                        replicas,
+                        sweeps,
+                        warmup_sweeps: 64,
+                        interval: 64,
+                        alpha_deg: 3.5,
+                        temperature: auto_temp,
+                        temp_final: None,
+                        quench: false,
+                        no_rgcx: false,
+                        s3_random_cuts: 4,
+                        pair_schedule: PairSchedule::Butterfly2,
+                        certify_torus: true,
+                        certify_attempts: 1,
+                        warm_start_mwpm: true,
+                        warm_start_jitter_deg: 5.0,
+                        warm_start_random_frac: 0.50,
+                        kw_windows: 0,
+                        enable_rcm_reorder,
+                    }
+                } else {
+                    SolveConfig {
+                        kernel: KernelKind::S1,
+                        replicas,
+                        sweeps,
+                        warmup_sweeps: if n <= 1_500 { 64 } else { 256 },
+                        interval: 64,
+                        alpha_deg: 1.5,
+                        temperature: auto_temp,
+                        temp_final: None,
+                        quench: false,
+                        no_rgcx: false,
+                        s3_random_cuts: 4,
+                        pair_schedule: PairSchedule::Butterfly2,
+                        certify_torus: false,
+                        certify_attempts: 1,
+                        warm_start_mwpm: false,
+                        warm_start_jitter_deg: 5.0,
+                        warm_start_random_frac: 0.50,
+                        kw_windows: 0,
+                        enable_rcm_reorder,
+                    }
+                }
+            }
+            TopologyClass::WeightedBimodal2D => {
+                let max_w = facts.max_abs_weight();
+                let alpha_deg = if max_w <= 4 {
+                    0.5
+                } else {
+                    2.0 / (max_w as f64)
+                };
+                SolveConfig {
+                    kernel: KernelKind::S3,
+                    replicas: 48,
+                    sweeps: 4096,
+                    warmup_sweeps: 256,
+                    interval: 128,
+                    alpha_deg,
+                    temperature: auto_temp,
+                    temp_final: None,
+                    quench: false,
+                    no_rgcx: false,
+                    s3_random_cuts: 4,
+                    pair_schedule: PairSchedule::Butterfly2,
+                    certify_torus: false,
+                    certify_attempts: 1,
+                    warm_start_mwpm: false,
+                    warm_start_jitter_deg: 5.0,
+                    warm_start_random_frac: 0.50,
+                    kw_windows: 0,
+                    enable_rcm_reorder,
+                }
+            }
+            TopologyClass::Bipartite3D => SolveConfig {
+                kernel: KernelKind::S1,
+                replicas: 64,
+                sweeps: 4096,
+                warmup_sweeps: 256,
+                interval: 128,
+                alpha_deg: 7.0,
+                temperature: auto_temp,
+                temp_final: None,
+                quench: false,
+                no_rgcx: false,
+                s3_random_cuts: 4,
+                pair_schedule: PairSchedule::Butterfly2,
+                certify_torus: false,
+                certify_attempts: 1,
+                warm_start_mwpm: false,
+                warm_start_jitter_deg: 5.0,
+                warm_start_random_frac: 0.50,
+                kw_windows: 0,
+                enable_rcm_reorder,
+            },
+            TopologyClass::FieldIsing => {
+                let max_w = facts.max_abs_weight();
+                let max_h = facts.max_abs_field();
+                let max_coeff = max_w.max(max_h).max(1);
+                if facts.unit_weights && max_coeff <= 4 {
+                    SolveConfig {
+                        kernel: KernelKind::S1,
+                        replicas: 64,
+                        sweeps: 4096,
+                        warmup_sweeps: 256,
+                        interval: 64,
+                        alpha_deg: 2.0,
+                        temperature: auto_temp,
+                        temp_final: None,
+                        quench: false,
+                        no_rgcx: false,
+                        s3_random_cuts: 4,
+                        pair_schedule: PairSchedule::Butterfly2,
+                        certify_torus: false,
+                        certify_attempts: 1,
+                        warm_start_mwpm: false,
+                        warm_start_jitter_deg: 5.0,
+                        warm_start_random_frac: 0.50,
+                        kw_windows: 0,
+                        enable_rcm_reorder,
+                    }
+                } else if facts.mean_degree >= 10.0 || facts.vertex_colors >= 8 {
+                    let mut alpha_deg = 1.5 / char_scale;
+                    if max_w > 0 {
+                        alpha_deg = alpha_deg.min(4.0 / (max_w as f64));
+                    }
+                    if max_h > 0 {
+                        alpha_deg = alpha_deg.min(30.0 / (max_h as f64));
+                    }
+                    SolveConfig {
+                        kernel: KernelKind::S1,
+                        replicas: 64,
+                        sweeps: 2048,
+                        warmup_sweeps: 256,
+                        interval: 64,
+                        alpha_deg,
+                        temperature: auto_temp,
+                        temp_final: None,
+                        quench: false,
+                        no_rgcx: false,
+                        s3_random_cuts: 4,
+                        pair_schedule: PairSchedule::Butterfly2,
+                        certify_torus: false,
+                        certify_attempts: 1,
+                        warm_start_mwpm: false,
+                        warm_start_jitter_deg: 5.0,
+                        warm_start_random_frac: 0.50,
+                        kw_windows: 0,
+                        enable_rcm_reorder,
+                    }
+                } else {
+                    let alpha_deg = if max_coeff <= 4 {
+                        0.5
+                    } else {
+                        let mut a = 2.0 / char_scale;
+                        if max_w > 0 {
+                            a = a.min(4.0 / (max_w as f64));
+                        }
+                        if max_h > 0 {
+                            a = a.min(30.0 / (max_h as f64));
+                        }
+                        a
+                    };
+                    SolveConfig {
+                        kernel: KernelKind::S3,
+                        replicas: 48,
+                        sweeps: 4096,
+                        warmup_sweeps: 256,
+                        interval: 128,
+                        alpha_deg,
+                        temperature: auto_temp,
+                        temp_final: None,
+                        quench: false,
+                        no_rgcx: false,
+                        s3_random_cuts: 4,
+                        pair_schedule: PairSchedule::Butterfly2,
+                        certify_torus: false,
+                        certify_attempts: 1,
+                        warm_start_mwpm: false,
+                        warm_start_jitter_deg: 5.0,
+                        warm_start_random_frac: 0.50,
+                        kw_windows: 0,
+                        enable_rcm_reorder,
+                    }
+                }
+            }
+            TopologyClass::GeneralSparse => {
+                let max_w = facts.max_abs_weight();
+                let mut alpha_deg = 1.5 / char_scale;
+                if max_w > 0 {
+                    alpha_deg = alpha_deg.min(4.0 / (max_w as f64));
+                }
+                SolveConfig {
+                    kernel: KernelKind::S1,
+                    replicas: 64,
+                    sweeps: 2048,
+                    warmup_sweeps: 256,
+                    interval: 64,
+                    alpha_deg,
+                    temperature: auto_temp,
+                    temp_final: None,
+                    quench: false,
+                    no_rgcx: false,
+                    s3_random_cuts: 4,
+                    pair_schedule: PairSchedule::Butterfly2,
+                    certify_torus: false,
+                    certify_attempts: 1,
+                    warm_start_mwpm: false,
+                    warm_start_jitter_deg: 5.0,
+                    warm_start_random_frac: 0.50,
+                    kw_windows: 0,
+                    enable_rcm_reorder,
+                }
+            }
         }
     }
 }
@@ -226,252 +668,9 @@ impl SolveConfig {
     }
 
     pub fn auto_for(profile: &GraphProfile, certify_enabled: bool) -> Self {
-        let char_scale = if profile.mean_abs_weight.is_finite() && profile.mean_abs_weight > 0.0 {
-            profile.mean_abs_weight
-        } else {
-            1.0
-        };
-        let auto_temp = 0.46 * char_scale;
-        let enable_rcm_reorder = profile.num_nodes >= RCM_MIN_NODES;
-        match profile.topology {
-            TopologyClass::SignedTorus2D { .. } => {
-                let n = profile.num_nodes;
-                let replicas = if n <= 1_500 {
-                    32
-                } else if n < 150_000 {
-                    64
-                } else {
-                    128
-                };
-                let sweeps = if n >= 150_000 { 8192 } else { 4096 };
-                if certify_enabled {
-                    Self {
-                        kernel: KernelKind::S1,
-                        replicas,
-                        sweeps,
-                        warmup_sweeps: 64,
-                        interval: 64,
-                        alpha_deg: 3.5,
-                        temperature: auto_temp,
-                        temp_final: None,
-                        quench: false,
-                        no_rgcx: false,
-                        s3_random_cuts: 4,
-                        pair_schedule: PairSchedule::Butterfly2,
-                        certify_torus: true,
-                        certify_attempts: 1,
-                        warm_start_mwpm: true,
-                        warm_start_jitter_deg: 5.0,
-                        warm_start_random_frac: 0.50,
-                        kw_windows: 0,
-                        enable_rcm_reorder,
-                    }
-                } else {
-                    Self {
-                        kernel: KernelKind::S1,
-                        replicas,
-                        sweeps,
-                        warmup_sweeps: if n <= 1_500 { 64 } else { 256 },
-                        interval: 64,
-                        alpha_deg: 1.5,
-                        temperature: auto_temp,
-                        temp_final: None,
-                        quench: false,
-                        no_rgcx: false,
-                        s3_random_cuts: 4,
-                        pair_schedule: PairSchedule::Butterfly2,
-                        certify_torus: false,
-                        certify_attempts: 1,
-                        warm_start_mwpm: false,
-                        warm_start_jitter_deg: 5.0,
-                        warm_start_random_frac: 0.50,
-                        kw_windows: 0,
-                        enable_rcm_reorder,
-                    }
-                }
-            }
-            TopologyClass::WeightedBimodal2D => {
-                let max_w = profile
-                    .weight_min
-                    .unsigned_abs()
-                    .max(profile.weight_max.unsigned_abs());
-                let alpha_deg = if max_w <= 4 {
-                    0.5
-                } else {
-                    2.0 / (max_w as f64)
-                };
-                Self {
-                    kernel: KernelKind::S3,
-                    replicas: 48,
-                    sweeps: 4096,
-                    warmup_sweeps: 256,
-                    interval: 128,
-                    alpha_deg,
-                    temperature: auto_temp,
-                    temp_final: None,
-                    quench: false,
-                    no_rgcx: false,
-                    s3_random_cuts: 4,
-                    pair_schedule: PairSchedule::Butterfly2,
-                    certify_torus: false,
-                    certify_attempts: 1,
-                    warm_start_mwpm: false,
-                    warm_start_jitter_deg: 5.0,
-                    warm_start_random_frac: 0.50,
-                    kw_windows: 0,
-                    enable_rcm_reorder,
-                }
-            }
-            TopologyClass::Bipartite3D => Self {
-                kernel: KernelKind::S1,
-                replicas: 64,
-                sweeps: 4096,
-                warmup_sweeps: 256,
-                interval: 128,
-                alpha_deg: 7.0,
-                temperature: auto_temp,
-                temp_final: None,
-                quench: false,
-                no_rgcx: false,
-                s3_random_cuts: 4,
-                pair_schedule: PairSchedule::Butterfly2,
-                certify_torus: false,
-                certify_attempts: 1,
-                warm_start_mwpm: false,
-                warm_start_jitter_deg: 5.0,
-                warm_start_random_frac: 0.50,
-                kw_windows: 0,
-                enable_rcm_reorder,
-            },
-            TopologyClass::FieldIsing => {
-                let max_w = profile
-                    .weight_min
-                    .unsigned_abs()
-                    .max(profile.weight_max.unsigned_abs());
-                let max_h = profile
-                    .field_min
-                    .unsigned_abs()
-                    .max(profile.field_max.unsigned_abs());
-                let max_coeff = max_w.max(max_h).max(1);
-                if profile.unit_weights && max_coeff <= 4 {
-                    Self {
-                        kernel: KernelKind::S1,
-                        replicas: 64,
-                        sweeps: 4096,
-                        warmup_sweeps: 256,
-                        interval: 64,
-                        alpha_deg: 2.0,
-                        temperature: auto_temp,
-                        temp_final: None,
-                        quench: false,
-                        no_rgcx: false,
-                        s3_random_cuts: 4,
-                        pair_schedule: PairSchedule::Butterfly2,
-                        certify_torus: false,
-                        certify_attempts: 1,
-                        warm_start_mwpm: false,
-                        warm_start_jitter_deg: 5.0,
-                        warm_start_random_frac: 0.50,
-                        kw_windows: 0,
-                        enable_rcm_reorder,
-                    }
-                } else if profile.mean_degree >= 10.0 || profile.vertex_colors >= 8 {
-                    let mut alpha_deg = 1.5 / char_scale;
-                    if max_w > 0 {
-                        alpha_deg = alpha_deg.min(4.0 / (max_w as f64));
-                    }
-                    if max_h > 0 {
-                        alpha_deg = alpha_deg.min(30.0 / (max_h as f64));
-                    }
-                    Self {
-                        kernel: KernelKind::S1,
-                        replicas: 64,
-                        sweeps: 2048,
-                        warmup_sweeps: 256,
-                        interval: 64,
-                        alpha_deg,
-                        temperature: auto_temp,
-                        temp_final: None,
-                        quench: false,
-                        no_rgcx: false,
-                        s3_random_cuts: 4,
-                        pair_schedule: PairSchedule::Butterfly2,
-                        certify_torus: false,
-                        certify_attempts: 1,
-                        warm_start_mwpm: false,
-                        warm_start_jitter_deg: 5.0,
-                        warm_start_random_frac: 0.50,
-                        kw_windows: 0,
-                        enable_rcm_reorder,
-                    }
-                } else {
-                    let alpha_deg = if max_coeff <= 4 {
-                        0.5
-                    } else {
-                        let mut a = 2.0 / char_scale;
-                        if max_w > 0 {
-                            a = a.min(4.0 / (max_w as f64));
-                        }
-                        if max_h > 0 {
-                            a = a.min(30.0 / (max_h as f64));
-                        }
-                        a
-                    };
-                    Self {
-                        kernel: KernelKind::S3,
-                        replicas: 48,
-                        sweeps: 4096,
-                        warmup_sweeps: 256,
-                        interval: 128,
-                        alpha_deg,
-                        temperature: auto_temp,
-                        temp_final: None,
-                        quench: false,
-                        no_rgcx: false,
-                        s3_random_cuts: 4,
-                        pair_schedule: PairSchedule::Butterfly2,
-                        certify_torus: false,
-                        certify_attempts: 1,
-                        warm_start_mwpm: false,
-                        warm_start_jitter_deg: 5.0,
-                        warm_start_random_frac: 0.50,
-                        kw_windows: 0,
-                        enable_rcm_reorder,
-                    }
-                }
-            }
-            TopologyClass::GeneralSparse => {
-                let max_w = profile
-                    .weight_min
-                    .unsigned_abs()
-                    .max(profile.weight_max.unsigned_abs());
-                let mut alpha_deg = 1.5 / char_scale;
-                if max_w > 0 {
-                    alpha_deg = alpha_deg.min(4.0 / (max_w as f64));
-                }
-                Self {
-                    kernel: KernelKind::S1,
-                    replicas: 64,
-                    sweeps: 2048,
-                    warmup_sweeps: 256,
-                    interval: 64,
-                    alpha_deg,
-                    temperature: auto_temp,
-                    temp_final: None,
-                    quench: false,
-                    no_rgcx: false,
-                    s3_random_cuts: 4,
-                    pair_schedule: PairSchedule::Butterfly2,
-                    certify_torus: false,
-                    certify_attempts: 1,
-                    warm_start_mwpm: false,
-                    warm_start_jitter_deg: 5.0,
-                    warm_start_random_frac: 0.50,
-                    kw_windows: 0,
-                    enable_rcm_reorder,
-                }
-            }
-        }
+        let facts = profile.facts();
+        let capabilities = profile.mathematical_capabilities();
+        RoutingPolicy::route_for_class(&facts, profile.topology, &capabilities, certify_enabled)
     }
 
     pub fn validate(&self) -> Result<(), String> {
