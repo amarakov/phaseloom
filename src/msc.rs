@@ -174,7 +174,7 @@ fn validate_msc_graph_shape(graph: &Graph) -> Result<usize, String> {
             for u in 0..n {
                 let lo = offsets[u] as usize;
                 let hi = offsets[u + 1] as usize;
-                if hi - lo != 4 {
+                if hi.checked_sub(lo) != Some(4) {
                     return Err(
                         "metropolis-msc requires a bipartite 4-regular +-1 graph".to_string(),
                     );
@@ -610,7 +610,7 @@ impl MscBipartiteGraph {
                     for i in 0..n {
                         let lo = offsets[i] as usize;
                         let hi = offsets[i + 1] as usize;
-                        if hi - lo != 4 {
+                        if hi.checked_sub(lo) != Some(4) {
                             return delta_cut;
                         }
                         let si = (bits[i >> 6] >> (i & 63)) & 1;
@@ -1219,16 +1219,19 @@ impl MscBatchState {
         }
         let effective_words = n.div_ceil(64);
         let mut active_lanes = [0usize; 64];
+        let mut active_rng_mask = 0u64;
         let mut num_rng = 0usize;
         for lane in 0..active {
             if ((rng_lane_mask >> lane) & 1) != 0 {
                 active_lanes[num_rng] = lane;
+                active_rng_mask |= 1u64 << lane;
                 num_rng += 1;
             }
         }
         if num_rng == 0 {
             return;
         }
+        let keep_mask = !active_rng_mask;
         let mut rngs: [FastXoshiro256Pp; 64] = std::array::from_fn(|i| {
             let lane = if i < num_rng { active_lanes[i] } else { 0 };
             FastXoshiro256Pp::seed_from_u64(seed.wrapping_add((lane_base + lane) as u64))
@@ -1254,9 +1257,11 @@ impl MscBatchState {
                 let entry = graph.orig_to_sub[base + bit_pos];
                 let local = (entry & INDEX_MASK_U32) as usize;
                 if (entry & SIGN_BIT_U32) == 0 {
-                    self.even_spins[local] = word;
+                    self.even_spins[local] =
+                        (self.even_spins[local] & keep_mask) | (word & active_rng_mask);
                 } else {
-                    self.odd_spins[local] = word;
+                    self.odd_spins[local] =
+                        (self.odd_spins[local] & keep_mask) | (word & active_rng_mask);
                 }
             }
         }
@@ -3424,6 +3429,13 @@ mod tests {
 
             assert_eq!(st_full.even_spins, st_dir.even_spins);
             assert_eq!(st_full.odd_spins, st_dir.odd_spins);
+
+            let mut st_pre = MscBatchState::new(&msc_g, 77);
+            st_pre.pack_single_lane_par(&msc_g, 0, &ov0_m, par);
+            st_pre.pack_single_lane_par(&msc_g, 7, &ov7_m, par);
+            st_pre.pack_random_lanes(&msc_g, seed, 0, r, rng_mask, last_mask);
+            assert_eq!(st_full.even_spins, st_pre.even_spins);
+            assert_eq!(st_full.odd_spins, st_pre.odd_spins);
 
             let cuts_seq = st_dir.evaluate_cuts(&msc_g, false);
             let cuts_par = st_dir.evaluate_cuts(&msc_g, true);

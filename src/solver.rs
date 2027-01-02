@@ -399,7 +399,19 @@ impl PreparedSolver {
             && self.msc_graph.is_some()
             && (cfg.no_rgcx || replicas < 2)
         {
-            words.saturating_mul(8)
+            let warm_scratch_vecs = if cfg.warm_start_mwpm && self.torus_repair.is_some() {
+                let rand_frac = cfg.warm_start_random_frac.clamp(0.0, 1.0);
+                let n_warm =
+                    (((1.0 - rand_frac) * (replicas as f64)).round() as usize).min(replicas);
+                let warm_workers = workers.min(n_warm.div_ceil(64));
+                let vecs_per_worker = if self.new_to_old.is_some() { 2 } else { 1 };
+                warm_workers.saturating_mul(vecs_per_worker)
+            } else {
+                0
+            };
+            1usize
+                .saturating_add(warm_scratch_vecs)
+                .saturating_mul(words.saturating_mul(8))
         } else {
             replicas
                 .saturating_add(1)
@@ -3211,6 +3223,7 @@ fn run_msc_trial_no_rgcx(
     if best_cut_overall == i64::MIN {
         best_cut_overall = graph.calculate_cut_bits(&best_bits_overall);
     }
+    drop(batches);
     timing.total_s = t_run.elapsed().as_secs_f64();
     let best_bits_orig = prepared.into_unpermuted_old_bits(best_bits_overall);
     let fingerprint = compute_state_fingerprint(best_cut_overall, &cuts, &best_bits_orig);
@@ -3460,7 +3473,7 @@ fn run_msc_trial(
 
         let mut cur_pass = RgcxPassStats::default();
         let mut dirty_replicas: Vec<bool> = Vec::new();
-        if !(cfg.no_rgcx || r < 2 || (stop_on_target && first_hit.is_some())) {
+        if !(stop_on_target && first_hit.is_some()) {
             let eng = engine.get_or_insert_with(|| RgcxEngine::new(graph, r, parallel));
             let t2 = Instant::now();
             let (ps, dirty) = eng.run_pass(graph, &mut replicas, parallel, cfg.pair_schedule);
@@ -3505,7 +3518,7 @@ fn run_msc_trial(
             break;
         }
 
-        if sweep < total_sweeps && !cfg.no_rgcx && cur_pass.exchanged_clusters > 0 {
+        if sweep < total_sweeps && cur_pass.exchanged_clusters > 0 {
             let t3 = Instant::now();
             let pack_dirty =
                 |((b, batch), rep_chunk): ((usize, &mut MscBatchState), &[RgcxReplica<()>])| {
