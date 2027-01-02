@@ -88,6 +88,35 @@ pub struct CheckpointSummary {
     pub hit_rate: f64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CertificationOutcome {
+    CertifiedDirect,
+    CertifiedSeam,
+    CertifiedKw,
+    CertifiedByHeuristic,
+    NotCertified,
+}
+
+impl CertificationOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CertificationOutcome::CertifiedDirect => "certified_direct",
+            CertificationOutcome::CertifiedSeam => "certified_seam",
+            CertificationOutcome::CertifiedKw => "certified_kw",
+            CertificationOutcome::CertifiedByHeuristic => "certified_by_heuristic",
+            CertificationOutcome::NotCertified => "not_certified",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct HitStatistics {
+    pub hits: usize,
+    pub trials: usize,
+    pub hit_rate: f64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CertificationSummary {
     pub supported_torus: bool,
@@ -100,13 +129,16 @@ pub struct CertificationSummary {
     pub certify_time_s: f64,
     pub certified_direct: bool,
     pub certified_optimal: bool,
+    pub outcome: CertificationOutcome,
     pub optimality_gap: Option<i64>,
     pub first_feasible_try: Option<usize>,
     pub winding: Option<[bool; 2]>,
     pub warm_start_used: bool,
+    pub warm_start_replicas: usize,
     pub kw_windows_requested: usize,
     pub kw_windows_run: usize,
     pub kw_time_s: f64,
+    pub kw_init_cut: Option<i64>,
     pub kw_best_cut: Option<i64>,
     pub kw_certified: bool,
 }
@@ -122,6 +154,8 @@ pub struct SolveBatchReport {
     pub trials: usize,
     pub base_seed: u64,
     pub target_cut: Option<i64>,
+    pub requested_target: Option<i64>,
+    pub effective_stop_target: Option<i64>,
     pub stop_on_target: bool,
     pub batch_wall_s: f64,
     pub mean_trial_wall_s: f64,
@@ -131,6 +165,7 @@ pub struct SolveBatchReport {
     pub min_cut: i64,
     pub hits: usize,
     pub hit_rate: f64,
+    pub hit_statistics: Option<HitStatistics>,
     pub dynamics_pct: f64,
     pub align_pct: f64,
     pub rgcx_pct: f64,
@@ -246,6 +281,11 @@ impl PreparedSolver {
         } else {
             (None, None)
         };
+        let torus_repair = if kernel == KernelKind::S3 {
+            None
+        } else {
+            torus_repair
+        };
         Ok(Self {
             graph,
             coloring,
@@ -258,6 +298,32 @@ impl PreparedSolver {
             torus_repair,
             kw_seed_bits: None,
         })
+    }
+
+    pub fn warm_start_replicas(&self, cfg: &SolveConfig) -> usize {
+        let r = cfg.replicas;
+        if r == 0 {
+            return 0;
+        }
+        match cfg.kernel {
+            KernelKind::S3 => {
+                if self.kw_seed_bits.is_some() {
+                    r.min(2)
+                } else {
+                    0
+                }
+            }
+            KernelKind::S1 | KernelKind::MetropolisMsc => {
+                let n_mwpm = if cfg.warm_start_mwpm && self.torus_repair.is_some() {
+                    let rand_frac = cfg.warm_start_random_frac.clamp(0.0, 1.0);
+                    (((1.0 - rand_frac) * (r as f64)).round() as usize).min(r)
+                } else {
+                    0
+                };
+                let n_kw = usize::from(self.kw_seed_bits.is_some());
+                n_mwpm.max(n_kw)
+            }
+        }
     }
 
     pub fn borrows_graph_coloring(&self) -> bool {
@@ -3020,6 +3086,29 @@ pub fn run_solve_batch(
     run_solve_batch_with_ram_policy(graph, coloring, profile, config, opts, false)
 }
 
+fn finalize_certification_from_best_cut(
+    cs: &mut CertificationSummary,
+    best_cut: i64,
+) -> Result<(), String> {
+    if let Some(u) = cs.upper_bound {
+        if best_cut > u {
+            return Err(format!(
+                "invariant violation: best_cut {} exceeds certified upper bound {}",
+                best_cut, u
+            ));
+        }
+        cs.optimality_gap = Some(u - best_cut);
+        if best_cut == u {
+            cs.certified_optimal = true;
+            cs.outcome = CertificationOutcome::CertifiedByHeuristic;
+        } else {
+            cs.certified_optimal = false;
+            cs.outcome = CertificationOutcome::NotCertified;
+        }
+    }
+    Ok(())
+}
+
 pub fn run_solve_batch_with_ram_policy(
     graph: Graph,
     coloring: VertexColoring,
@@ -3059,7 +3148,8 @@ pub fn run_solve_batch_with_ram_policy(
     let mut cert_summary: Option<CertificationSummary> = None;
     let mut repair_opt: Option<TorusMatchingRepair> = None;
     let mut kw_seed_opt: Option<Vec<u64>> = None;
-    let mut effective_target = opts.target_cut;
+    let requested_target = opts.target_cut;
+    let mut effective_stop_target = opts.target_cut;
     let mut effective_stop = opts.stop_on_target;
 
     if config.certify_torus {
@@ -3082,11 +3172,10 @@ pub fn run_solve_batch_with_ram_policy(
             let certify_time_s = t_cert.elapsed().as_secs_f64();
             let u = dec.upper_bound;
             let direct = dec.has_direct_witness;
-            if effective_target.is_none() {
-                effective_target = Some(u);
+            if effective_stop_target.is_none() {
+                effective_stop_target = Some(u);
                 effective_stop = true;
             }
-            let warm_start_used = config.warm_start_mwpm && !direct;
             let mut summary = CertificationSummary {
                 supported_torus: true,
                 width: Some(dec.width),
@@ -3098,13 +3187,20 @@ pub fn run_solve_batch_with_ram_policy(
                 certify_time_s,
                 certified_direct: direct,
                 certified_optimal: direct,
+                outcome: if direct {
+                    CertificationOutcome::CertifiedDirect
+                } else {
+                    CertificationOutcome::NotCertified
+                },
                 optimality_gap: if direct { Some(0) } else { None },
                 first_feasible_try: dec.first_feasible_try,
                 winding: Some(repair.winding()),
-                warm_start_used,
+                warm_start_used: false,
+                warm_start_replicas: 0,
                 kw_windows_requested: config.kw_windows,
                 kw_windows_run: 0,
                 kw_time_s: 0.0,
+                kw_init_cut: if direct { Some(u) } else { None },
                 kw_best_cut: if direct { Some(u) } else { None },
                 kw_certified: false,
             };
@@ -3119,16 +3215,19 @@ pub fn run_solve_batch_with_ram_policy(
                     parallel_mode: opts.parallel_mode,
                     trials: 0,
                     base_seed: opts.seed,
-                    target_cut: Some(u),
-                    stop_on_target: true,
+                    target_cut: effective_stop_target,
+                    requested_target,
+                    effective_stop_target,
+                    stop_on_target: effective_stop,
                     batch_wall_s: certify_time_s,
                     mean_trial_wall_s: 0.0,
                     best_cut: u,
                     best_ising_energy,
                     mean_cut: u as f64,
                     min_cut: u,
-                    hits: 1,
-                    hit_rate: 1.0,
+                    hits: 0,
+                    hit_rate: 0.0,
+                    hit_statistics: None,
                     dynamics_pct: 0.0,
                     align_pct: 0.0,
                     rgcx_pct: 0.0,
@@ -3138,55 +3237,82 @@ pub fn run_solve_batch_with_ram_policy(
                     trial_records: Vec::new(),
                 });
             }
-            if config.kw_windows > 0 && dec.width >= 4 && dec.height >= 4 {
-                let kw = solve_kw_from_repair_with_warm(
-                    &graph,
-                    &repair,
-                    torus_warm,
-                    config.kw_windows,
-                    cert_threads,
-                )?;
-                summary.kw_windows_run = kw.windows_run;
-                summary.kw_time_s = kw.elapsed_s;
-                summary.kw_best_cut = Some(kw.best_cut);
-                summary.kw_certified = kw.certified_optimal;
-                if kw.certified_optimal {
-                    summary.certified_optimal = true;
-                    summary.optimality_gap = Some(0);
-                    let best_ising_energy = graph.ising_energy_from_objective(u);
-                    return Ok(SolveBatchReport {
-                        profile,
-                        config,
-                        executed_kernel: "cert-kw".to_string(),
-                        cores_requested: opts.cores.max(1),
-                        cores_effective: opts.cores.max(1),
-                        parallel_mode: opts.parallel_mode,
-                        trials: 0,
-                        base_seed: opts.seed,
-                        target_cut: Some(u),
-                        stop_on_target: true,
-                        batch_wall_s: certify_time_s + kw.elapsed_s,
-                        mean_trial_wall_s: 0.0,
-                        best_cut: u,
-                        best_ising_energy,
-                        mean_cut: u as f64,
-                        min_cut: u,
-                        hits: 1,
-                        hit_rate: 1.0,
-                        dynamics_pct: 0.0,
-                        align_pct: 0.0,
-                        rgcx_pct: 0.0,
-                        mean_clusters_per_pair: 0.0,
-                        certification: Some(summary),
-                        checkpoint_curve: Vec::new(),
-                        trial_records: Vec::new(),
-                    });
+            let effective_kw_windows = if dec.width >= 4 && dec.height >= 4 {
+                config.kw_windows
+            } else {
+                0
+            };
+            let kw = solve_kw_from_repair_with_warm(
+                &graph,
+                &repair,
+                torus_warm,
+                effective_kw_windows,
+                cert_threads,
+            )?;
+            summary.kw_windows_run = kw.windows_run;
+            summary.kw_time_s = kw.elapsed_s;
+            summary.kw_init_cut = Some(kw.init_cut);
+            summary.kw_best_cut = Some(kw.best_cut);
+            summary.kw_certified = kw.certified_optimal && kw.windows_run > 0;
+            if kw.certified_optimal {
+                if kw.best_cut != u {
+                    return Err(format!(
+                        "invariant violation: certified witness cut {} != upper bound {}",
+                        kw.best_cut, u
+                    ));
                 }
+                summary.certified_optimal = true;
+                summary.outcome = if kw.windows_run == 0 {
+                    CertificationOutcome::CertifiedSeam
+                } else {
+                    CertificationOutcome::CertifiedKw
+                };
+                summary.optimality_gap = Some(0);
+                let executed_kernel = if kw.windows_run == 0 {
+                    "cert-seam"
+                } else {
+                    "cert-kw"
+                };
+                let best_ising_energy = graph.ising_energy_from_objective(u);
+                return Ok(SolveBatchReport {
+                    profile,
+                    config,
+                    executed_kernel: executed_kernel.to_string(),
+                    cores_requested: opts.cores.max(1),
+                    cores_effective: opts.cores.max(1),
+                    parallel_mode: opts.parallel_mode,
+                    trials: 0,
+                    base_seed: opts.seed,
+                    target_cut: effective_stop_target,
+                    requested_target,
+                    effective_stop_target,
+                    stop_on_target: effective_stop,
+                    batch_wall_s: certify_time_s + kw.elapsed_s,
+                    mean_trial_wall_s: 0.0,
+                    best_cut: u,
+                    best_ising_energy,
+                    mean_cut: u as f64,
+                    min_cut: u,
+                    hits: 0,
+                    hit_rate: 0.0,
+                    hit_statistics: None,
+                    dynamics_pct: 0.0,
+                    align_pct: 0.0,
+                    rgcx_pct: 0.0,
+                    mean_clusters_per_pair: 0.0,
+                    certification: Some(summary),
+                    checkpoint_curve: Vec::new(),
+                    trial_records: Vec::new(),
+                });
+            }
+            if config.kw_windows > 0 {
                 kw_seed_opt = Some(kw.best_bits);
             }
             cert_summary = Some(summary);
-            if config.warm_start_mwpm {
+            if config.warm_start_mwpm && config.kernel != KernelKind::S3 {
                 repair_opt = Some(repair);
+            } else {
+                drop(repair);
             }
         }
     }
@@ -3201,6 +3327,11 @@ pub fn run_solve_batch_with_ram_policy(
         config.enable_rcm_reorder,
     )?
     .with_kw_seed(kw_seed_opt);
+    let warm_start_replicas = prepared.warm_start_replicas(&config);
+    if let Some(ref mut cs) = cert_summary {
+        cs.warm_start_replicas = warm_start_replicas;
+        cs.warm_start_used = warm_start_replicas > 0;
+    }
     if !prepared.borrows_graph_coloring() {
         let empty = Graph::from_edges(0, Vec::new()).expect("empty graph");
         prepared.coloring = VertexColoring::compute(&empty);
@@ -3283,7 +3414,7 @@ pub fn run_solve_batch_with_ram_policy(
                         &config,
                         idx,
                         s,
-                        effective_target,
+                        effective_stop_target,
                         effective_stop,
                         par_inside,
                     )
@@ -3301,7 +3432,7 @@ pub fn run_solve_batch_with_ram_policy(
                             &config,
                             idx,
                             s,
-                            effective_target,
+                            effective_stop_target,
                             effective_stop,
                             false,
                         )
@@ -3317,7 +3448,7 @@ pub fn run_solve_batch_with_ram_policy(
                             &config,
                             idx,
                             s,
-                            effective_target,
+                            effective_stop_target,
                             effective_stop,
                             false,
                         )
@@ -3347,18 +3478,20 @@ pub fn run_solve_batch_with_ram_policy(
     let mean_trial_wall_s =
         results.iter().map(|r| r.timing.total_s).sum::<f64>() / (results.len() as f64);
 
-    let hits = if let Some(target) = effective_target {
+    let hits = if let Some(target) = effective_stop_target {
         results.iter().filter(|r| r.best_cut >= target).count()
     } else {
         results.iter().filter(|r| r.best_cut == best_cut).count()
     };
     let hit_rate = (hits as f64) / (results.len() as f64);
+    let hit_statistics = Some(HitStatistics {
+        hits,
+        trials: results.len(),
+        hit_rate,
+    });
 
     if let Some(ref mut cs) = cert_summary {
-        if let Some(u) = cs.upper_bound {
-            cs.certified_optimal = best_cut >= u;
-            cs.optimality_gap = Some(u - best_cut);
-        }
+        finalize_certification_from_best_cut(cs, best_cut)?;
     }
 
     let total_dyn: f64 = results.iter().map(|r| r.timing.dynamics_s).sum();
@@ -3407,7 +3540,9 @@ pub fn run_solve_batch_with_ram_policy(
         parallel_mode: opts.parallel_mode,
         trials: results.len(),
         base_seed: opts.seed,
-        target_cut: effective_target,
+        target_cut: effective_stop_target,
+        requested_target,
+        effective_stop_target,
         stop_on_target: effective_stop,
         batch_wall_s,
         mean_trial_wall_s,
@@ -3417,6 +3552,7 @@ pub fn run_solve_batch_with_ram_policy(
         min_cut,
         hits,
         hit_rate,
+        hit_statistics,
         dynamics_pct: 100.0 * total_dyn / total_t,
         align_pct: 100.0 * total_align / total_t,
         rgcx_pct: 100.0 * total_rgcx / total_t,
@@ -4607,5 +4743,98 @@ mod tests {
             assert_eq!(res_r4.best_cut, g.calculate_cut_bits(&res_r4.best_bits));
             assert!(res_r4.best_cut > zero_cut);
         }
+    }
+
+    #[test]
+    fn finalize_certification_rejects_above_upper_bound_and_requires_exact_match() {
+        let make_summary = || CertificationSummary {
+            supported_torus: true,
+            width: Some(8),
+            height: Some(8),
+            odd_faces: Some(4),
+            upper_bound: Some(32),
+            attempts_requested: 1,
+            attempts_run: 1,
+            certify_time_s: 0.0,
+            certified_direct: false,
+            certified_optimal: false,
+            outcome: CertificationOutcome::NotCertified,
+            optimality_gap: None,
+            first_feasible_try: None,
+            winding: Some([true, false]),
+            warm_start_used: false,
+            warm_start_replicas: 0,
+            kw_windows_requested: 0,
+            kw_windows_run: 0,
+            kw_time_s: 0.0,
+            kw_init_cut: None,
+            kw_best_cut: None,
+            kw_certified: false,
+        };
+
+        let mut cs_over = make_summary();
+        let err = finalize_certification_from_best_cut(&mut cs_over, 33).unwrap_err();
+        assert!(err.contains("invariant violation"), "unexpected err: {}", err);
+
+        let mut cs_eq = make_summary();
+        finalize_certification_from_best_cut(&mut cs_eq, 32).unwrap();
+        assert!(cs_eq.certified_optimal);
+        assert_eq!(cs_eq.optimality_gap, Some(0));
+        assert_eq!(cs_eq.outcome, CertificationOutcome::CertifiedByHeuristic);
+
+        let mut cs_under = make_summary();
+        finalize_certification_from_best_cut(&mut cs_under, 30).unwrap();
+        assert!(!cs_under.certified_optimal);
+        assert_eq!(cs_under.optimality_gap, Some(2));
+        assert_eq!(cs_under.outcome, CertificationOutcome::NotCertified);
+    }
+
+    #[test]
+    fn small_3x3_nondirect_torus_evaluates_seam_without_kw_dim_error() {
+        for seed in 1u64..=64 {
+            let (n, edges) = generate_torus_edges(TorusDim::D2, 3, seed).unwrap();
+            let g = Graph::from_edges(n, edges).unwrap();
+            if let Some((dec, _)) = certify_torus_graph(&g, 1, seed, true).unwrap() {
+                if !dec.has_direct_witness {
+                    let vc = VertexColoring::compute(&g);
+                    let prof = GraphProfile::analyze(&g, &vc);
+                    let mut cfg = SolveConfig::auto_for(&prof, true);
+                    cfg.replicas = 16;
+                    cfg.sweeps = 8;
+                    cfg.warmup_sweeps = 8;
+                    cfg.interval = 8;
+                    cfg.kw_windows = 2;
+                    let rep = run_solve_batch(
+                        g,
+                        vc,
+                        prof,
+                        cfg,
+                        BatchRunOptions {
+                            trials: 1,
+                            seed,
+                            cores: 1,
+                            parallel_mode: ParallelMode::Inside,
+                            target_cut: None,
+                            stop_on_target: false,
+                            emit_spins: false,
+                        },
+                    )
+                    .unwrap();
+                    let cert = rep.certification.as_ref().unwrap();
+                    assert_eq!(cert.kw_windows_run, 0);
+                    assert!(cert.kw_init_cut.is_some());
+                    assert!(cert.kw_best_cut.is_some());
+                    if cert.kw_best_cut == cert.upper_bound {
+                        assert_eq!(rep.executed_kernel, "cert-seam");
+                        assert_eq!(cert.outcome, CertificationOutcome::CertifiedSeam);
+                        assert!(cert.certified_optimal);
+                        assert_eq!(rep.trials, 0);
+                        assert!(rep.hit_statistics.is_none());
+                    }
+                    return;
+                }
+            }
+        }
+        panic!("failed to find non-direct 3x3 torus");
     }
 }
