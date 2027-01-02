@@ -724,20 +724,20 @@ impl Graph {
         let num_colors = coloring.num_colors();
         let mut color_offsets = Vec::with_capacity(num_colors);
         let mut acc = 0usize;
-        for verts in coloring.colors() {
+        for c in 0..num_colors {
             color_offsets.push(acc);
-            acc += verts.len();
+            acc += coloring.color_class(c).len();
         }
         debug_assert_eq!(acc, n);
 
         let mut new_to_old = vec![0u32; n];
         if num_colors <= u8::MAX as usize + 1 {
             let mut vertex_color = vec![0u8; n];
-            for (c, verts) in coloring.colors().iter().enumerate() {
+            for c in 0..num_colors {
                 let c_u8 = c as u8;
-                for &u in verts {
-                    vertex_color[u as usize] = c_u8;
-                }
+                coloring.color_class(c).for_each_usize(|u| {
+                    vertex_color[u] = c_u8;
+                });
             }
             for &old_u in &rcm_order {
                 let c = vertex_color[old_u as usize] as usize;
@@ -748,11 +748,11 @@ impl Graph {
             drop(vertex_color);
         } else if num_colors <= u16::MAX as usize + 1 {
             let mut vertex_color = vec![0u16; n];
-            for (c, verts) in coloring.colors().iter().enumerate() {
+            for c in 0..num_colors {
                 let c_u16 = c as u16;
-                for &u in verts {
-                    vertex_color[u as usize] = c_u16;
-                }
+                coloring.color_class(c).for_each_usize(|u| {
+                    vertex_color[u] = c_u16;
+                });
             }
             for &old_u in &rcm_order {
                 let c = vertex_color[old_u as usize] as usize;
@@ -763,11 +763,11 @@ impl Graph {
             drop(vertex_color);
         } else {
             let mut vertex_color = vec![0u32; n];
-            for (c, verts) in coloring.colors().iter().enumerate() {
+            for c in 0..num_colors {
                 let c_u32 = c as u32;
-                for &u in verts {
-                    vertex_color[u as usize] = c_u32;
-                }
+                coloring.color_class(c).for_each_usize(|u| {
+                    vertex_color[u] = c_u32;
+                });
             }
             for &old_u in &rcm_order {
                 let c = vertex_color[old_u as usize] as usize;
@@ -787,13 +787,13 @@ impl Graph {
         (new_to_old, old_to_new)
     }
 
-    pub fn reorder_color_contiguous_rcm(&self) -> (Graph, Vec<usize>) {
+    pub fn reorder_color_contiguous_rcm(&self) -> (Graph, Vec<u32>) {
         let n = self.num_nodes;
         if n == 0 {
             return (self.clone(), Vec::new());
         }
         let coloring = VertexColoring::compute(self);
-        let (new_to_old_u32, old_to_new) = self.compute_color_contiguous_rcm_order(&coloring);
+        let (new_to_old, old_to_new) = self.compute_color_contiguous_rcm_order(&coloring);
         drop(coloring);
 
         let mut new_edges = Vec::with_capacity(self.edges.len());
@@ -811,13 +811,11 @@ impl Graph {
         let new_fields = if self.fields.is_empty() {
             Vec::new()
         } else {
-            new_to_old_u32
+            new_to_old
                 .iter()
                 .map(|&old_u| self.fields[old_u as usize])
                 .collect()
         };
-
-        let new_to_old: Vec<usize> = new_to_old_u32.into_iter().map(|u| u as usize).collect();
 
         let allow_unit_deg4 = matches!(self.adj, Adjacency::UnitDeg4(_));
         let reordered = Graph::from_edges_inner(n, new_edges, new_fields, allow_unit_deg4)
@@ -828,12 +826,12 @@ impl Graph {
     pub fn into_reordered_color_contiguous_rcm_guarded(
         mut self,
         coloring: &VertexColoring,
-    ) -> (Graph, Option<Vec<usize>>) {
+    ) -> (Graph, Option<Vec<u32>>) {
         if !self.should_rcm_reorder(coloring) {
             return (self, None);
         }
         let n = self.num_nodes;
-        let (new_to_old_u32, old_to_new) = self.compute_color_contiguous_rcm_order(coloring);
+        let (new_to_old, old_to_new) = self.compute_color_contiguous_rcm_order(coloring);
         let orig_span = self.mean_neighbor_span();
         let rcm_span = self.projected_mean_neighbor_span(&old_to_new);
         if !Self::should_apply_rcm_for_span(orig_span, rcm_span) {
@@ -861,14 +859,12 @@ impl Graph {
         let new_fields = if old_fields.is_empty() {
             Vec::new()
         } else {
-            new_to_old_u32
+            new_to_old
                 .iter()
                 .map(|&old_u| old_fields[old_u as usize])
                 .collect()
         };
         drop(old_fields);
-
-        let new_to_old: Vec<usize> = new_to_old_u32.into_iter().map(|u| u as usize).collect();
 
         let reordered = Graph::from_edges_inner(n, edges, new_fields, allow_unit_deg4)
             .expect("reordered graph must be valid");
@@ -878,14 +874,15 @@ impl Graph {
 
 pub fn permute_bits_old_to_new(
     old_bits: &[u64],
-    new_to_old: &[usize],
+    new_to_old: &[u32],
     last_word_mask: u64,
 ) -> Vec<u64> {
     let n = new_to_old.len();
     let num_words = n.div_ceil(64);
     assert!(old_bits.len() >= num_words);
     let mut out = vec![0u64; num_words];
-    for (new_u, &old_u) in new_to_old.iter().enumerate() {
+    for (new_u, &old_u_u32) in new_to_old.iter().enumerate() {
+        let old_u = old_u_u32 as usize;
         let bit = (old_bits[old_u >> 6] >> (old_u & 63)) & 1;
         out[new_u >> 6] |= bit << (new_u & 63);
     }
@@ -897,14 +894,15 @@ pub fn permute_bits_old_to_new(
 
 pub fn permute_bits_new_to_old(
     new_bits: &[u64],
-    new_to_old: &[usize],
+    new_to_old: &[u32],
     last_word_mask: u64,
 ) -> Vec<u64> {
     let n = new_to_old.len();
     let num_words = n.div_ceil(64);
     assert!(new_bits.len() >= num_words);
     let mut out = vec![0u64; num_words];
-    for (new_u, &old_u) in new_to_old.iter().enumerate() {
+    for (new_u, &old_u_u32) in new_to_old.iter().enumerate() {
+        let old_u = old_u_u32 as usize;
         let bit = (new_bits[new_u >> 6] >> (new_u & 63)) & 1;
         out[old_u >> 6] |= bit << (old_u & 63);
     }
@@ -1109,12 +1107,57 @@ fn load_gset_reader_with_cap<R: BufRead>(
     Graph::from_edges_and_fields(num_nodes, edges, fields)
 }
 
+#[derive(Debug, Clone, Copy)]
+pub enum ColorClassRef<'a> {
+    Range { start: u32, len: u32 },
+    Slice(&'a [u32]),
+}
+
+impl ColorClassRef<'_> {
+    #[inline(always)]
+    pub fn len(self) -> usize {
+        match self {
+            Self::Range { len, .. } => len as usize,
+            Self::Slice(verts) => verts.len(),
+        }
+    }
+
+    #[inline(always)]
+    pub fn is_empty(self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline(always)]
+    pub fn for_each_usize(self, mut f: impl FnMut(usize)) {
+        match self {
+            Self::Range { start, len } => {
+                let s = start as usize;
+                let e = s + len as usize;
+                for i in s..e {
+                    f(i);
+                }
+            }
+            Self::Slice(verts) => {
+                for &u in verts {
+                    f(u as usize);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum ColorClassLayout {
+    Indexed(Vec<Vec<u32>>),
+    ContiguousRanges(Vec<(u32, u32)>),
+}
+
 #[derive(Debug, Clone)]
 pub struct VertexColoring {
     graph_id: u64,
     num_nodes: usize,
     is_bipartite: bool,
-    colors: Vec<Vec<u32>>,
+    layout: ColorClassLayout,
 }
 
 impl VertexColoring {
@@ -1126,7 +1169,7 @@ impl VertexColoring {
                 graph_id,
                 num_nodes: 0,
                 is_bipartite: true,
-                colors: Vec::new(),
+                layout: ColorClassLayout::Indexed(Vec::new()),
             };
         }
         if let Some(two_colors) = try_bfs_two_color(graph) {
@@ -1134,7 +1177,7 @@ impl VertexColoring {
                 graph_id,
                 num_nodes: n,
                 is_bipartite: true,
-                colors: two_colors,
+                layout: ColorClassLayout::Indexed(two_colors),
             };
         }
         let greedy_colors = greedy_vertex_color(graph);
@@ -1142,7 +1185,125 @@ impl VertexColoring {
             graph_id,
             num_nodes: n,
             is_bipartite: false,
-            colors: greedy_colors,
+            layout: ColorClassLayout::Indexed(greedy_colors),
+        }
+    }
+
+    pub fn from_contiguous_ranges(
+        graph_id: u64,
+        num_nodes: usize,
+        is_bipartite: bool,
+        ranges: Vec<(u32, u32)>,
+    ) -> Self {
+        let mut expected = 0u64;
+        for &(start, len) in &ranges {
+            assert_eq!(
+                u64::from(start),
+                expected,
+                "contiguous color ranges must partition 0..num_nodes without gaps or overlap"
+            );
+            expected = expected
+                .checked_add(u64::from(len))
+                .expect("contiguous color range length overflow");
+        }
+        assert_eq!(
+            expected, num_nodes as u64,
+            "contiguous color range total length must equal num_nodes"
+        );
+        Self {
+            graph_id,
+            num_nodes,
+            is_bipartite,
+            layout: ColorClassLayout::ContiguousRanges(ranges),
+        }
+    }
+
+    pub fn to_rcm_contiguous_ranges(&self, new_graph_id: u64) -> Self {
+        assert!(
+            self.num_nodes <= u32::MAX as usize,
+            "num_nodes {} exceeds u32::MAX",
+            self.num_nodes
+        );
+        let num_colors = self.num_colors();
+        let mut ranges = Vec::with_capacity(num_colors);
+        let mut acc = 0u32;
+        for c in 0..num_colors {
+            let len = self.color_class(c).len() as u32;
+            ranges.push((acc, len));
+            acc = acc
+                .checked_add(len)
+                .expect("RCM contiguous color range overflow");
+        }
+        assert_eq!(acc as usize, self.num_nodes);
+        Self {
+            graph_id: new_graph_id,
+            num_nodes: self.num_nodes,
+            is_bipartite: self.is_bipartite,
+            layout: ColorClassLayout::ContiguousRanges(ranges),
+        }
+    }
+
+    pub fn detect_contiguous_ranges(&self) -> Option<Vec<(u32, u32)>> {
+        match &self.layout {
+            ColorClassLayout::ContiguousRanges(ranges) => Some(ranges.clone()),
+            ColorClassLayout::Indexed(classes) => {
+                if self.num_nodes > u32::MAX as usize {
+                    return None;
+                }
+                let mut ranges = Vec::with_capacity(classes.len());
+                let mut expected = 0usize;
+                for verts in classes {
+                    let start = expected;
+                    for &u in verts {
+                        if u as usize != expected {
+                            return None;
+                        }
+                        expected += 1;
+                    }
+                    ranges.push((start as u32, verts.len() as u32));
+                }
+                if expected == self.num_nodes {
+                    Some(ranges)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    pub fn into_compact_if_contiguous(self) -> Self {
+        if matches!(self.layout, ColorClassLayout::ContiguousRanges(_)) {
+            return self;
+        }
+        if let Some(ranges) = self.detect_contiguous_ranges() {
+            Self {
+                graph_id: self.graph_id,
+                num_nodes: self.num_nodes,
+                is_bipartite: self.is_bipartite,
+                layout: ColorClassLayout::ContiguousRanges(ranges),
+            }
+        } else {
+            self
+        }
+    }
+
+    pub fn ensure_indexed(&mut self) {
+        if let ColorClassLayout::ContiguousRanges(ranges) = &self.layout {
+            let classes: Vec<Vec<u32>> = ranges
+                .iter()
+                .map(|&(start, len)| (start..(start + len)).collect())
+                .collect();
+            self.layout = ColorClassLayout::Indexed(classes);
+        }
+    }
+
+    pub fn colors_to_vec(&self) -> Vec<Vec<u32>> {
+        match &self.layout {
+            ColorClassLayout::Indexed(classes) => classes.clone(),
+            ColorClassLayout::ContiguousRanges(ranges) => ranges
+                .iter()
+                .map(|&(start, len)| (start..(start + len)).collect())
+                .collect(),
         }
     }
 
@@ -1162,26 +1323,84 @@ impl VertexColoring {
     }
 
     #[inline]
+    pub fn is_stored_contiguous(&self) -> bool {
+        matches!(self.layout, ColorClassLayout::ContiguousRanges(_))
+    }
+
+    #[inline]
+    pub fn contiguous_ranges(&self) -> Option<&[(u32, u32)]> {
+        match &self.layout {
+            ColorClassLayout::ContiguousRanges(ranges) => Some(ranges.as_slice()),
+            ColorClassLayout::Indexed(_) => None,
+        }
+    }
+
+    #[inline]
     pub fn num_colors(&self) -> usize {
-        self.colors.len()
+        match &self.layout {
+            ColorClassLayout::Indexed(classes) => classes.len(),
+            ColorClassLayout::ContiguousRanges(ranges) => ranges.len(),
+        }
+    }
+
+    #[inline]
+    pub fn color_class(&self, color_idx: usize) -> ColorClassRef<'_> {
+        match &self.layout {
+            ColorClassLayout::Indexed(classes) => ColorClassRef::Slice(&classes[color_idx]),
+            ColorClassLayout::ContiguousRanges(ranges) => {
+                let (start, len) = ranges[color_idx];
+                ColorClassRef::Range { start, len }
+            }
+        }
     }
 
     #[inline]
     pub fn colors(&self) -> &[Vec<u32>] {
-        &self.colors
+        match &self.layout {
+            ColorClassLayout::Indexed(classes) => classes,
+            ColorClassLayout::ContiguousRanges(_) => {
+                panic!("VertexColoring uses contiguous ranges; call color_class or ensure_indexed")
+            }
+        }
+    }
+
+    pub fn heap_bytes(&self) -> usize {
+        match &self.layout {
+            ColorClassLayout::Indexed(classes) => classes
+                .iter()
+                .map(|v| v.len() * std::mem::size_of::<u32>())
+                .sum(),
+            ColorClassLayout::ContiguousRanges(ranges) => {
+                ranges.len() * std::mem::size_of::<(u32, u32)>()
+            }
+        }
     }
 
     pub fn is_contiguous(&self, num_nodes: usize) -> bool {
-        let mut expected = 0usize;
-        for verts in &self.colors {
-            for &u in verts {
-                if u as usize != expected {
-                    return false;
+        match &self.layout {
+            ColorClassLayout::Indexed(classes) => {
+                let mut expected = 0usize;
+                for verts in classes {
+                    for &u in verts {
+                        if u as usize != expected {
+                            return false;
+                        }
+                        expected += 1;
+                    }
                 }
-                expected += 1;
+                expected == num_nodes
+            }
+            ColorClassLayout::ContiguousRanges(ranges) => {
+                let mut expected = 0u64;
+                for &(start, len) in ranges {
+                    if u64::from(start) != expected {
+                        return false;
+                    }
+                    expected += u64::from(len);
+                }
+                expected == num_nodes as u64
             }
         }
-        expected == num_nodes
     }
 }
 
@@ -1971,7 +2190,7 @@ mod tests {
         let (reord_ref, map_ref) = g.reorder_color_contiguous_rcm();
         assert_eq!(reord_ref.fields().len(), n);
         for (new_u, &old_u) in map_ref.iter().enumerate() {
-            assert_eq!(reord_ref.field_at(new_u), fields[old_u]);
+            assert_eq!(reord_ref.field_at(new_u), fields[old_u as usize]);
         }
 
         let vc = VertexColoring::compute(&g);
@@ -2132,5 +2351,69 @@ mod tests {
         let c1 = g.calculate_cut_bits(&[1]);
         let _ = g.ising_energy_from_objective(c0);
         let _ = g.ising_energy_from_objective(c1);
+    }
+
+    #[test]
+    fn rcm_contiguous_ranges_match_recomputed_coloring_and_roundtrip() {
+        let g_empty = Graph::from_edges(0, Vec::new()).unwrap();
+        let g_iso = Graph::from_edges(12, Vec::new()).unwrap();
+        let (n_even, e_even) = generate_torus_edges(TorusDim::D2, 16, 17).unwrap();
+        let g_even = Graph::from_edges(n_even, e_even).unwrap();
+        let (n_odd, e_odd) = generate_torus_edges(TorusDim::D2, 15, 19).unwrap();
+        let g_odd = Graph::from_edges(n_odd, e_odd).unwrap();
+        let (n_3d, e_3d) = generate_torus_edges(TorusDim::D3, 6, 23).unwrap();
+        let g_3d = Graph::from_edges(n_3d, e_3d).unwrap();
+
+        let mut disc_edges = Vec::new();
+        for i in 0..8u32 {
+            disc_edges.push((i, (i + 1) % 8, 1));
+        }
+        disc_edges.push((0, 3, -1));
+        for i in 10..19u32 {
+            disc_edges.push((i, 10 + ((i - 10 + 1) % 9), -1));
+        }
+        let g_disc = Graph::from_edges(24, disc_edges).unwrap();
+
+        for (name, g) in [
+            ("empty", g_empty),
+            ("isolated", g_iso),
+            ("even_2d", g_even),
+            ("odd_2d", g_odd),
+            ("even_3d", g_3d),
+            ("disconnected", g_disc),
+        ] {
+            let vc = VertexColoring::compute(&g);
+            let (reord, _map) = g.reorder_color_contiguous_rcm();
+            let vc_recomp = VertexColoring::compute(&reord);
+            let vc_direct = vc.to_rcm_contiguous_ranges(reord.graph_id());
+            assert!(vc_direct.is_stored_contiguous(), "{}", name);
+            assert!(vc_direct.is_contiguous(reord.num_nodes()), "{}", name);
+            assert_eq!(vc_direct.is_bipartite(), vc_recomp.is_bipartite(), "{}", name);
+            assert_eq!(
+                vc_direct.contiguous_ranges().unwrap(),
+                vc_recomp.detect_contiguous_ranges().unwrap().as_slice(),
+                "{}",
+                name
+            );
+            assert_eq!(
+                vc_direct.num_colors() * std::mem::size_of::<(u32, u32)>(),
+                vc_direct.heap_bytes(),
+                "{}",
+                name
+            );
+            let mut round = vc_direct.clone();
+            round.ensure_indexed();
+            assert!(!round.is_stored_contiguous(), "{}", name);
+            assert_eq!(round.colors(), vc_recomp.colors(), "{}", name);
+            let compact = round.into_compact_if_contiguous();
+            assert!(compact.is_stored_contiguous(), "{}", name);
+            assert_eq!(
+                compact.contiguous_ranges(),
+                vc_direct.contiguous_ranges(),
+                "{}",
+                name
+            );
+            let _ = reord.compute_color_contiguous_rcm_order(&vc_direct);
+        }
     }
 }

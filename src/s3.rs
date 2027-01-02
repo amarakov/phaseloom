@@ -1,4 +1,6 @@
-use crate::graph::{Adjacency, Graph, VertexColoring, INDEX_MASK_U32, SIGN_BIT_U32};
+use crate::graph::{
+    Adjacency, ColorClassRef, Graph, VertexColoring, INDEX_MASK_U32, SIGN_BIT_U32,
+};
 use crate::rgcx::{
     PairSchedule, RgcxEngine, RgcxPassStats, RgcxReplica, S3ReplicaF32, S3ReplicaF64, ScratchPool,
 };
@@ -987,6 +989,9 @@ enum S3ColorStorage {
     UnitDeg4 {
         colors: Vec<(Vec<u32>, Vec<[u32; 4]>)>,
     },
+    UnitDeg4Ref {
+        num_colors: usize,
+    },
     Csr {
         colors: Vec<Vec<u32>>,
         offsets: Vec<u32>,
@@ -997,6 +1002,21 @@ enum S3ColorStorage {
     CsrRef {
         num_colors: usize,
         num_half_edges: usize,
+    },
+}
+
+enum S3ExtRef<'a> {
+    None,
+    UnitDeg4 {
+        coloring: &'a VertexColoring,
+        adj4: &'a [[u32; 4]],
+    },
+    Csr {
+        coloring: &'a VertexColoring,
+        offsets: &'a [u32],
+        nbr_idx: &'a [u32],
+        nbr_w: &'a [i32],
+        fields: &'a [i32],
     },
 }
 
@@ -1017,29 +1037,44 @@ impl S3ColorGraph {
         Self::from_graph_inner(graph, coloring, true)
     }
 
-    fn from_graph_inner(graph: &Graph, coloring: &VertexColoring, borrow_csr: bool) -> Self {
+    fn from_graph_inner(graph: &Graph, coloring: &VertexColoring, borrow_graph: bool) -> Self {
         let n = graph.num_nodes();
         assert_eq!(coloring.graph_id(), graph.graph_id());
         assert_eq!(coloring.num_nodes(), n);
         let storage = match graph.adj() {
             Adjacency::UnitDeg4(adj4) => {
-                let mut colors = Vec::with_capacity(coloring.num_colors());
-                for verts in coloring.colors() {
-                    let mut idxs = Vec::with_capacity(verts.len());
-                    let mut nbrs = Vec::with_capacity(verts.len());
-                    for &u in verts {
-                        let ui = u as usize;
-                        assert!(ui < n);
-                        let row = adj4[ui];
-                        for entry in row {
+                assert_eq!(adj4.len(), n);
+                if borrow_graph {
+                    for row in adj4 {
+                        for &entry in row {
                             assert!(((entry & INDEX_MASK_U32) as usize) < n);
                         }
-                        idxs.push(u);
-                        nbrs.push(row);
                     }
-                    colors.push((idxs, nbrs));
+                    for c in 0..coloring.num_colors() {
+                        coloring.color_class(c).for_each_usize(|ui| assert!(ui < n));
+                    }
+                    S3ColorStorage::UnitDeg4Ref {
+                        num_colors: coloring.num_colors(),
+                    }
+                } else {
+                    let mut colors = Vec::with_capacity(coloring.num_colors());
+                    for c in 0..coloring.num_colors() {
+                        let cls = coloring.color_class(c);
+                        let mut idxs = Vec::with_capacity(cls.len());
+                        let mut nbrs = Vec::with_capacity(cls.len());
+                        cls.for_each_usize(|ui| {
+                            assert!(ui < n);
+                            let row = adj4[ui];
+                            for entry in row {
+                                assert!(((entry & INDEX_MASK_U32) as usize) < n);
+                            }
+                            idxs.push(ui as u32);
+                            nbrs.push(row);
+                        });
+                        colors.push((idxs, nbrs));
+                    }
+                    S3ColorStorage::UnitDeg4 { colors }
                 }
-                S3ColorStorage::UnitDeg4 { colors }
             }
             Adjacency::Csr {
                 offsets,
@@ -1052,19 +1087,17 @@ impl S3ColorGraph {
                 for &v in nbr_idx {
                     assert!((v as usize) < n);
                 }
-                for verts in coloring.colors() {
-                    for &u in verts {
-                        assert!((u as usize) < n);
-                    }
+                for c in 0..coloring.num_colors() {
+                    coloring.color_class(c).for_each_usize(|ui| assert!(ui < n));
                 }
-                if borrow_csr {
+                if borrow_graph {
                     S3ColorStorage::CsrRef {
                         num_colors: coloring.num_colors(),
                         num_half_edges: nbr_idx.len(),
                     }
                 } else {
                     S3ColorStorage::Csr {
-                        colors: coloring.colors().to_vec(),
+                        colors: coloring.colors_to_vec(),
                         offsets: offsets.clone(),
                         nbr_idx: nbr_idx.clone(),
                         nbr_w: nbr_w.clone(),
@@ -1097,6 +1130,14 @@ impl S3ColorGraph {
     }
 
     #[inline]
+    pub fn is_borrowed(&self) -> bool {
+        matches!(
+            self.storage,
+            S3ColorStorage::UnitDeg4Ref { .. } | S3ColorStorage::CsrRef { .. }
+        )
+    }
+
+    #[inline]
     pub fn is_borrowed_csr(&self) -> bool {
         matches!(self.storage, S3ColorStorage::CsrRef { .. })
     }
@@ -1110,6 +1151,7 @@ impl S3ColorGraph {
                         + n.len() * std::mem::size_of::<[u32; 4]>()
                 })
                 .sum(),
+            S3ColorStorage::UnitDeg4Ref { .. } => 0,
             S3ColorStorage::Csr {
                 colors,
                 offsets,
@@ -1131,6 +1173,7 @@ impl S3ColorGraph {
     pub fn num_colors(&self) -> usize {
         match &self.storage {
             S3ColorStorage::UnitDeg4 { colors } => colors.len(),
+            S3ColorStorage::UnitDeg4Ref { num_colors } => *num_colors,
             S3ColorStorage::Csr { colors, .. } => colors.len(),
             S3ColorStorage::CsrRef { num_colors, .. } => *num_colors,
         }
@@ -1312,7 +1355,23 @@ impl<V: VecF64> S3State<V> {
         let eps_sq = V::splat(1e-24);
         let alpha_v = V::splat(alpha_rad);
 
-        let csr_ext = match &graph.storage {
+        let ext_ref = match &graph.storage {
+            S3ColorStorage::UnitDeg4Ref { .. } => {
+                let (ext_graph, ext_coloring) =
+                    ext.expect("borrowed S3ColorGraph requires step_sweeps_with_graph");
+                assert_eq!(ext_coloring.graph_id(), ext_graph.graph_id());
+                let n = graph.num_nodes;
+                assert_eq!(ext_graph.num_nodes(), n);
+                assert_eq!(ext_coloring.num_nodes(), n);
+                let Adjacency::UnitDeg4(adj4) = ext_graph.adj() else {
+                    panic!("borrowed S3 UnitDeg4Ref requires Adjacency::UnitDeg4");
+                };
+                assert_eq!(adj4.len(), n);
+                S3ExtRef::UnitDeg4 {
+                    coloring: ext_coloring,
+                    adj4: adj4.as_slice(),
+                }
+            }
             S3ColorStorage::CsrRef { num_half_edges, .. } => {
                 let (ext_graph, ext_coloring) =
                     ext.expect("borrowed S3ColorGraph requires step_sweeps_with_graph");
@@ -1334,15 +1393,15 @@ impl<V: VecF64> S3State<V> {
                 assert_eq!(nbr_idx.len(), nbr_w.len());
                 assert_eq!(offsets[n] as usize, nbr_idx.len());
                 assert!(fields.is_empty() || fields.len() == n);
-                Some((
-                    ext_coloring.colors(),
-                    offsets.as_slice(),
-                    nbr_idx.as_slice(),
-                    nbr_w.as_slice(),
+                S3ExtRef::Csr {
+                    coloring: ext_coloring,
+                    offsets: offsets.as_slice(),
+                    nbr_idx: nbr_idx.as_slice(),
+                    nbr_w: nbr_w.as_slice(),
                     fields,
-                ))
+                }
             }
-            _ => None,
+            _ => S3ExtRef::None,
         };
 
         for step_pos in 0..num_sweeps {
@@ -1370,6 +1429,58 @@ impl<V: VecF64> S3State<V> {
                         }
                     }
                 }
+                S3ColorStorage::UnitDeg4Ref { .. } => {
+                    let S3ExtRef::UnitDeg4 { coloring, adj4 } = ext_ref else {
+                        unreachable!("validated ext_ref");
+                    };
+                    for c in 0..coloring.num_colors() {
+                        match coloring.color_class(c) {
+                            ColorClassRef::Range { start, len } => {
+                                let s = start as usize;
+                                let e = s + len as usize;
+                                for (off, &row) in adj4[s..e].iter().enumerate() {
+                                    let ui = s + off;
+                                    let pi = self.phases[ui];
+                                    let mut vel = [zero; 4];
+                                    for entry in row {
+                                        let j = (entry & INDEX_MASK_U32) as usize;
+                                        let pj = self.phases[j];
+                                        let coeff = if (entry & SIGN_BIT_U32) != 0 {
+                                            one
+                                        } else {
+                                            neg_one
+                                        };
+                                        accumulate_unit_tangent(
+                                            &mut vel, &pi, &pj, coeff, one, zero, eps_sq,
+                                        );
+                                    }
+                                    self.phases[ui] = exp_map_s3(pi, vel, alpha_v, one, eps_sq);
+                                }
+                            }
+                            ColorClassRef::Slice(idxs) => {
+                                for &u in idxs {
+                                    let ui = u as usize;
+                                    let row = adj4[ui];
+                                    let pi = self.phases[ui];
+                                    let mut vel = [zero; 4];
+                                    for entry in row {
+                                        let j = (entry & INDEX_MASK_U32) as usize;
+                                        let pj = self.phases[j];
+                                        let coeff = if (entry & SIGN_BIT_U32) != 0 {
+                                            one
+                                        } else {
+                                            neg_one
+                                        };
+                                        accumulate_unit_tangent(
+                                            &mut vel, &pi, &pj, coeff, one, zero, eps_sq,
+                                        );
+                                    }
+                                    self.phases[ui] = exp_map_s3(pi, vel, alpha_v, one, eps_sq);
+                                }
+                            }
+                        }
+                    }
+                }
                 S3ColorStorage::Csr {
                     colors,
                     offsets,
@@ -1377,36 +1488,48 @@ impl<V: VecF64> S3State<V> {
                     nbr_w,
                     fields,
                 } => {
-                    Self::step_csr_pass(
-                        &mut self.phases,
-                        colors,
-                        offsets,
-                        nbr_idx,
-                        nbr_w,
-                        fields,
-                        alpha_v,
-                        one,
-                        neg_one,
-                        zero,
-                        eps_sq,
-                    );
+                    for idxs in colors {
+                        Self::step_csr_class(
+                            &mut self.phases,
+                            ColorClassRef::Slice(idxs),
+                            offsets,
+                            nbr_idx,
+                            nbr_w,
+                            fields,
+                            alpha_v,
+                            one,
+                            neg_one,
+                            zero,
+                            eps_sq,
+                        );
+                    }
                 }
                 S3ColorStorage::CsrRef { .. } => {
-                    let (colors, offsets, nbr_idx, nbr_w, fields) =
-                        csr_ext.expect("validated csr_ext");
-                    Self::step_csr_pass(
-                        &mut self.phases,
-                        colors,
+                    let S3ExtRef::Csr {
+                        coloring,
                         offsets,
                         nbr_idx,
                         nbr_w,
                         fields,
-                        alpha_v,
-                        one,
-                        neg_one,
-                        zero,
-                        eps_sq,
-                    );
+                    } = ext_ref
+                    else {
+                        unreachable!("validated ext_ref");
+                    };
+                    for c in 0..coloring.num_colors() {
+                        Self::step_csr_class(
+                            &mut self.phases,
+                            coloring.color_class(c),
+                            offsets,
+                            nbr_idx,
+                            nbr_w,
+                            fields,
+                            alpha_v,
+                            one,
+                            neg_one,
+                            zero,
+                            eps_sq,
+                        );
+                    }
                 }
             }
 
@@ -1419,9 +1542,9 @@ impl<V: VecF64> S3State<V> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn step_csr_pass(
+    fn step_csr_class(
         phases: &mut [[V; 4]],
-        colors: &[Vec<u32>],
+        class: ColorClassRef<'_>,
         offsets: &[u32],
         nbr_idx: &[u32],
         nbr_w: &[i32],
@@ -1434,36 +1557,33 @@ impl<V: VecF64> S3State<V> {
     ) {
         let has_fields = !fields.is_empty();
         let e0 = [one, zero, zero, zero];
-        for idxs in colors {
-            for &u in idxs {
-                let ui = u as usize;
-                let pi = phases[ui];
-                let mut vel = [zero; 4];
-                let lo = offsets[ui] as usize;
-                let hi = offsets[ui + 1] as usize;
-                for e in lo..hi {
-                    let j = nbr_idx[e] as usize;
-                    let w = nbr_w[e];
-                    let pj = phases[j];
-                    let coeff = if w == 1 {
-                        neg_one
-                    } else if w == -1 {
-                        one
-                    } else {
-                        V::splat(-(w as f64))
-                    };
-                    accumulate_unit_tangent(&mut vel, &pi, &pj, coeff, one, zero, eps_sq);
-                }
-                if has_fields {
-                    let h = fields[ui];
-                    if h != 0 {
-                        let f_coeff = V::splat(-(h as f64));
-                        accumulate_unit_tangent(&mut vel, &pi, &e0, f_coeff, one, zero, eps_sq);
-                    }
-                }
-                phases[ui] = exp_map_s3(pi, vel, alpha_v, one, eps_sq);
+        class.for_each_usize(|ui| {
+            let pi = phases[ui];
+            let mut vel = [zero; 4];
+            let lo = offsets[ui] as usize;
+            let hi = offsets[ui + 1] as usize;
+            for e in lo..hi {
+                let j = nbr_idx[e] as usize;
+                let w = nbr_w[e];
+                let pj = phases[j];
+                let coeff = if w == 1 {
+                    neg_one
+                } else if w == -1 {
+                    one
+                } else {
+                    V::splat(-(w as f64))
+                };
+                accumulate_unit_tangent(&mut vel, &pi, &pj, coeff, one, zero, eps_sq);
             }
-        }
+            if has_fields {
+                let h = fields[ui];
+                if h != 0 {
+                    let f_coeff = V::splat(-(h as f64));
+                    accumulate_unit_tangent(&mut vel, &pi, &e0, f_coeff, one, zero, eps_sq);
+                }
+            }
+            phases[ui] = exp_map_s3(pi, vel, alpha_v, one, eps_sq);
+        });
     }
 
     pub fn fill_lane(&mut self, lane: usize, mut f: impl FnMut(usize) -> [f64; 4]) {
@@ -4224,7 +4344,23 @@ impl<V: VecF32> S3StateF32<V> {
         let alpha_v = V::splat(alpha_f32);
         let quarter_alpha_sq = V::splat(0.25_f32 * alpha_f32 * alpha_f32);
 
-        let csr_ext = match &graph.storage {
+        let ext_ref = match &graph.storage {
+            S3ColorStorage::UnitDeg4Ref { .. } => {
+                let (ext_graph, ext_coloring) =
+                    ext.expect("borrowed S3ColorGraph requires step_sweeps_with_mode_and_graph");
+                assert_eq!(ext_coloring.graph_id(), ext_graph.graph_id());
+                let n = graph.num_nodes;
+                assert_eq!(ext_graph.num_nodes(), n);
+                assert_eq!(ext_coloring.num_nodes(), n);
+                let Adjacency::UnitDeg4(adj4) = ext_graph.adj() else {
+                    panic!("borrowed S3 UnitDeg4Ref requires Adjacency::UnitDeg4");
+                };
+                assert_eq!(adj4.len(), n);
+                S3ExtRef::UnitDeg4 {
+                    coloring: ext_coloring,
+                    adj4: adj4.as_slice(),
+                }
+            }
             S3ColorStorage::CsrRef { num_half_edges, .. } => {
                 let (ext_graph, ext_coloring) =
                     ext.expect("borrowed S3ColorGraph requires step_sweeps_with_mode_and_graph");
@@ -4246,15 +4382,15 @@ impl<V: VecF32> S3StateF32<V> {
                 assert_eq!(nbr_idx.len(), nbr_w.len());
                 assert_eq!(offsets[n] as usize, nbr_idx.len());
                 assert!(fields.is_empty() || fields.len() == n);
-                Some((
-                    ext_coloring.colors(),
-                    offsets.as_slice(),
-                    nbr_idx.as_slice(),
-                    nbr_w.as_slice(),
+                S3ExtRef::Csr {
+                    coloring: ext_coloring,
+                    offsets: offsets.as_slice(),
+                    nbr_idx: nbr_idx.as_slice(),
+                    nbr_w: nbr_w.as_slice(),
                     fields,
-                ))
+                }
             }
-            _ => None,
+            _ => S3ExtRef::None,
         };
 
         for step_pos in 0..num_sweeps {
@@ -4289,6 +4425,72 @@ impl<V: VecF32> S3StateF32<V> {
                         }
                     }
                 }
+                S3ColorStorage::UnitDeg4Ref { .. } => {
+                    let S3ExtRef::UnitDeg4 { coloring, adj4 } = ext_ref else {
+                        unreachable!("validated ext_ref");
+                    };
+                    for c in 0..coloring.num_colors() {
+                        match coloring.color_class(c) {
+                            ColorClassRef::Range { start, len } => {
+                                let s = start as usize;
+                                let e = s + len as usize;
+                                for (off, &row) in adj4[s..e].iter().enumerate() {
+                                    let ui = s + off;
+                                    let pi = self.phases[ui];
+                                    let mut vel = [zero; 4];
+                                    for entry in row {
+                                        let j = (entry & INDEX_MASK_U32) as usize;
+                                        let pj = self.phases[j];
+                                        let coeff = if (entry & SIGN_BIT_U32) != 0 {
+                                            one
+                                        } else {
+                                            neg_one
+                                        };
+                                        accumulate_unit_tangent_f32(
+                                            &mut vel, &pi, &pj, coeff, one, zero, eps_sq,
+                                        );
+                                    }
+                                    self.phases[ui] = retract_s3_f32::<V, PROJECTIVE>(
+                                        pi,
+                                        vel,
+                                        alpha_v,
+                                        quarter_alpha_sq,
+                                        one,
+                                        eps_sq,
+                                    );
+                                }
+                            }
+                            ColorClassRef::Slice(idxs) => {
+                                for &u in idxs {
+                                    let ui = u as usize;
+                                    let row = adj4[ui];
+                                    let pi = self.phases[ui];
+                                    let mut vel = [zero; 4];
+                                    for entry in row {
+                                        let j = (entry & INDEX_MASK_U32) as usize;
+                                        let pj = self.phases[j];
+                                        let coeff = if (entry & SIGN_BIT_U32) != 0 {
+                                            one
+                                        } else {
+                                            neg_one
+                                        };
+                                        accumulate_unit_tangent_f32(
+                                            &mut vel, &pi, &pj, coeff, one, zero, eps_sq,
+                                        );
+                                    }
+                                    self.phases[ui] = retract_s3_f32::<V, PROJECTIVE>(
+                                        pi,
+                                        vel,
+                                        alpha_v,
+                                        quarter_alpha_sq,
+                                        one,
+                                        eps_sq,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
                 S3ColorStorage::Csr {
                     colors,
                     offsets,
@@ -4296,38 +4498,50 @@ impl<V: VecF32> S3StateF32<V> {
                     nbr_w,
                     fields,
                 } => {
-                    Self::step_csr_pass::<PROJECTIVE>(
-                        &mut self.phases,
-                        colors,
-                        offsets,
-                        nbr_idx,
-                        nbr_w,
-                        fields,
-                        alpha_v,
-                        quarter_alpha_sq,
-                        one,
-                        neg_one,
-                        zero,
-                        eps_sq,
-                    );
+                    for idxs in colors {
+                        Self::step_csr_class::<PROJECTIVE>(
+                            &mut self.phases,
+                            ColorClassRef::Slice(idxs),
+                            offsets,
+                            nbr_idx,
+                            nbr_w,
+                            fields,
+                            alpha_v,
+                            quarter_alpha_sq,
+                            one,
+                            neg_one,
+                            zero,
+                            eps_sq,
+                        );
+                    }
                 }
                 S3ColorStorage::CsrRef { .. } => {
-                    let (colors, offsets, nbr_idx, nbr_w, fields) =
-                        csr_ext.expect("validated csr_ext");
-                    Self::step_csr_pass::<PROJECTIVE>(
-                        &mut self.phases,
-                        colors,
+                    let S3ExtRef::Csr {
+                        coloring,
                         offsets,
                         nbr_idx,
                         nbr_w,
                         fields,
-                        alpha_v,
-                        quarter_alpha_sq,
-                        one,
-                        neg_one,
-                        zero,
-                        eps_sq,
-                    );
+                    } = ext_ref
+                    else {
+                        unreachable!("validated ext_ref");
+                    };
+                    for c in 0..coloring.num_colors() {
+                        Self::step_csr_class::<PROJECTIVE>(
+                            &mut self.phases,
+                            coloring.color_class(c),
+                            offsets,
+                            nbr_idx,
+                            nbr_w,
+                            fields,
+                            alpha_v,
+                            quarter_alpha_sq,
+                            one,
+                            neg_one,
+                            zero,
+                            eps_sq,
+                        );
+                    }
                 }
             }
 
@@ -4340,9 +4554,9 @@ impl<V: VecF32> S3StateF32<V> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn step_csr_pass<const PROJECTIVE: bool>(
+    fn step_csr_class<const PROJECTIVE: bool>(
         phases: &mut [[V; 4]],
-        colors: &[Vec<u32>],
+        class: ColorClassRef<'_>,
         offsets: &[u32],
         nbr_idx: &[u32],
         nbr_w: &[i32],
@@ -4356,43 +4570,40 @@ impl<V: VecF32> S3StateF32<V> {
     ) {
         let has_fields = !fields.is_empty();
         let e0 = [one, zero, zero, zero];
-        for idxs in colors {
-            for &u in idxs {
-                let ui = u as usize;
-                let pi = phases[ui];
-                let mut vel = [zero; 4];
-                let lo = offsets[ui] as usize;
-                let hi = offsets[ui + 1] as usize;
-                for e in lo..hi {
-                    let j = nbr_idx[e] as usize;
-                    let w = nbr_w[e];
-                    let pj = phases[j];
-                    let coeff = if w == 1 {
-                        neg_one
-                    } else if w == -1 {
-                        one
-                    } else {
-                        V::splat(-(w as f32))
-                    };
-                    accumulate_unit_tangent_f32(&mut vel, &pi, &pj, coeff, one, zero, eps_sq);
-                }
-                if has_fields {
-                    let h = fields[ui];
-                    if h != 0 {
-                        let f_coeff = V::splat(-(h as f32));
-                        accumulate_unit_tangent_f32(&mut vel, &pi, &e0, f_coeff, one, zero, eps_sq);
-                    }
-                }
-                phases[ui] = retract_s3_f32::<V, PROJECTIVE>(
-                    pi,
-                    vel,
-                    alpha_v,
-                    quarter_alpha_sq,
-                    one,
-                    eps_sq,
-                );
+        class.for_each_usize(|ui| {
+            let pi = phases[ui];
+            let mut vel = [zero; 4];
+            let lo = offsets[ui] as usize;
+            let hi = offsets[ui + 1] as usize;
+            for e in lo..hi {
+                let j = nbr_idx[e] as usize;
+                let w = nbr_w[e];
+                let pj = phases[j];
+                let coeff = if w == 1 {
+                    neg_one
+                } else if w == -1 {
+                    one
+                } else {
+                    V::splat(-(w as f32))
+                };
+                accumulate_unit_tangent_f32(&mut vel, &pi, &pj, coeff, one, zero, eps_sq);
             }
-        }
+            if has_fields {
+                let h = fields[ui];
+                if h != 0 {
+                    let f_coeff = V::splat(-(h as f32));
+                    accumulate_unit_tangent_f32(&mut vel, &pi, &e0, f_coeff, one, zero, eps_sq);
+                }
+            }
+            phases[ui] = retract_s3_f32::<V, PROJECTIVE>(
+                pi,
+                vel,
+                alpha_v,
+                quarter_alpha_sq,
+                one,
+                eps_sq,
+            );
+        });
     }
 
     pub fn fill_lane_f32(&mut self, lane: usize, mut f: impl FnMut(usize) -> [f32; 4]) {
@@ -5296,7 +5507,7 @@ fn solve_s3_f32_w8_inner(
             graph.graph_id()
         ));
     }
-    if s3_graph.is_borrowed_csr() {
+    if s3_graph.is_borrowed() {
         match coloring {
             None => {
                 return Err(
@@ -6288,6 +6499,78 @@ mod tests {
                 assert_eq!(adaptive.cuts, ref_cuts);
                 assert_eq!(adaptive.best_bits, best_bits);
                 assert_eq!(adaptive.pass_stats, ref_stats);
+            }
+        }
+    }
+
+    #[test]
+    fn unit_deg4_ref_matches_owned_for_indexed_and_contiguous_colorings() {
+        let (n, edges) = generate_torus_edges(TorusDim::D2, 16, 505).unwrap();
+        let g = Graph::from_edges(n, edges).unwrap();
+        assert!(matches!(g.adj(), Adjacency::UnitDeg4(_)));
+        let vc = VertexColoring::compute(&g);
+        let (g_rcm, _map) = g.clone().into_reordered_color_contiguous_rcm_guarded(&vc);
+        let vc_rcm_indexed = VertexColoring::compute(&g_rcm);
+        let vc_rcm_ranges = vc.to_rcm_contiguous_ranges(g_rcm.graph_id());
+        assert!(vc_rcm_ranges.is_stored_contiguous());
+
+        let seeds2: [u64; 2] = [11, 22];
+        let seeds8: [u64; 8] = std::array::from_fn(|k| 30 + k as u64);
+        let alpha = 3.0_f64.to_radians();
+
+        for (graph, vc_idx, vc_rng) in [(&g_rcm, &vc_rcm_indexed, &vc_rcm_ranges), (&g, &vc, &vc)] {
+            let owned = S3ColorGraph::from_graph(graph, vc_idx);
+            let borrowed = S3ColorGraph::from_graph_ref(graph, vc_rng);
+            assert!(borrowed.is_borrowed());
+            assert!(!borrowed.is_borrowed_csr());
+            assert_eq!(borrowed.heap_bytes(), 0);
+            assert!(owned.heap_bytes() > 0);
+            assert_eq!(borrowed.num_colors(), owned.num_colors());
+
+            let nn = graph.num_nodes();
+            let mut a64 = S3StateF64::new(nn, &seeds2);
+            let mut b64 = S3StateF64::new(nn, &seeds2);
+            let mut c64 = S3StateF64::new(nn, &seeds2);
+            a64.step_sweeps(&owned, 16, alpha);
+            b64.step_sweeps_with_graph(&borrowed, graph, vc_idx, 16, alpha);
+            c64.step_sweeps_with_graph(&borrowed, graph, vc_rng, 16, alpha);
+            let mut pa = vec![vec![[0.0_f64; 4]; nn]; 2];
+            let mut pb = vec![vec![[0.0_f64; 4]; nn]; 2];
+            let mut pc = vec![vec![[0.0_f64; 4]; nn]; 2];
+            {
+                let mut sa: Vec<&mut [[f64; 4]]> = pa.iter_mut().map(|v| v.as_mut_slice()).collect();
+                let mut sb: Vec<&mut [[f64; 4]]> = pb.iter_mut().map(|v| v.as_mut_slice()).collect();
+                let mut sc: Vec<&mut [[f64; 4]]> = pc.iter_mut().map(|v| v.as_mut_slice()).collect();
+                a64.unpack_into(&mut sa);
+                b64.unpack_into(&mut sb);
+                c64.unpack_into(&mut sc);
+            }
+            assert_eq!(pa, pb);
+            assert_eq!(pa, pc);
+
+            for mode in [S3RetractionMode::Cayley, S3RetractionMode::Projective] {
+                let mut a32 = S3StateF32W8::new(nn, &seeds8);
+                let mut b32 = S3StateF32W8::new(nn, &seeds8);
+                let mut c32 = S3StateF32W8::new(nn, &seeds8);
+                a32.step_sweeps_with_mode(&owned, 16, alpha, mode);
+                b32.step_sweeps_with_mode_and_graph(&borrowed, graph, vc_idx, 16, alpha, mode);
+                c32.step_sweeps_with_mode_and_graph(&borrowed, graph, vc_rng, 16, alpha, mode);
+                let mut qa = vec![vec![[0.0_f32; 4]; nn]; 8];
+                let mut qb = vec![vec![[0.0_f32; 4]; nn]; 8];
+                let mut qc = vec![vec![[0.0_f32; 4]; nn]; 8];
+                {
+                    let mut sa: Vec<&mut [[f32; 4]]> =
+                        qa.iter_mut().map(|v| v.as_mut_slice()).collect();
+                    let mut sb: Vec<&mut [[f32; 4]]> =
+                        qb.iter_mut().map(|v| v.as_mut_slice()).collect();
+                    let mut sc: Vec<&mut [[f32; 4]]> =
+                        qc.iter_mut().map(|v| v.as_mut_slice()).collect();
+                    a32.unpack_into_f32(&mut sa);
+                    b32.unpack_into_f32(&mut sb);
+                    c32.unpack_into_f32(&mut sc);
+                }
+                assert_eq!(qa, qb);
+                assert_eq!(qa, qc);
             }
         }
     }
