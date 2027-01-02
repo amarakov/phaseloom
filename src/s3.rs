@@ -1356,13 +1356,14 @@ impl<V: VecF64> S3State<V> {
         let alpha_v = V::splat(alpha_rad);
 
         let ext_ref = match &graph.storage {
-            S3ColorStorage::UnitDeg4Ref { .. } => {
+            S3ColorStorage::UnitDeg4Ref { num_colors } => {
                 let (ext_graph, ext_coloring) =
                     ext.expect("borrowed S3ColorGraph requires step_sweeps_with_graph");
                 assert_eq!(ext_coloring.graph_id(), ext_graph.graph_id());
                 let n = graph.num_nodes;
                 assert_eq!(ext_graph.num_nodes(), n);
                 assert_eq!(ext_coloring.num_nodes(), n);
+                assert_eq!(ext_coloring.num_colors(), *num_colors);
                 let Adjacency::UnitDeg4(adj4) = ext_graph.adj() else {
                     panic!("borrowed S3 UnitDeg4Ref requires Adjacency::UnitDeg4");
                 };
@@ -1372,13 +1373,17 @@ impl<V: VecF64> S3State<V> {
                     adj4: adj4.as_slice(),
                 }
             }
-            S3ColorStorage::CsrRef { num_half_edges, .. } => {
+            S3ColorStorage::CsrRef {
+                num_colors,
+                num_half_edges,
+            } => {
                 let (ext_graph, ext_coloring) =
                     ext.expect("borrowed S3ColorGraph requires step_sweeps_with_graph");
                 assert_eq!(ext_coloring.graph_id(), ext_graph.graph_id());
                 let n = graph.num_nodes;
                 assert_eq!(ext_graph.num_nodes(), n);
                 assert_eq!(ext_coloring.num_nodes(), n);
+                assert_eq!(ext_coloring.num_colors(), *num_colors);
                 let Adjacency::Csr {
                     offsets,
                     nbr_idx,
@@ -4345,13 +4350,14 @@ impl<V: VecF32> S3StateF32<V> {
         let quarter_alpha_sq = V::splat(0.25_f32 * alpha_f32 * alpha_f32);
 
         let ext_ref = match &graph.storage {
-            S3ColorStorage::UnitDeg4Ref { .. } => {
+            S3ColorStorage::UnitDeg4Ref { num_colors } => {
                 let (ext_graph, ext_coloring) =
                     ext.expect("borrowed S3ColorGraph requires step_sweeps_with_mode_and_graph");
                 assert_eq!(ext_coloring.graph_id(), ext_graph.graph_id());
                 let n = graph.num_nodes;
                 assert_eq!(ext_graph.num_nodes(), n);
                 assert_eq!(ext_coloring.num_nodes(), n);
+                assert_eq!(ext_coloring.num_colors(), *num_colors);
                 let Adjacency::UnitDeg4(adj4) = ext_graph.adj() else {
                     panic!("borrowed S3 UnitDeg4Ref requires Adjacency::UnitDeg4");
                 };
@@ -4361,13 +4367,17 @@ impl<V: VecF32> S3StateF32<V> {
                     adj4: adj4.as_slice(),
                 }
             }
-            S3ColorStorage::CsrRef { num_half_edges, .. } => {
+            S3ColorStorage::CsrRef {
+                num_colors,
+                num_half_edges,
+            } => {
                 let (ext_graph, ext_coloring) =
                     ext.expect("borrowed S3ColorGraph requires step_sweeps_with_mode_and_graph");
                 assert_eq!(ext_coloring.graph_id(), ext_graph.graph_id());
                 let n = graph.num_nodes;
                 assert_eq!(ext_graph.num_nodes(), n);
                 assert_eq!(ext_coloring.num_nodes(), n);
+                assert_eq!(ext_coloring.num_colors(), *num_colors);
                 let Adjacency::Csr {
                     offsets,
                     nbr_idx,
@@ -6573,5 +6583,56 @@ mod tests {
                 assert_eq!(qa, qc);
             }
         }
+    }
+
+    #[test]
+    fn unit_deg4_ref_edge_cases_and_api_guards() {
+        let g_empty = Graph::from_edges(0, Vec::new()).unwrap();
+        let vc_empty = VertexColoring::from_contiguous_ranges(g_empty.graph_id(), 0, true, vec![]);
+        let s3_empty = S3ColorGraph::from_graph_ref(&g_empty, &vc_empty);
+        assert!(s3_empty.is_borrowed());
+        assert_eq!(s3_empty.heap_bytes(), 0);
+        let mut st64_e = S3StateF64::new(0, &[1, 2]);
+        st64_e.step_sweeps_with_graph(&s3_empty, &g_empty, &vc_empty, 2, 0.1);
+
+        let (n6, e6) = generate_torus_edges(TorusDim::D2, 6, 909).unwrap();
+        let g6 = Graph::from_edges(n6, e6).unwrap();
+        let (g6_rcm, _) = g6.reorder_color_contiguous_rcm();
+        let vc6_idx = VertexColoring::compute(&g6_rcm);
+        let vc6_empty_mid = VertexColoring::from_contiguous_ranges(
+            g6_rcm.graph_id(),
+            n6,
+            true,
+            vec![(0, 18), (18, 0), (18, 18)],
+        );
+        let owned = S3ColorGraph::from_graph(&g6_rcm, &vc6_idx);
+        let borrowed = S3ColorGraph::from_graph_ref(&g6_rcm, &vc6_empty_mid);
+        let mut a64 = S3StateF64::new(n6, &[3, 4]);
+        let mut b64 = S3StateF64::new(n6, &[3, 4]);
+        a64.step_sweeps(&owned, 6, 0.05);
+        b64.step_sweeps_with_graph(&borrowed, &g6_rcm, &vc6_empty_mid, 6, 0.05);
+        let mut pa = vec![vec![[0.0_f64; 4]; n6]; 2];
+        let mut pb = vec![vec![[0.0_f64; 4]; n6]; 2];
+        {
+            let mut sa: Vec<&mut [[f64; 4]]> = pa.iter_mut().map(|v| v.as_mut_slice()).collect();
+            let mut sb: Vec<&mut [[f64; 4]]> = pb.iter_mut().map(|v| v.as_mut_slice()).collect();
+            a64.unpack_into(&mut sa);
+            b64.unpack_into(&mut sb);
+        }
+        assert_eq!(pa, pb);
+
+        let cfg = S3FastConfig::default();
+        assert!(solve_s3_f32_w8_with_color_graph(&g6_rcm, &borrowed, &cfg).is_err());
+    }
+
+    #[test]
+    #[should_panic(expected = "step_sweeps_with_graph")]
+    fn unit_deg4_ref_step_sweeps_without_graph_panics() {
+        let (n, e) = generate_torus_edges(TorusDim::D2, 6, 910).unwrap();
+        let g = Graph::from_edges(n, e).unwrap();
+        let vc = VertexColoring::compute(&g);
+        let s3_ref = S3ColorGraph::from_graph_ref(&g, &vc);
+        let mut st64 = S3StateF64::new(n, &[1, 2]);
+        st64.step_sweeps(&s3_ref, 1, 0.1);
     }
 }

@@ -1146,10 +1146,32 @@ impl ColorClassRef<'_> {
     }
 }
 
-#[derive(Debug, Clone)]
+fn expand_contiguous_ranges(ranges: &[(u32, u32)]) -> Vec<Vec<u32>> {
+    ranges
+        .iter()
+        .map(|&(start, len)| (0..len).map(|k| start + k).collect())
+        .collect()
+}
+
+#[derive(Debug)]
 enum ColorClassLayout {
     Indexed(Vec<Vec<u32>>),
-    ContiguousRanges(Vec<(u32, u32)>),
+    ContiguousRanges {
+        ranges: Vec<(u32, u32)>,
+        cached_indexed: std::sync::OnceLock<Vec<Vec<u32>>>,
+    },
+}
+
+impl Clone for ColorClassLayout {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Indexed(classes) => Self::Indexed(classes.clone()),
+            Self::ContiguousRanges { ranges, .. } => Self::ContiguousRanges {
+                ranges: ranges.clone(),
+                cached_indexed: std::sync::OnceLock::new(),
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1195,6 +1217,11 @@ impl VertexColoring {
         is_bipartite: bool,
         ranges: Vec<(u32, u32)>,
     ) -> Self {
+        assert!(
+            num_nodes <= u32::MAX as usize,
+            "num_nodes {} exceeds u32::MAX",
+            num_nodes
+        );
         let mut expected = 0u64;
         for &(start, len) in &ranges {
             assert_eq!(
@@ -1214,7 +1241,10 @@ impl VertexColoring {
             graph_id,
             num_nodes,
             is_bipartite,
-            layout: ColorClassLayout::ContiguousRanges(ranges),
+            layout: ColorClassLayout::ContiguousRanges {
+                ranges,
+                cached_indexed: std::sync::OnceLock::new(),
+            },
         }
     }
 
@@ -1239,13 +1269,16 @@ impl VertexColoring {
             graph_id: new_graph_id,
             num_nodes: self.num_nodes,
             is_bipartite: self.is_bipartite,
-            layout: ColorClassLayout::ContiguousRanges(ranges),
+            layout: ColorClassLayout::ContiguousRanges {
+                ranges,
+                cached_indexed: std::sync::OnceLock::new(),
+            },
         }
     }
 
     pub fn detect_contiguous_ranges(&self) -> Option<Vec<(u32, u32)>> {
         match &self.layout {
-            ColorClassLayout::ContiguousRanges(ranges) => Some(ranges.clone()),
+            ColorClassLayout::ContiguousRanges { ranges, .. } => Some(ranges.clone()),
             ColorClassLayout::Indexed(classes) => {
                 if self.num_nodes > u32::MAX as usize {
                     return None;
@@ -1272,7 +1305,7 @@ impl VertexColoring {
     }
 
     pub fn into_compact_if_contiguous(self) -> Self {
-        if matches!(self.layout, ColorClassLayout::ContiguousRanges(_)) {
+        if matches!(self.layout, ColorClassLayout::ContiguousRanges { .. }) {
             return self;
         }
         if let Some(ranges) = self.detect_contiguous_ranges() {
@@ -1280,7 +1313,10 @@ impl VertexColoring {
                 graph_id: self.graph_id,
                 num_nodes: self.num_nodes,
                 is_bipartite: self.is_bipartite,
-                layout: ColorClassLayout::ContiguousRanges(ranges),
+                layout: ColorClassLayout::ContiguousRanges {
+                    ranges,
+                    cached_indexed: std::sync::OnceLock::new(),
+                },
             }
         } else {
             self
@@ -1288,11 +1324,14 @@ impl VertexColoring {
     }
 
     pub fn ensure_indexed(&mut self) {
-        if let ColorClassLayout::ContiguousRanges(ranges) = &self.layout {
-            let classes: Vec<Vec<u32>> = ranges
-                .iter()
-                .map(|&(start, len)| (start..(start + len)).collect())
-                .collect();
+        if let ColorClassLayout::ContiguousRanges {
+            ranges,
+            cached_indexed,
+        } = &mut self.layout
+        {
+            let classes = cached_indexed
+                .take()
+                .unwrap_or_else(|| expand_contiguous_ranges(ranges));
             self.layout = ColorClassLayout::Indexed(classes);
         }
     }
@@ -1300,10 +1339,16 @@ impl VertexColoring {
     pub fn colors_to_vec(&self) -> Vec<Vec<u32>> {
         match &self.layout {
             ColorClassLayout::Indexed(classes) => classes.clone(),
-            ColorClassLayout::ContiguousRanges(ranges) => ranges
-                .iter()
-                .map(|&(start, len)| (start..(start + len)).collect())
-                .collect(),
+            ColorClassLayout::ContiguousRanges {
+                ranges,
+                cached_indexed,
+            } => {
+                if let Some(classes) = cached_indexed.get() {
+                    classes.clone()
+                } else {
+                    expand_contiguous_ranges(ranges)
+                }
+            }
         }
     }
 
@@ -1324,13 +1369,13 @@ impl VertexColoring {
 
     #[inline]
     pub fn is_stored_contiguous(&self) -> bool {
-        matches!(self.layout, ColorClassLayout::ContiguousRanges(_))
+        matches!(self.layout, ColorClassLayout::ContiguousRanges { .. })
     }
 
     #[inline]
     pub fn contiguous_ranges(&self) -> Option<&[(u32, u32)]> {
         match &self.layout {
-            ColorClassLayout::ContiguousRanges(ranges) => Some(ranges.as_slice()),
+            ColorClassLayout::ContiguousRanges { ranges, .. } => Some(ranges.as_slice()),
             ColorClassLayout::Indexed(_) => None,
         }
     }
@@ -1339,7 +1384,7 @@ impl VertexColoring {
     pub fn num_colors(&self) -> usize {
         match &self.layout {
             ColorClassLayout::Indexed(classes) => classes.len(),
-            ColorClassLayout::ContiguousRanges(ranges) => ranges.len(),
+            ColorClassLayout::ContiguousRanges { ranges, .. } => ranges.len(),
         }
     }
 
@@ -1347,7 +1392,7 @@ impl VertexColoring {
     pub fn color_class(&self, color_idx: usize) -> ColorClassRef<'_> {
         match &self.layout {
             ColorClassLayout::Indexed(classes) => ColorClassRef::Slice(&classes[color_idx]),
-            ColorClassLayout::ContiguousRanges(ranges) => {
+            ColorClassLayout::ContiguousRanges { ranges, .. } => {
                 let (start, len) = ranges[color_idx];
                 ColorClassRef::Range { start, len }
             }
@@ -1358,9 +1403,12 @@ impl VertexColoring {
     pub fn colors(&self) -> &[Vec<u32>] {
         match &self.layout {
             ColorClassLayout::Indexed(classes) => classes,
-            ColorClassLayout::ContiguousRanges(_) => {
-                panic!("VertexColoring uses contiguous ranges; call color_class or ensure_indexed")
-            }
+            ColorClassLayout::ContiguousRanges {
+                ranges,
+                cached_indexed,
+            } => cached_indexed
+                .get_or_init(|| expand_contiguous_ranges(ranges))
+                .as_slice(),
         }
     }
 
@@ -1370,8 +1418,18 @@ impl VertexColoring {
                 .iter()
                 .map(|v| v.len() * std::mem::size_of::<u32>())
                 .sum(),
-            ColorClassLayout::ContiguousRanges(ranges) => {
-                ranges.len() * std::mem::size_of::<(u32, u32)>()
+            ColorClassLayout::ContiguousRanges {
+                ranges,
+                cached_indexed,
+            } => {
+                let base = ranges.len() * std::mem::size_of::<(u32, u32)>();
+                let cached = cached_indexed.get().map_or(0, |classes| {
+                    classes
+                        .iter()
+                        .map(|v| v.len() * std::mem::size_of::<u32>())
+                        .sum()
+                });
+                base + cached
             }
         }
     }
@@ -1390,7 +1448,7 @@ impl VertexColoring {
                 }
                 expected == num_nodes
             }
-            ColorClassLayout::ContiguousRanges(ranges) => {
+            ColorClassLayout::ContiguousRanges { ranges, .. } => {
                 let mut expected = 0u64;
                 for &(start, len) in ranges {
                     if u64::from(start) != expected {
@@ -2415,5 +2473,32 @@ mod tests {
             );
             let _ = reord.compute_color_contiguous_rcm_order(&vc_direct);
         }
+    }
+
+    #[test]
+    fn contiguous_ranges_lazy_colors_clone_reset_and_empty_class() {
+        let (n, edges) = generate_torus_edges(TorusDim::D2, 6, 71).unwrap();
+        let g = Graph::from_edges(n, edges).unwrap();
+        let (reord, _) = g.reorder_color_contiguous_rcm();
+        let vc_idx = VertexColoring::compute(&reord);
+        let vc_rng = VertexColoring::compute(&g).to_rcm_contiguous_ranges(reord.graph_id());
+        assert_eq!(vc_rng.heap_bytes(), 2 * std::mem::size_of::<(u32, u32)>());
+        assert_eq!(vc_rng.colors(), vc_idx.colors());
+        let expected_cached =
+            vc_rng.heap_bytes();
+        assert!(expected_cached > 2 * std::mem::size_of::<(u32, u32)>());
+        let cloned = vc_rng.clone();
+        assert_eq!(cloned.heap_bytes(), 2 * std::mem::size_of::<(u32, u32)>());
+
+        let vc_with_empty = VertexColoring::from_contiguous_ranges(
+            reord.graph_id(),
+            n,
+            true,
+            vec![(0, 18), (18, 0), (18, 18)],
+        );
+        assert_eq!(vc_with_empty.num_colors(), 3);
+        assert_eq!(vc_with_empty.colors()[1].len(), 0);
+        assert_eq!(vc_with_empty.colors()[2].len(), 18);
+        assert!(vc_with_empty.is_contiguous(n));
     }
 }

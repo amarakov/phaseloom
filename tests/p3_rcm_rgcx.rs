@@ -265,9 +265,10 @@ fn rcm_guards_skip_tiny_and_already_contiguous_tight_graphs() {
     )
     .unwrap();
     assert!(prep_metro.general_metro_graph.is_some());
-    assert!(!prep_metro.coloring.is_stored_contiguous());
+    assert!(prep_metro.coloring.is_stored_contiguous());
     assert!(prep_metro.borrows_graph_coloring());
     assert!(prep_metro.coloring.is_contiguous(260));
+    assert!(prep_metro.coloring.heap_bytes() <= 64);
 }
 
 #[test]

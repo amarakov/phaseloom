@@ -2742,13 +2742,14 @@ impl S1StateW8 {
                     }
                 }
             }
-            S1ColorStorage::Deg4Ref { .. } => {
+            S1ColorStorage::Deg4Ref { num_colors } => {
                 let (ext_graph, ext_coloring) =
                     ext.expect("borrowed S1ColorGraph requires step_sweeps_with_graph");
                 assert_eq!(ext_coloring.graph_id(), ext_graph.graph_id());
                 let n = graph.num_nodes;
                 assert_eq!(ext_graph.num_nodes(), n);
                 assert_eq!(ext_coloring.num_nodes(), n);
+                assert_eq!(ext_coloring.num_colors(), *num_colors);
                 if step_u16 == 0 {
                     return;
                 }
@@ -2827,13 +2828,14 @@ impl S1StateW8 {
                     }
                 }
             }
-            S1ColorStorage::CsrI8Ref { nbr_w, .. } => {
+            S1ColorStorage::CsrI8Ref { num_colors, nbr_w } => {
                 let (ext_graph, ext_coloring) =
                     ext.expect("borrowed S1ColorGraph requires step_sweeps_with_graph");
                 assert_eq!(ext_coloring.graph_id(), ext_graph.graph_id());
                 let n = graph.num_nodes;
                 assert_eq!(ext_graph.num_nodes(), n);
                 assert_eq!(ext_coloring.num_nodes(), n);
+                assert_eq!(ext_coloring.num_colors(), *num_colors);
                 if step_u16 == 0 {
                     return;
                 }
@@ -2891,13 +2893,13 @@ impl S1StateW8 {
                 }
             }
             S1ColorStorage::CsrFieldI32Ref {
+                num_colors,
                 num_half_edges,
                 has_fields,
                 small_coeffs,
                 weights_fit_i16,
                 force_fits_i32,
                 max_abs_force,
-                ..
             } => {
                 let (ext_graph, ext_coloring) =
                     ext.expect("borrowed S1ColorGraph requires step_sweeps_with_graph");
@@ -2905,6 +2907,7 @@ impl S1StateW8 {
                 let n = graph.num_nodes;
                 assert_eq!(ext_graph.num_nodes(), n);
                 assert_eq!(ext_coloring.num_nodes(), n);
+                assert_eq!(ext_coloring.num_colors(), *num_colors);
                 let Adjacency::Csr {
                     offsets,
                     nbr_idx,
@@ -3239,13 +3242,14 @@ impl S1StateW16 {
                     }
                 }
             }
-            S1ColorStorage::Deg4Ref { .. } => {
+            S1ColorStorage::Deg4Ref { num_colors } => {
                 let (ext_graph, ext_coloring) =
                     ext.expect("borrowed S1ColorGraph requires step_sweeps_with_graph");
                 assert_eq!(ext_coloring.graph_id(), ext_graph.graph_id());
                 let n = graph.num_nodes;
                 assert_eq!(ext_graph.num_nodes(), n);
                 assert_eq!(ext_coloring.num_nodes(), n);
+                assert_eq!(ext_coloring.num_colors(), *num_colors);
                 if step_u16 == 0 {
                     return;
                 }
@@ -3324,13 +3328,14 @@ impl S1StateW16 {
                     }
                 }
             }
-            S1ColorStorage::CsrI8Ref { nbr_w, .. } => {
+            S1ColorStorage::CsrI8Ref { num_colors, nbr_w } => {
                 let (ext_graph, ext_coloring) =
                     ext.expect("borrowed S1ColorGraph requires step_sweeps_with_graph");
                 assert_eq!(ext_coloring.graph_id(), ext_graph.graph_id());
                 let n = graph.num_nodes;
                 assert_eq!(ext_graph.num_nodes(), n);
                 assert_eq!(ext_coloring.num_nodes(), n);
+                assert_eq!(ext_coloring.num_colors(), *num_colors);
                 if step_u16 == 0 {
                     return;
                 }
@@ -3388,13 +3393,13 @@ impl S1StateW16 {
                 }
             }
             S1ColorStorage::CsrFieldI32Ref {
+                num_colors,
                 num_half_edges,
                 has_fields,
                 small_coeffs,
                 weights_fit_i16,
                 force_fits_i32,
                 max_abs_force,
-                ..
             } => {
                 let (ext_graph, ext_coloring) =
                     ext.expect("borrowed S1ColorGraph requires step_sweeps_with_graph");
@@ -3402,6 +3407,7 @@ impl S1StateW16 {
                 let n = graph.num_nodes;
                 assert_eq!(ext_graph.num_nodes(), n);
                 assert_eq!(ext_coloring.num_nodes(), n);
+                assert_eq!(ext_coloring.num_colors(), *num_colors);
                 let Adjacency::Csr {
                     offsets,
                     nbr_idx,
@@ -6068,5 +6074,47 @@ mod tests {
             assert_eq!(q_a, q_c);
             assert_eq!(q_a, q_d);
         }
+    }
+
+    #[test]
+    fn deg4_ref_edge_cases_empty_and_non_mult4_and_empty_class() {
+        let g_empty = Graph::from_edges(0, Vec::new()).unwrap();
+        let vc_empty = VertexColoring::from_contiguous_ranges(g_empty.graph_id(), 0, true, vec![]);
+        let s1_empty = S1ColorGraph::from_graph_ref(&g_empty, &vc_empty);
+        assert!(s1_empty.is_borrowed());
+        assert_eq!(s1_empty.heap_bytes(), 0);
+        let mut st8_e = S1StateW8::new(0, &[1; 8]);
+        st8_e.step_sweeps_with_graph(&s1_empty, &g_empty, &vc_empty, 4, 0.1);
+
+        let (n6, e6) = generate_torus_edges(TorusDim::D2, 6, 808).unwrap();
+        let g6 = Graph::from_edges(n6, e6).unwrap();
+        let (g6_rcm, _) = g6.reorder_color_contiguous_rcm();
+        let vc6_idx = VertexColoring::compute(&g6_rcm);
+        let vc6_empty_mid = VertexColoring::from_contiguous_ranges(
+            g6_rcm.graph_id(),
+            n6,
+            true,
+            vec![(0, 18), (18, 0), (18, 18)],
+        );
+        let owned = S1ColorGraph::from_graph(&g6_rcm, &vc6_idx);
+        let borrowed = S1ColorGraph::from_graph_ref(&g6_rcm, &vc6_empty_mid);
+        let mut a8 = S1StateW8::new(n6, &[7; 8]);
+        let mut b8 = S1StateW8::new(n6, &[7; 8]);
+        a8.step_sweeps(&owned, 8, 2.0_f64.to_radians());
+        b8.step_sweeps_with_graph(&borrowed, &g6_rcm, &vc6_empty_mid, 8, 2.0_f64.to_radians());
+        let pa: Vec<[u16; 8]> = a8.phases.iter().map(|p| p.0).collect();
+        let pb: Vec<[u16; 8]> = b8.phases.iter().map(|p| p.0).collect();
+        assert_eq!(pa, pb);
+    }
+
+    #[test]
+    #[should_panic(expected = "step_sweeps_with_graph")]
+    fn deg4_ref_step_sweeps_without_graph_panics() {
+        let (n, e) = generate_torus_edges(TorusDim::D2, 6, 809).unwrap();
+        let g = Graph::from_edges(n, e).unwrap();
+        let vc = VertexColoring::compute(&g);
+        let s1_ref = S1ColorGraph::from_graph_ref(&g, &vc);
+        let mut st8 = S1StateW8::new(n, &[1; 8]);
+        st8.step_sweeps(&s1_ref, 1, 0.1);
     }
 }
