@@ -145,7 +145,7 @@ fn manual_s1_three_checkpoint_ref(
             let rand_frac = cfg.warm_start_random_frac.clamp(0.0, 1.0);
             let n_warm = (((1.0 - rand_frac) * (r as f64)).round() as usize).min(r);
             if n_warm > 0 {
-                kw_injected = prep.kw_seed_bits.is_some();
+                kw_injected = prep.kw_seed_bits().is_some();
                 let ws_jitter_u16: i32 = if cfg.warm_start_jitter_deg > 0.0 {
                     ((cfg.warm_start_jitter_deg * (65536.0 / 360.0)).round() as i32).max(1)
                 } else {
@@ -169,7 +169,7 @@ fn manual_s1_three_checkpoint_ref(
                 }
                 for (idx, rep) in reps[..n_warm].iter_mut().enumerate() {
                     if idx == 0 {
-                        if let Some(kw_bits) = prep.kw_seed_bits.as_deref() {
+                        if let Some(kw_bits) = prep.kw_seed_bits() {
                             for (u, slot) in rep.cont.0.iter_mut().enumerate() {
                                 let bit = (kw_bits[u >> 6] >> (u & 63)) & 1;
                                 *slot = if bit != 0 { pos_phase } else { neg_phase };
@@ -221,7 +221,7 @@ fn manual_s1_three_checkpoint_ref(
         }
     }
     if !kw_injected {
-        if let Some(kw_bits) = prep.kw_seed_bits.as_deref() {
+        if let Some(kw_bits) = prep.kw_seed_bits() {
             match &mut batches {
                 Batches::W16(vec) => {
                     let mut dst: Vec<&mut [u16]> =
@@ -251,7 +251,7 @@ fn manual_s1_three_checkpoint_ref(
         }
     }
 
-    let (mut best_cut, mut best_bits) = if let Some(kw_bits) = prep.kw_seed_bits.as_deref() {
+    let (mut best_cut, mut best_bits) = if let Some(kw_bits) = prep.kw_seed_bits() {
         let mut bits = kw_bits.to_vec();
         if let Some(last) = bits.last_mut() {
             *last &= graph.last_word_mask();
@@ -432,7 +432,7 @@ fn manual_s3_f64_three_checkpoint_ref(
         })
         .collect();
 
-    if let Some(kw_bits) = prep.kw_seed_bits.as_deref() {
+    if let Some(kw_bits) = prep.kw_seed_bits() {
         match &batches {
             Batches::W4(vec) => {
                 let mut dst: Vec<&mut [[f64; 4]]> =
@@ -490,7 +490,7 @@ fn manual_s3_f64_three_checkpoint_ref(
         }
     }
 
-    let (mut best_cut, mut best_bits) = if let Some(kw_bits) = prep.kw_seed_bits.as_deref() {
+    let (mut best_cut, mut best_bits) = if let Some(kw_bits) = prep.kw_seed_bits() {
         let mut bits = kw_bits.to_vec();
         if let Some(last) = bits.last_mut() {
             *last &= graph.last_word_mask();
