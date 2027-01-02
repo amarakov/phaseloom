@@ -127,12 +127,46 @@ impl ContinuousReplica for S3ReplicaF32 {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReplicaEffect {
+    #[default]
+    Unchanged,
+    GlobalFlip,
+    ClusterExchange,
+}
+
+impl ReplicaEffect {
+    #[inline]
+    pub const fn is_modified(self) -> bool {
+        !matches!(self, Self::Unchanged)
+    }
+
+    #[inline]
+    pub const fn needs_repack(self) -> bool {
+        matches!(self, Self::ClusterExchange)
+    }
+
+    #[inline]
+    pub const fn record_global_flip(&mut self) {
+        *self = match *self {
+            Self::Unchanged => Self::GlobalFlip,
+            Self::GlobalFlip => Self::Unchanged,
+            Self::ClusterExchange => Self::ClusterExchange,
+        };
+    }
+
+    #[inline]
+    pub const fn record_cluster_exchange(&mut self) {
+        *self = Self::ClusterExchange;
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RgcxReplica<C: ContinuousReplica> {
-    pub bits: Vec<u64>,
-    pub cut: i64,
-    pub cont_flipped: bool,
-    pub cont: C,
+    bits: Vec<u64>,
+    cut: i64,
+    cont_flipped: bool,
+    cont: C,
 }
 
 impl<C: ContinuousReplica> RgcxReplica<C> {
@@ -159,6 +193,91 @@ impl<C: ContinuousReplica> RgcxReplica<C> {
     }
 
     #[inline]
+    pub fn bits(&self) -> &[u64] {
+        &self.bits
+    }
+
+    #[inline]
+    pub fn cut(&self) -> i64 {
+        self.cut
+    }
+
+    #[inline]
+    pub fn state(&self) -> &C {
+        &self.cont
+    }
+
+    #[inline]
+    pub fn state_mut(&mut self) -> &mut C {
+        &mut self.cont
+    }
+
+    #[inline]
+    pub fn cont_flipped(&self) -> bool {
+        self.cont_flipped
+    }
+
+    #[inline]
+    pub fn into_bits(self) -> Vec<u64> {
+        self.bits
+    }
+
+    #[inline]
+    pub fn into_parts(self) -> (Vec<u64>, i64, C) {
+        (self.bits, self.cut, self.cont)
+    }
+
+    #[inline]
+    pub fn set_bits_and_cut(&mut self, bits: Vec<u64>, cut: i64) {
+        self.bits = bits;
+        self.cut = cut;
+        self.cont_flipped = false;
+    }
+
+    #[inline]
+    pub fn add_cut_delta(&mut self, delta: i64) {
+        self.cut += delta;
+    }
+
+    #[inline]
+    pub fn clear_lazy_flip(&mut self) {
+        self.cont_flipped = false;
+    }
+
+    #[inline]
+    pub fn update_bits_and_cut<F>(&mut self, f: F)
+    where
+        F: FnOnce(&mut [u64], &mut C) -> i64,
+    {
+        self.cut = f(&mut self.bits, &mut self.cont);
+        self.cont_flipped = false;
+    }
+
+    #[inline]
+    pub fn update_cut_with<F>(&mut self, f: F)
+    where
+        F: FnOnce(&[u64]) -> i64,
+    {
+        self.cut = f(&self.bits);
+        self.cont_flipped = false;
+    }
+
+    #[inline]
+    pub(crate) fn bits_mut(&mut self) -> &mut [u64] {
+        &mut self.bits
+    }
+
+    #[inline]
+    pub(crate) fn bits_cut_mut(&mut self) -> (&mut [u64], &mut i64) {
+        (&mut self.bits, &mut self.cut)
+    }
+
+    #[inline]
+    pub(crate) fn bits_and_state_mut(&mut self) -> (&mut [u64], &mut C) {
+        (&mut self.bits, &mut self.cont)
+    }
+
+    #[inline]
     pub fn flush_lazy_flip(&mut self) {
         if self.cont_flipped {
             self.cont.global_flip();
@@ -167,27 +286,59 @@ impl<C: ContinuousReplica> RgcxReplica<C> {
     }
 }
 
+#[inline]
+pub(crate) fn rgcx_cluster_cap(num_nodes: usize, has_fields: bool) -> usize {
+    if has_fields {
+        num_nodes.max(1)
+    } else {
+        (num_nodes / 2).max(1)
+    }
+}
+
+#[inline]
+pub fn estimate_rgcx_workspace_bytes(num_nodes: usize, has_fields: bool) -> usize {
+    let words = num_nodes.div_ceil(64);
+    let cluster_cap = rgcx_cluster_cap(num_nodes, has_fields);
+    words
+        .saturating_mul(8)
+        .saturating_add(words.saturating_mul(8))
+        .saturating_add(cluster_cap.saturating_mul(4))
+}
+
 #[derive(Debug, Clone)]
 pub struct RgcxWorkspace {
     xor_bits: Vec<u64>,
-    stamp: Vec<u16>,
-    cur_stamp: u16,
+    visited_bits: Vec<u64>,
     cluster: Vec<u32>,
 }
 
 impl RgcxWorkspace {
     pub fn new(graph: &Graph) -> Self {
-        let cluster_cap = if graph.has_fields() {
-            graph.num_nodes().max(1)
-        } else {
-            (graph.num_nodes() / 2).max(1)
-        };
+        let cluster_cap = rgcx_cluster_cap(graph.num_nodes(), graph.has_fields());
+        let num_words = graph.num_words();
         Self {
-            xor_bits: vec![0u64; graph.num_words()],
-            stamp: vec![0u16; graph.num_nodes()],
-            cur_stamp: 0,
+            xor_bits: vec![0u64; num_words],
+            visited_bits: vec![0u64; num_words],
             cluster: vec![0u32; cluster_cap],
         }
+    }
+
+    pub fn resize_for_graph(&mut self, graph: &Graph) {
+        let num_words = graph.num_words();
+        let cluster_cap = rgcx_cluster_cap(graph.num_nodes(), graph.has_fields());
+        self.xor_bits.resize(num_words, 0);
+        self.visited_bits.resize(num_words, 0);
+        self.visited_bits.fill(0);
+        self.cluster.resize(cluster_cap, 0);
+    }
+
+    #[inline]
+    pub fn heap_bytes(&self) -> usize {
+        self.xor_bits
+            .len()
+            .saturating_mul(8)
+            .saturating_add(self.visited_bits.len().saturating_mul(8))
+            .saturating_add(self.cluster.len().saturating_mul(4))
     }
 }
 
@@ -241,6 +392,16 @@ pub fn pair_exchange<C: ContinuousReplica>(
     rep_a: &mut RgcxReplica<C>,
     rep_b: &mut RgcxReplica<C>,
 ) -> PairExchangeStats {
+    pair_exchange_with_continuous(graph, ws, rep_a, rep_b, true)
+}
+
+pub fn pair_exchange_with_continuous<C: ContinuousReplica>(
+    graph: &Graph,
+    ws: &mut RgcxWorkspace,
+    rep_a: &mut RgcxReplica<C>,
+    rep_b: &mut RgcxReplica<C>,
+    update_continuous: bool,
+) -> PairExchangeStats {
     let num_words = graph.num_words();
     let num_nodes = graph.num_nodes();
     if num_nodes == 0 {
@@ -251,15 +412,11 @@ pub fn pair_exchange<C: ContinuousReplica>(
     }
 
     let has_fields = graph.has_fields();
-    let min_cluster_cap = if has_fields {
-        num_nodes.max(1)
-    } else {
-        (num_nodes / 2).max(1)
-    };
+    let min_cluster_cap = rgcx_cluster_cap(num_nodes, has_fields);
     assert_eq!(rep_a.bits.len(), num_words);
     assert_eq!(rep_b.bits.len(), num_words);
     assert!(ws.xor_bits.len() >= num_words);
-    assert!(ws.stamp.len() >= num_nodes);
+    assert!(ws.visited_bits.len() >= num_words);
     assert!(ws.cluster.len() >= min_cluster_cap);
 
     let last_w = num_words - 1;
@@ -293,7 +450,9 @@ pub fn pair_exchange<C: ContinuousReplica>(
         }
         rep_b.bits[last_w] &= last_mask;
         ws.xor_bits[last_w] &= last_mask;
-        rep_b.cont_flipped = !rep_b.cont_flipped;
+        if update_continuous {
+            rep_b.cont_flipped = !rep_b.cont_flipped;
+        }
         d = num_nodes - d;
         if d == 0 {
             return PairExchangeStats {
@@ -310,34 +469,38 @@ pub fn pair_exchange<C: ContinuousReplica>(
         (rep_b, rep_a)
     };
 
-    ws.cur_stamp = ws.cur_stamp.wrapping_add(1);
-    if ws.cur_stamp == 0 {
-        ws.stamp.fill(0);
-        ws.cur_stamp = 1;
-    }
-    let cur_stamp = ws.cur_stamp;
+    debug_assert!(ws.visited_bits[..num_words].iter().all(|&v| v == 0));
 
     let mut num_clusters = 0usize;
     let mut exchanged_clusters = 0usize;
     let mut total_gain = 0i64;
-    let flip_on_swap = t.cont_flipped ^ u.cont_flipped;
+    let flip_on_swap = if update_continuous {
+        t.cont_flipped ^ u.cont_flipped
+    } else {
+        false
+    };
 
     match graph.adj() {
         Adjacency::UnitDeg4(adj4) => {
             debug_assert!(!has_fields);
             assert_eq!(adj4.len(), num_nodes);
             for w in 0..num_words {
-                let mut rem = ws.xor_bits[w];
+                let xor_w = ws.xor_bits[w];
+                if xor_w == 0 {
+                    continue;
+                }
+                let mut rem = xor_w & !ws.visited_bits[w];
                 while rem != 0 {
                     let tz = rem.trailing_zeros() as usize;
                     rem &= rem - 1;
-                    let start = (w << 6) + tz;
-                    debug_assert!(start < num_nodes);
-                    if ws.stamp[start] == cur_stamp {
+                    let start_mask = 1u64 << tz;
+                    if (ws.visited_bits[w] & start_mask) != 0 {
                         continue;
                     }
+                    let start = (w << 6) + tz;
+                    debug_assert!(start < num_nodes);
 
-                    ws.stamp[start] = cur_stamp;
+                    ws.visited_bits[w] |= start_mask;
                     ws.cluster[0] = start as u32;
                     let mut head = 0usize;
                     let mut tail = 1usize;
@@ -352,16 +515,18 @@ pub fn pair_exchange<C: ContinuousReplica>(
                         for entry in nbrs {
                             let j = (entry & INDEX_MASK_U32) as usize;
                             debug_assert!(j < num_nodes);
-                            let j_in_d = ((ws.xor_bits[j >> 6] >> (j & 63)) & 1) != 0;
-                            if j_in_d {
-                                if ws.stamp[j] != cur_stamp {
-                                    ws.stamp[j] = cur_stamp;
+                            let jw = j >> 6;
+                            let j_mask = 1u64 << (j & 63);
+                            if (ws.xor_bits[jw] & j_mask) != 0 {
+                                if (ws.visited_bits[jw] & j_mask) == 0 {
+                                    debug_assert!(jw >= w);
+                                    ws.visited_bits[jw] |= j_mask;
                                     debug_assert!(tail < ws.cluster.len());
                                     ws.cluster[tail] = j as u32;
                                     tail += 1;
                                 }
                             } else {
-                                let sj = (t.bits[j >> 6] >> (j & 63)) & 1;
+                                let sj = (t.bits[jw] >> (j & 63)) & 1;
                                 let neg = ((si ^ sj) ^ ((entry >> 31) as u64)) as i64;
                                 delta += 1 - (neg << 1);
                             }
@@ -379,11 +544,14 @@ pub fn pair_exchange<C: ContinuousReplica>(
                             t.bits[vi >> 6] ^= mask;
                             u.bits[vi >> 6] ^= mask;
                         }
-                        t.cont.swap_cluster(&mut u.cont, verts, flip_on_swap);
+                        if update_continuous {
+                            t.cont.swap_cluster(&mut u.cont, verts, flip_on_swap);
+                        }
                         t.cut += delta;
                         u.cut -= delta;
                     }
                 }
+                ws.visited_bits[w] = 0;
             }
         }
         Adjacency::Csr {
@@ -396,17 +564,22 @@ pub fn pair_exchange<C: ContinuousReplica>(
             let fields = graph.fields();
             assert!(fields.is_empty() || fields.len() == num_nodes);
             for w in 0..num_words {
-                let mut rem = ws.xor_bits[w];
+                let xor_w = ws.xor_bits[w];
+                if xor_w == 0 {
+                    continue;
+                }
+                let mut rem = xor_w & !ws.visited_bits[w];
                 while rem != 0 {
                     let tz = rem.trailing_zeros() as usize;
                     rem &= rem - 1;
-                    let start = (w << 6) + tz;
-                    debug_assert!(start < num_nodes);
-                    if ws.stamp[start] == cur_stamp {
+                    let start_mask = 1u64 << tz;
+                    if (ws.visited_bits[w] & start_mask) != 0 {
                         continue;
                     }
+                    let start = (w << 6) + tz;
+                    debug_assert!(start < num_nodes);
 
-                    ws.stamp[start] = cur_stamp;
+                    ws.visited_bits[w] |= start_mask;
                     ws.cluster[0] = start as u32;
                     let mut head = 0usize;
                     let mut tail = 1usize;
@@ -425,16 +598,18 @@ pub fn pair_exchange<C: ContinuousReplica>(
                         let hi = offsets[i + 1] as usize;
                         for e in lo..hi {
                             let j = nbr_idx[e] as usize;
-                            let j_in_d = ((ws.xor_bits[j >> 6] >> (j & 63)) & 1) != 0;
-                            if j_in_d {
-                                if ws.stamp[j] != cur_stamp {
-                                    ws.stamp[j] = cur_stamp;
+                            let jw = j >> 6;
+                            let j_mask = 1u64 << (j & 63);
+                            if (ws.xor_bits[jw] & j_mask) != 0 {
+                                if (ws.visited_bits[jw] & j_mask) == 0 {
+                                    debug_assert!(jw >= w);
+                                    ws.visited_bits[jw] |= j_mask;
                                     debug_assert!(tail < ws.cluster.len());
                                     ws.cluster[tail] = j as u32;
                                     tail += 1;
                                 }
                             } else {
-                                let sj = (t.bits[j >> 6] >> (j & 63)) & 1;
+                                let sj = (t.bits[jw] >> (j & 63)) & 1;
                                 let w_ij = i64::from(nbr_w[e]);
                                 delta_pair += if si == sj { w_ij } else { -w_ij };
                             }
@@ -458,14 +633,19 @@ pub fn pair_exchange<C: ContinuousReplica>(
                             t.bits[vi >> 6] ^= mask;
                             u.bits[vi >> 6] ^= mask;
                         }
-                        t.cont.swap_cluster(&mut u.cont, verts, flip_on_swap);
+                        if update_continuous {
+                            t.cont.swap_cluster(&mut u.cont, verts, flip_on_swap);
+                        }
                         t.cut += delta;
                         u.cut -= delta;
                     }
                 }
+                ws.visited_bits[w] = 0;
             }
         }
     }
+
+    debug_assert!(ws.visited_bits.iter().all(|&v| v == 0));
 
     PairExchangeStats {
         skipped_identical: false,
@@ -603,6 +783,8 @@ type PairRef<'a, C> = (
 );
 
 pub struct RgcxEngine<C: ContinuousReplica> {
+    num_nodes: usize,
+    has_fields: bool,
     workspaces: Vec<RgcxWorkspace>,
     order: Vec<usize>,
     cached_r: usize,
@@ -623,6 +805,8 @@ impl<C: ContinuousReplica> RgcxEngine<C> {
         let rounds_down = build_butterfly_rounds(num_replicas, true);
         let rounds_up = build_butterfly_rounds(num_replicas, false);
         Self {
+            num_nodes: graph.num_nodes(),
+            has_fields: graph.has_fields(),
             workspaces,
             order: (0..num_replicas).collect(),
             cached_r: num_replicas,
@@ -630,6 +814,21 @@ impl<C: ContinuousReplica> RgcxEngine<C> {
             rounds_up,
             _marker: PhantomData,
         }
+    }
+
+    #[inline]
+    pub fn num_nodes(&self) -> usize {
+        self.num_nodes
+    }
+
+    #[inline]
+    pub fn num_workspaces(&self) -> usize {
+        self.workspaces.len()
+    }
+
+    #[inline]
+    pub fn workspace_bytes(&self) -> usize {
+        self.workspaces.iter().map(RgcxWorkspace::heap_bytes).sum()
     }
 
     fn ensure_butterfly_rounds(&mut self, r: usize) {
@@ -641,14 +840,46 @@ impl<C: ContinuousReplica> RgcxEngine<C> {
     }
 
     fn ensure_workspaces(&mut self, graph: &Graph, r: usize, parallel: bool) {
+        let num_nodes = graph.num_nodes();
+        let has_fields = graph.has_fields();
+        let num_words = graph.num_words();
+        let cluster_cap = rgcx_cluster_cap(num_nodes, has_fields);
         let target_ws = if parallel {
             let max_width = (r / 2).max(1);
             rayon::current_num_threads().min(max_width).max(1)
         } else {
             1
         };
+        let dims_changed = self.num_nodes != num_nodes || self.has_fields != has_fields;
+        if dims_changed {
+            self.num_nodes = num_nodes;
+            self.has_fields = has_fields;
+            for ws in &mut self.workspaces {
+                ws.resize_for_graph(graph);
+            }
+        } else {
+            for ws in &mut self.workspaces {
+                if ws.xor_bits.len() != num_words
+                    || ws.visited_bits.len() != num_words
+                    || ws.cluster.len() != cluster_cap
+                {
+                    ws.resize_for_graph(graph);
+                }
+            }
+        }
         while self.workspaces.len() < target_ws {
             self.workspaces.push(RgcxWorkspace::new(graph));
+        }
+        self.workspaces.truncate(target_ws);
+    }
+
+    #[inline]
+    fn record_pair_effect(effects: &mut [ReplicaEffect], idx_a: usize, idx_b: usize, ps: PairExchangeStats) {
+        if ps.exchanged_clusters > 0 {
+            effects[idx_a].record_cluster_exchange();
+            effects[idx_b].record_cluster_exchange();
+        } else if ps.global_flipped {
+            effects[idx_b].record_global_flip();
         }
     }
 
@@ -658,15 +889,28 @@ impl<C: ContinuousReplica> RgcxEngine<C> {
         replicas: &mut [RgcxReplica<C>],
         parallel: bool,
         schedule: PairSchedule,
-    ) -> (RgcxPassStats, Vec<bool>) {
+    ) -> (RgcxPassStats, Vec<ReplicaEffect>) {
+        self.run_pass_with_continuous(graph, replicas, parallel, schedule, true)
+    }
+
+    pub fn run_pass_with_continuous(
+        &mut self,
+        graph: &Graph,
+        replicas: &mut [RgcxReplica<C>],
+        parallel: bool,
+        schedule: PairSchedule,
+        update_continuous: bool,
+    ) -> (RgcxPassStats, Vec<ReplicaEffect>) {
         let r = replicas.len();
-        if r < 2 {
-            return (RgcxPassStats::default(), vec![false; r]);
-        }
         self.ensure_workspaces(graph, r, parallel);
+        if r < 2 {
+            return (RgcxPassStats::default(), vec![ReplicaEffect::Unchanged; r]);
+        }
         match schedule {
-            PairSchedule::Butterfly2 => self.run_butterfly2(graph, replicas, parallel),
-            PairSchedule::All => self.run_all_pairs(graph, replicas, parallel),
+            PairSchedule::Butterfly2 => {
+                self.run_butterfly2(graph, replicas, parallel, update_continuous)
+            }
+            PairSchedule::All => self.run_all_pairs(graph, replicas, parallel, update_continuous),
         }
     }
 
@@ -701,6 +945,7 @@ impl<C: ContinuousReplica> RgcxEngine<C> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn execute_disjoint_round_par<'a>(
         graph: &Graph,
         order: &[usize],
@@ -708,7 +953,8 @@ impl<C: ContinuousReplica> RgcxEngine<C> {
         refs: &mut [Option<&'a mut RgcxReplica<C>>],
         pool: &ScratchPool<RgcxWorkspace>,
         pairs: &mut Vec<PairRef<'a, C>>,
-        dirty: &mut [bool],
+        effects: &mut [ReplicaEffect],
+        update_continuous: bool,
     ) -> RgcxPassStats {
         let mut stats = RgcxPassStats::default();
         if round.is_empty() {
@@ -721,12 +967,9 @@ impl<C: ContinuousReplica> RgcxEngine<C> {
             let ra = refs[idx_a].take().expect("disjoint replica a");
             let rb = refs[idx_b].take().expect("disjoint replica b");
             let mut ws = pool.checkout(|| RgcxWorkspace::new(graph));
-            let ps = pair_exchange(graph, &mut ws, ra, rb);
+            let ps = pair_exchange_with_continuous(graph, &mut ws, ra, rb, update_continuous);
             stats.merge(ps);
-            if ps.exchanged_clusters > 0 {
-                dirty[idx_a] = true;
-                dirty[idx_b] = true;
-            }
+            Self::record_pair_effect(effects, idx_a, idx_b, ps);
             refs[idx_a] = Some(ra);
             refs[idx_b] = Some(rb);
             return stats;
@@ -744,16 +987,13 @@ impl<C: ContinuousReplica> RgcxEngine<C> {
         pairs.par_iter_mut().for_each_init(
             || pool.checkout(|| RgcxWorkspace::new(graph)),
             |ws, (_, _, ra, rb, ps)| {
-                *ps = pair_exchange(graph, ws, ra, rb);
+                *ps = pair_exchange_with_continuous(graph, ws, ra, rb, update_continuous);
             },
         );
 
         for (idx_a, idx_b, ra, rb, ps) in pairs.drain(..) {
             stats.merge(ps);
-            if ps.exchanged_clusters > 0 {
-                dirty[idx_a] = true;
-                dirty[idx_b] = true;
-            }
+            Self::record_pair_effect(effects, idx_a, idx_b, ps);
             refs[idx_a] = Some(ra);
             refs[idx_b] = Some(rb);
         }
@@ -765,10 +1005,11 @@ impl<C: ContinuousReplica> RgcxEngine<C> {
         graph: &Graph,
         replicas: &mut [RgcxReplica<C>],
         parallel: bool,
-    ) -> (RgcxPassStats, Vec<bool>) {
+        update_continuous: bool,
+    ) -> (RgcxPassStats, Vec<ReplicaEffect>) {
         let r = replicas.len();
         self.ensure_butterfly_rounds(r);
-        let mut dirty = vec![false; r];
+        let mut effects = vec![ReplicaEffect::Unchanged; r];
         let mut stats = RgcxPassStats::default();
 
         if !parallel || self.workspaces.len() <= 1 {
@@ -780,16 +1021,25 @@ impl<C: ContinuousReplica> RgcxEngine<C> {
                     let idx_b = self.order[q];
                     let ps = if idx_a < idx_b {
                         let (left, right) = replicas.split_at_mut(idx_b);
-                        pair_exchange(graph, ws, &mut left[idx_a], &mut right[0])
+                        pair_exchange_with_continuous(
+                            graph,
+                            ws,
+                            &mut left[idx_a],
+                            &mut right[0],
+                            update_continuous,
+                        )
                     } else {
                         let (left, right) = replicas.split_at_mut(idx_a);
-                        pair_exchange(graph, ws, &mut right[0], &mut left[idx_b])
+                        pair_exchange_with_continuous(
+                            graph,
+                            ws,
+                            &mut right[0],
+                            &mut left[idx_b],
+                            update_continuous,
+                        )
                     };
                     stats.merge(ps);
-                    if ps.exchanged_clusters > 0 {
-                        dirty[idx_a] = true;
-                        dirty[idx_b] = true;
-                    }
+                    Self::record_pair_effect(&mut effects, idx_a, idx_b, ps);
                 }
             }
 
@@ -801,21 +1051,32 @@ impl<C: ContinuousReplica> RgcxEngine<C> {
                     let idx_b = self.order[q];
                     let ps = if idx_a < idx_b {
                         let (left, right) = replicas.split_at_mut(idx_b);
-                        pair_exchange(graph, ws, &mut left[idx_a], &mut right[0])
+                        pair_exchange_with_continuous(
+                            graph,
+                            ws,
+                            &mut left[idx_a],
+                            &mut right[0],
+                            update_continuous,
+                        )
                     } else {
                         let (left, right) = replicas.split_at_mut(idx_a);
-                        pair_exchange(graph, ws, &mut right[0], &mut left[idx_b])
+                        pair_exchange_with_continuous(
+                            graph,
+                            ws,
+                            &mut right[0],
+                            &mut left[idx_b],
+                            update_continuous,
+                        )
                     };
                     stats.merge(ps);
-                    if ps.exchanged_clusters > 0 {
-                        dirty[idx_a] = true;
-                        dirty[idx_b] = true;
-                    }
+                    Self::record_pair_effect(&mut effects, idx_a, idx_b, ps);
                 }
             }
 
-            self.flush_all_lazy_flips(replicas, false);
-            return (stats, dirty);
+            if update_continuous {
+                self.flush_all_lazy_flips(replicas, false);
+            }
+            return (stats, effects);
         }
 
         let pool = ScratchPool::new(std::mem::take(&mut self.workspaces));
@@ -832,7 +1093,8 @@ impl<C: ContinuousReplica> RgcxEngine<C> {
                     &mut refs,
                     &pool,
                     &mut pairs,
-                    &mut dirty,
+                    &mut effects,
+                    update_continuous,
                 ));
             }
 
@@ -845,14 +1107,17 @@ impl<C: ContinuousReplica> RgcxEngine<C> {
                     &mut refs,
                     &pool,
                     &mut pairs,
-                    &mut dirty,
+                    &mut effects,
+                    update_continuous,
                 ));
             }
         }
         self.workspaces = pool.into_inner();
 
-        self.flush_all_lazy_flips(replicas, true);
-        (stats, dirty)
+        if update_continuous {
+            self.flush_all_lazy_flips(replicas, true);
+        }
+        (stats, effects)
     }
 
     fn run_all_pairs(
@@ -860,9 +1125,10 @@ impl<C: ContinuousReplica> RgcxEngine<C> {
         graph: &Graph,
         replicas: &mut [RgcxReplica<C>],
         parallel: bool,
-    ) -> (RgcxPassStats, Vec<bool>) {
+        update_continuous: bool,
+    ) -> (RgcxPassStats, Vec<ReplicaEffect>) {
         let r = replicas.len();
-        let mut dirty = vec![false; r];
+        let mut effects = vec![ReplicaEffect::Unchanged; r];
         Self::sort_order_by_cut(&mut self.order, replicas);
 
         if !parallel || self.workspaces.len() <= 1 {
@@ -873,20 +1139,31 @@ impl<C: ContinuousReplica> RgcxEngine<C> {
                 for &idx_b in &self.order[(p + 1)..r] {
                     let ps = if idx_a < idx_b {
                         let (left, right) = replicas.split_at_mut(idx_b);
-                        pair_exchange(graph, ws, &mut left[idx_a], &mut right[0])
+                        pair_exchange_with_continuous(
+                            graph,
+                            ws,
+                            &mut left[idx_a],
+                            &mut right[0],
+                            update_continuous,
+                        )
                     } else {
                         let (left, right) = replicas.split_at_mut(idx_a);
-                        pair_exchange(graph, ws, &mut right[0], &mut left[idx_b])
+                        pair_exchange_with_continuous(
+                            graph,
+                            ws,
+                            &mut right[0],
+                            &mut left[idx_b],
+                            update_continuous,
+                        )
                     };
                     stats.merge(ps);
-                    if ps.exchanged_clusters > 0 {
-                        dirty[idx_a] = true;
-                        dirty[idx_b] = true;
-                    }
+                    Self::record_pair_effect(&mut effects, idx_a, idx_b, ps);
                 }
             }
-            self.flush_all_lazy_flips(replicas, false);
-            return (stats, dirty);
+            if update_continuous {
+                self.flush_all_lazy_flips(replicas, false);
+            }
+            return (stats, effects);
         }
 
         let mut stats = RgcxPassStats::default();
@@ -915,14 +1192,17 @@ impl<C: ContinuousReplica> RgcxEngine<C> {
                     &mut refs,
                     &pool,
                     &mut pairs,
-                    &mut dirty,
+                    &mut effects,
+                    update_continuous,
                 ));
             }
         }
         self.workspaces = pool.into_inner();
 
-        self.flush_all_lazy_flips(replicas, true);
-        (stats, dirty)
+        if update_continuous {
+            self.flush_all_lazy_flips(replicas, true);
+        }
+        (stats, effects)
     }
 }
 
@@ -1110,13 +1390,15 @@ mod tests {
 
         let mut comp_a = reps[0].clone();
         let mut comp_b = reps[0].clone();
-        for word in comp_b.bits.iter_mut().take(g.num_words()) {
+        for word in comp_b.bits_mut().iter_mut().take(g.num_words()) {
             *word = (!*word) & g.last_word_mask();
         }
-        for p in &mut comp_b.cont.0 {
+        for p in &mut comp_b.state_mut().0 {
             *p ^= U16_HALF_TURN;
         }
-        comp_b.cut = g.calculate_cut_bits(&comp_b.bits);
+        let comp_b_cut = g.calculate_cut_bits(comp_b.bits());
+        let comp_b_bits = comp_b.bits().to_vec();
+        comp_b.set_bits_and_cut(comp_b_bits, comp_b_cut);
         let sum_before = comp_a.cut + comp_b.cut;
         let ps_comp = pair_exchange(&g, &mut ws, &mut comp_a, &mut comp_b);
         assert!(!ps_comp.global_flipped);
@@ -1209,5 +1491,175 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn estimate_rgcx_workspace_bytes_matches_packed_bitset_size() {
+        let (n, edges) = generate_torus_edges(TorusDim::D2, 16, 17).unwrap();
+        let g_no_fields = Graph::from_edges(n, edges.clone()).unwrap();
+        let fields = vec![1i32; n];
+        let g_fields = Graph::from_edges_and_fields(n, edges, fields).unwrap();
+
+        let ws_nf = RgcxWorkspace::new(&g_no_fields);
+        assert_eq!(ws_nf.heap_bytes(), estimate_rgcx_workspace_bytes(n, false));
+
+        let ws_f = RgcxWorkspace::new(&g_fields);
+        assert_eq!(ws_f.heap_bytes(), estimate_rgcx_workspace_bytes(n, true));
+
+        let n_big = 100_000_000usize;
+        let expected_nf = n_big.div_ceil(64) * 8 * 2 + (n_big / 2) * 4;
+        assert_eq!(estimate_rgcx_workspace_bytes(n_big, false), expected_nf);
+        assert_eq!(expected_nf, 225_000_000);
+    }
+
+    #[test]
+    fn rgcx_engine_resizes_existing_workspaces_across_graph_dimensions() {
+        let g0 = Graph::from_edges(0, Vec::new()).unwrap();
+        let (n_small, e_small) = generate_torus_edges(TorusDim::D2, 6, 1).unwrap();
+        let g_small = Graph::from_edges(n_small, e_small).unwrap();
+        let (n_big, e_big) = generate_torus_edges(TorusDim::D2, 14, 2).unwrap();
+        let g_big = Graph::from_edges(n_big, e_big.clone()).unwrap();
+        let g_big_fields = Graph::from_edges_and_fields(n_big, e_big, vec![2i32; n_big]).unwrap();
+
+        let mut eng = RgcxEngine::<S1Replica>::new(&g_small, 8, true);
+        assert_eq!(eng.num_nodes(), n_small);
+        let init_ws_count = eng.num_workspaces();
+        assert!(init_ws_count >= 1);
+
+        let mut reps_big = random_s1_replicas(&g_big, 8, 101);
+        let (st_big, eff_big) = eng.run_pass(&g_big, &mut reps_big, true, PairSchedule::Butterfly2);
+        assert_eq!(eng.num_nodes(), n_big);
+        assert_eq!(eng.workspace_bytes(), eng.num_workspaces() * estimate_rgcx_workspace_bytes(n_big, false));
+        assert_eq!(eff_big.len(), 8);
+        assert!(st_big.total_pairs > 0);
+        for rep in &reps_big {
+            assert_eq!(rep.cut(), g_big.calculate_cut_bits(rep.bits()));
+        }
+
+        let mut reps_f = random_s1_replicas(&g_big_fields, 4, 202);
+        let (st_f, eff_f) = eng.run_pass(&g_big_fields, &mut reps_f, false, PairSchedule::All);
+        assert_eq!(eng.num_nodes(), n_big);
+        assert_eq!(eng.num_workspaces(), 1);
+        assert_eq!(eng.workspace_bytes(), estimate_rgcx_workspace_bytes(n_big, true));
+        assert_eq!(eff_f.len(), 4);
+        assert!(st_f.total_pairs > 0);
+        for rep in &reps_f {
+            assert_eq!(rep.cut(), g_big_fields.calculate_cut_bits(rep.bits()));
+        }
+
+        let mut reps_small = random_s1_replicas(&g_small, 4, 303);
+        let (_, _) = eng.run_pass(&g_small, &mut reps_small, false, PairSchedule::Butterfly2);
+        assert_eq!(eng.num_nodes(), n_small);
+        assert_eq!(eng.workspace_bytes(), estimate_rgcx_workspace_bytes(n_small, false));
+
+        let mut reps_zero = vec![
+            RgcxReplica::new_for_graph(&g0, Vec::new(), 0, S1Replica(Vec::new())),
+            RgcxReplica::new_for_graph(&g0, Vec::new(), 0, S1Replica(Vec::new())),
+        ];
+        let (st_zero, eff_zero) = eng.run_pass(&g0, &mut reps_zero, false, PairSchedule::Butterfly2);
+        assert_eq!(eng.num_nodes(), 0);
+        assert_eq!(eff_zero, vec![ReplicaEffect::Unchanged, ReplicaEffect::Unchanged]);
+        assert_eq!(st_zero.skipped_identical_pairs, st_zero.total_pairs);
+    }
+
+    #[test]
+    fn rgcx_packed_bitset_edge_sizes_and_complement_global_flip_effect() {
+        for &n in &[0usize, 1, 63, 64, 65, 129] {
+            let mut edges = Vec::new();
+            for i in 0..n.saturating_sub(1) {
+                edges.push((i as u32, (i + 1) as u32, if (i & 1) == 0 { 1 } else { -1 }));
+            }
+            let g = Graph::from_edges_csr(n, edges).unwrap();
+            let mut reps = random_s1_replicas(&g, 6, 400 + n as u64);
+            let mut eng = RgcxEngine::new(&g, 6, false);
+            let (st, eff) = eng.run_pass(&g, &mut reps, false, PairSchedule::All);
+            assert!(st.total_pairs > 0);
+            assert_eq!(eff.len(), 6);
+            for rep in &reps {
+                assert_eq!(rep.cut(), g.calculate_cut_bits(rep.bits()));
+                if let Some(&last) = rep.bits().last() {
+                    assert_eq!(last & !g.last_word_mask(), 0);
+                }
+                for u in 0..n {
+                    let bit = ((rep.bits()[u >> 6] >> (u & 63)) & 1) != 0;
+                    assert_eq!(bit, rep.state().0[u] < U16_HALF_TURN);
+                }
+            }
+        }
+
+        let n = 100usize;
+        let mut edges = Vec::new();
+        for i in 0..(n - 1) {
+            edges.push((i as u32, (i + 1) as u32, 1));
+        }
+        let g = Graph::from_edges_csr(n, edges).unwrap();
+        let rep_a = random_s1_replicas(&g, 1, 77).pop().unwrap();
+        let mut comp_bits = rep_a.bits().to_vec();
+        for w in &mut comp_bits {
+            *w = !*w;
+        }
+        if let Some(last) = comp_bits.last_mut() {
+            *last &= g.last_word_mask();
+        }
+        let comp_phases: Vec<u16> = rep_a.state().0.iter().map(|&p| p ^ U16_HALF_TURN).collect();
+        let comp_cut = g.calculate_cut_bits(&comp_bits);
+        let rep_b = RgcxReplica::new_for_graph(&g, comp_bits, comp_cut, S1Replica(comp_phases));
+
+        let mut pair = vec![rep_a.clone(), rep_b];
+        let mut eng = RgcxEngine::new(&g, 2, false);
+        let (st, eff) = eng.run_pass(&g, &mut pair, false, PairSchedule::Butterfly2);
+        assert_eq!(st.exchanged_clusters, 0);
+        assert_eq!(eff[0], ReplicaEffect::Unchanged);
+        assert_eq!(eff[1], ReplicaEffect::GlobalFlip);
+        assert_eq!(pair[0].bits(), pair[1].bits());
+        assert_eq!(pair[0].state().0, pair[1].state().0);
+
+        let mut cancel_eff = ReplicaEffect::Unchanged;
+        cancel_eff.record_global_flip();
+        assert_eq!(cancel_eff, ReplicaEffect::GlobalFlip);
+        assert!(cancel_eff.is_modified());
+        assert!(!cancel_eff.needs_repack());
+        cancel_eff.record_global_flip();
+        assert_eq!(cancel_eff, ReplicaEffect::Unchanged);
+        assert!(!cancel_eff.is_modified());
+        cancel_eff.record_global_flip();
+        cancel_eff.record_cluster_exchange();
+        assert_eq!(cancel_eff, ReplicaEffect::ClusterExchange);
+        assert!(cancel_eff.is_modified());
+        assert!(cancel_eff.needs_repack());
+        cancel_eff.record_global_flip();
+        assert_eq!(cancel_eff, ReplicaEffect::ClusterExchange);
+    }
+
+    #[test]
+    fn run_pass_with_continuous_false_matches_binary_and_skips_continuous_updates() {
+        let (n, edges) = generate_torus_edges(TorusDim::D2, 10, 515).unwrap();
+        let g = Graph::from_edges(n, edges).unwrap();
+        let base = random_s1_replicas(&g, 16, 616);
+        let mut reps_full = base.clone();
+        let mut reps_bin = base.clone();
+
+        let mut eng_full = RgcxEngine::new(&g, 16, true);
+        let mut eng_bin = RgcxEngine::new(&g, 16, true);
+
+        let (st_full, eff_full) =
+            eng_full.run_pass_with_continuous(&g, &mut reps_full, true, PairSchedule::Butterfly2, true);
+        let (st_bin, eff_bin) =
+            eng_bin.run_pass_with_continuous(&g, &mut reps_bin, true, PairSchedule::Butterfly2, false);
+
+        assert_eq!(st_full, st_bin);
+        assert_eq!(eff_full, eff_bin);
+        assert!(st_full.exchanged_clusters > 0);
+        let mut any_cont_changed = false;
+        for i in 0..16 {
+            assert_eq!(reps_full[i].bits(), reps_bin[i].bits());
+            assert_eq!(reps_full[i].cut(), reps_bin[i].cut());
+            assert_eq!(reps_bin[i].state(), base[i].state());
+            assert!(!reps_bin[i].cont_flipped());
+            if reps_full[i].state() != base[i].state() {
+                any_cont_changed = true;
+            }
+        }
+        assert!(any_cont_changed);
     }
 }

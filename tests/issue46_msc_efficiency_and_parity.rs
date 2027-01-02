@@ -126,7 +126,7 @@ fn run_unpacked_msc_reference(
                     n_warm,
                 );
                 let raw_bits = project_mwpm_seam_spins(repair, sx, sy);
-                rep.bits = prepared.permute_old_bits_to_internal(&raw_bits);
+                rep.set_bits_and_cut(prepared.permute_old_bits_to_internal(&raw_bits), i64::MIN);
             }
         }
     }
@@ -136,7 +136,7 @@ fn run_unpacked_msc_reference(
         if let Some(last) = bits.last_mut() {
             *last &= last_mask;
         }
-        replicas[0].bits = bits;
+        replicas[0].set_bits_and_cut(bits, i64::MIN);
     }
 
     let mut batches: Vec<MscBatchState> = (0..num_batches)
@@ -205,15 +205,19 @@ fn run_unpacked_msc_reference(
             let cuts = batch.evaluate_cuts(msc_graph, false);
             batch.unpack_to_replicas_par(msc_graph, num_words, rep_chunk, false);
             for (offset, rep) in rep_chunk.iter_mut().enumerate() {
-                rep.cut = cuts[offset];
-                assert_eq!(graph.calculate_cut_bits(&rep.bits), rep.cut);
+                let c = cuts[offset];
+                rep.update_cut_with(|bits| {
+                    assert_eq!(graph.calculate_cut_bits(bits), c);
+                    c
+                });
             }
         }
 
         let (post_dyn_best, post_dyn_idx) = best_cut_and_idx(&replicas);
         if post_dyn_best > best_cut_overall {
             best_cut_overall = post_dyn_best;
-            best_bits_overall.clone_from(&replicas[post_dyn_idx].bits);
+            best_bits_overall.clear();
+            best_bits_overall.extend_from_slice(replicas[post_dyn_idx].bits());
         }
         checkpoints.push((sweep, post_dyn_best, post_dyn_best));
     }
@@ -227,7 +231,7 @@ fn run_unpacked_msc_reference(
         best_cut_overall = graph.calculate_cut_bits(&best_bits_overall);
     }
     let best_bits_orig = prepared.into_unpermuted_old_bits(best_bits_overall);
-    let cuts: Vec<i64> = replicas.iter().map(|rep| rep.cut).collect();
+    let cuts: Vec<i64> = replicas.iter().map(|rep| rep.cut()).collect();
     let fingerprint = compute_fingerprint(best_cut_overall, &cuts, &best_bits_orig);
 
     UnpackedRefResult {

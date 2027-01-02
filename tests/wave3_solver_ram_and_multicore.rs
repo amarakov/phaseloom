@@ -563,9 +563,9 @@ fn issue24_msc_multicore_sublattice_and_pack_unpack_par_determinism() {
         st_seq.unpack_to_replicas_par(&msc_g, num_words, &mut out_seq, false);
         st_par.unpack_to_replicas_par(&msc_g, num_words, &mut out_par, true);
         for i in 0..count {
-            assert_eq!(out_seq[i].bits, reps_init[i].bits);
-            assert_eq!(out_par[i].bits, reps_init[i].bits);
-            assert_eq!(cuts_seq[i], g.calculate_cut_bits(&reps_init[i].bits));
+            assert_eq!(out_seq[i].bits(), reps_init[i].bits());
+            assert_eq!(out_par[i].bits(), reps_init[i].bits());
+            assert_eq!(cuts_seq[i], g.calculate_cut_bits(reps_init[i].bits()));
         }
     }
 
@@ -1635,9 +1635,9 @@ fn review_item4_and_6_msc_pack_unpack_par_non_multiple_of_64_and_large_par_sub()
             st_seq.unpack_to_replicas_par(&msc_g, num_words, &mut out_seq, false);
             st_par.unpack_to_replicas_par(&msc_g, num_words, &mut out_par, true);
             for i in 0..count {
-                assert_eq!(out_seq[i].bits, reps_init[i].bits);
-                assert_eq!(out_par[i].bits, reps_init[i].bits);
-                assert_eq!(c_seq[i], g.calculate_cut_bits(&reps_init[i].bits));
+                assert_eq!(out_seq[i].bits(), reps_init[i].bits());
+                assert_eq!(out_par[i].bits(), reps_init[i].bits());
+                assert_eq!(c_seq[i], g.calculate_cut_bits(reps_init[i].bits()));
             }
         }
     }

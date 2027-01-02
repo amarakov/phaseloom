@@ -288,7 +288,7 @@ fn factorized_f32_lane_widths_bit_exact_and_solve_parity_matrix() {
 
     let model = build_factorized_model(48, 36, 44_300);
     let n = model.num_vars();
-    let m = model.num_meas();
+    let _m = model.num_meas();
     let mut rng = ChaCha8Rng::seed_from_u64(44_301);
 
     let init_s1: Vec<Vec<[f64; 2]>> = (0..8)
@@ -304,16 +304,16 @@ fn factorized_f32_lane_widths_bit_exact_and_solve_parity_matrix() {
         .collect();
     let refs_s1: Vec<&[[f64; 2]]> = init_s1.iter().map(|v| v.as_slice()).collect();
 
-    let mut s1_w8 = FactorizedBatchS1F32::new(n, m, 8, 9901);
+    let mut s1_w8 = FactorizedBatchS1F32::new(&model, 8, 9901);
     s1_w8.pack_from_slices(&model, &refs_s1);
-    let mut s1_w4_lo = FactorizedBatchS1F32W4::new(n, m, 4, 9901);
+    let mut s1_w4_lo = FactorizedBatchS1F32W4::new(&model, 4, 9901);
     s1_w4_lo.pack_from_slices(&model, &refs_s1[..4]);
-    let mut s1_w4_hi = FactorizedBatchS1F32W4::new(n, m, 4, 9901);
+    let mut s1_w4_hi = FactorizedBatchS1F32W4::new(&model, 4, 9901);
     s1_w4_hi.pack_from_slices(&model, &refs_s1[4..]);
     let mut s1_w2s: Vec<FactorizedBatchS1F32W2> = refs_s1
         .chunks_exact(2)
         .map(|c| {
-            let mut b = FactorizedBatchS1F32W2::new(n, m, 2, 9901);
+            let mut b = FactorizedBatchS1F32W2::new(&model, 2, 9901);
             b.pack_from_slices(&model, c);
             b
         })
@@ -321,7 +321,7 @@ fn factorized_f32_lane_widths_bit_exact_and_solve_parity_matrix() {
     let mut s1_w1s: Vec<FactorizedBatchS1F32W1> = refs_s1
         .iter()
         .map(|&s| {
-            let mut b = FactorizedBatchS1F32W1::new(n, m, 1, 9901);
+            let mut b = FactorizedBatchS1F32W1::new(&model, 1, 9901);
             b.pack_from_slices(&model, &[s]);
             b
         })
@@ -387,16 +387,16 @@ fn factorized_f32_lane_widths_bit_exact_and_solve_parity_matrix() {
         .collect();
     let refs_s3: Vec<&[[f64; 4]]> = init_s3.iter().map(|v| v.as_slice()).collect();
 
-    let mut s3_w8 = FactorizedBatchS3F32::new(n, m, 8, 9902);
+    let mut s3_w8 = FactorizedBatchS3F32::new(&model, 8, 9902);
     s3_w8.pack_from_slices(&model, &refs_s3);
-    let mut s3_w4_lo = FactorizedBatchS3F32W4::new(n, m, 4, 9902);
+    let mut s3_w4_lo = FactorizedBatchS3F32W4::new(&model, 4, 9902);
     s3_w4_lo.pack_from_slices(&model, &refs_s3[..4]);
-    let mut s3_w4_hi = FactorizedBatchS3F32W4::new(n, m, 4, 9902);
+    let mut s3_w4_hi = FactorizedBatchS3F32W4::new(&model, 4, 9902);
     s3_w4_hi.pack_from_slices(&model, &refs_s3[4..]);
     let mut s3_w2s: Vec<FactorizedBatchS3F32W2> = refs_s3
         .chunks_exact(2)
         .map(|c| {
-            let mut b = FactorizedBatchS3F32W2::new(n, m, 2, 9902);
+            let mut b = FactorizedBatchS3F32W2::new(&model, 2, 9902);
             b.pack_from_slices(&model, c);
             b
         })
@@ -404,7 +404,7 @@ fn factorized_f32_lane_widths_bit_exact_and_solve_parity_matrix() {
     let mut s3_w1s: Vec<FactorizedBatchS3F32W1> = refs_s3
         .iter()
         .map(|&s| {
-            let mut b = FactorizedBatchS3F32W1::new(n, m, 1, 9902);
+            let mut b = FactorizedBatchS3F32W1::new(&model, 1, 9902);
             b.pack_from_slices(&model, &[s]);
             b
         })

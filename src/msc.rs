@@ -1148,7 +1148,7 @@ impl MscBatchState {
             for w in 0..effective_words {
                 let mut buf = [0u64; 64];
                 for (b, rep) in replicas.iter().take(active).enumerate() {
-                    buf[b] = rep.bits[w];
+                    buf[b] = rep.bits()[w];
                 }
                 transpose64x64(&mut buf);
                 let base = w << 6;
@@ -1193,7 +1193,7 @@ impl MscBatchState {
             for w in task.chunk.w_lo..task.chunk.w_hi {
                 let mut buf = [0u64; 64];
                 for (b, rep) in replicas.iter().take(active).enumerate() {
-                    buf[b] = rep.bits[w];
+                    buf[b] = rep.bits()[w];
                 }
                 transpose64x64(&mut buf);
                 let base = w << 6;
@@ -1463,7 +1463,7 @@ impl MscBatchState {
                 }
                 transpose64x64(&mut buf);
                 for (b, rep) in replicas.iter_mut().take(active).enumerate() {
-                    rep.bits[w] = buf[b];
+                    rep.bits_mut()[w] = buf[b];
                 }
             }
             return;
@@ -1480,7 +1480,7 @@ impl MscBatchState {
         let mut iters: Vec<std::slice::ChunksMut<'_, u64>> = replicas
             .iter_mut()
             .take(active)
-            .map(|rep| rep.bits[..effective_words].chunks_mut(word_chunk))
+            .map(|rep| rep.bits_mut()[..effective_words].chunks_mut(word_chunk))
             .collect();
         let mut tasks: Vec<UnpackTask<'_>> = Vec::with_capacity(num_tasks);
         for t in 0..num_tasks {
@@ -3094,7 +3094,7 @@ mod tests {
         batch.unpack_to_replicas(&msc_g, g.num_words(), &mut replicas);
         let cuts_after = batch.evaluate_cuts(&msc_g, false);
         for (i, rep) in replicas.iter().enumerate() {
-            assert_eq!(cuts_after[i], g.calculate_cut_bits(&rep.bits));
+            assert_eq!(cuts_after[i], g.calculate_cut_bits(rep.bits()));
         }
     }
 
@@ -3278,8 +3278,8 @@ mod tests {
         batch.unpack_to_replicas(&msc0, g0.num_words(), &mut replicas);
         let cuts = batch.evaluate_cuts(&msc0, false);
         for (idx, rep) in replicas.iter().enumerate() {
-            assert_eq!(cuts[idx], g0.calculate_cut_bits(&rep.bits));
-            assert_local_min(&g0, &rep.bits);
+            assert_eq!(cuts[idx], g0.calculate_cut_bits(rep.bits()));
+            assert_local_min(&g0, rep.bits());
         }
 
         let mut single_bits = [0x0123_4567_89AB_CDEFu64 & g0.last_word_mask()];
@@ -3481,8 +3481,8 @@ mod tests {
         let mut ov7_m = ov7.clone();
         *ov0_m.last_mut().unwrap() &= last_mask;
         *ov7_m.last_mut().unwrap() &= last_mask;
-        replicas[0].bits = ov0_m.clone();
-        replicas[7].bits = ov7_m.clone();
+        replicas[0].set_bits_and_cut(ov0_m.clone(), i64::MIN);
+        replicas[7].set_bits_and_cut(ov7_m.clone(), i64::MIN);
 
         for &par in &[false, true] {
             let mut st_full = MscBatchState::new(&msc_g, 77);
@@ -3511,7 +3511,7 @@ mod tests {
             for lane in [0usize, 1, 7, 31, 63] {
                 let mut unpacked = vec![0u64; num_words];
                 st_dir.unpack_lane_into(&msc_g, lane, &mut unpacked, par);
-                assert_eq!(unpacked, replicas[lane].bits);
+                assert_eq!(&unpacked[..], replicas[lane].bits());
                 assert_eq!(g.calculate_cut_bits(&unpacked), cuts_par[lane]);
             }
         }

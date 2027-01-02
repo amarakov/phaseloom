@@ -9,8 +9,8 @@ use crate::msc::{
 };
 use crate::profile::{GraphProfile, KernelKind, ParallelMode, SolveConfig, TopologyClass};
 use crate::rgcx::{
-    best_cut_and_idx, PairSchedule, RgcxEngine, RgcxPassStats, RgcxReplica, S1Replica,
-    S3ReplicaF32, S3ReplicaF64, ScratchPool,
+    best_cut_and_idx, estimate_rgcx_workspace_bytes, PairSchedule, ReplicaEffect, RgcxEngine,
+    RgcxPassStats, RgcxReplica, S1Replica, S3ReplicaF32, S3ReplicaF64, ScratchPool,
 };
 use crate::s1::{S1ColorGraph, S1StateW16, S1StateW8};
 use crate::s3::{
@@ -473,15 +473,7 @@ impl PreparedSolver {
         let rgcx_ws_bytes = if cfg.no_rgcx || replicas < 2 {
             0
         } else {
-            let cluster_cap = if self.graph.has_fields() {
-                num_nodes
-            } else {
-                num_nodes / 2
-            };
-            let one_ws = words
-                .saturating_mul(8)
-                .saturating_add(num_nodes.saturating_mul(2))
-                .saturating_add(cluster_cap.saturating_mul(4));
+            let one_ws = estimate_rgcx_workspace_bytes(num_nodes, self.graph.has_fields());
             let num_ws = if workers > 1 {
                 workers.min((replicas / 2).max(1)).max(1)
             } else {
@@ -618,11 +610,7 @@ pub fn estimate_s3_f32_working_set_bytes(
     let rgcx_ws_bytes = if no_rgcx || replicas < 2 {
         0
     } else {
-        let cluster_cap = if has_fields { num_nodes } else { num_nodes / 2 };
-        let one_ws = words
-            .saturating_mul(8)
-            .saturating_add(num_nodes.saturating_mul(2))
-            .saturating_add(cluster_cap.saturating_mul(4));
+        let one_ws = estimate_rgcx_workspace_bytes(num_nodes, has_fields);
         let num_ws = if workers > 1 {
             workers.min((replicas / 2).max(1)).max(1)
         } else {
@@ -738,9 +726,7 @@ pub fn estimate_trial_working_set_bytes(
             .max(1)
             .saturating_mul(num_nodes.saturating_mul(8)),
     };
-    let ws_bytes = num_nodes
-        .saturating_mul(6)
-        .saturating_add(words.saturating_mul(8));
+    let ws_bytes = estimate_rgcx_workspace_bytes(num_nodes, false);
     bits_bytes
         .saturating_add(cont_bytes)
         .saturating_add(ws_bytes)
@@ -847,22 +833,22 @@ fn pack_s1_batches(
                             }
                         }
                         let src: [&[u16]; 16] = [
-                            rep_chunk[0].cont.0.as_slice(),
-                            rep_chunk[1].cont.0.as_slice(),
-                            rep_chunk[2].cont.0.as_slice(),
-                            rep_chunk[3].cont.0.as_slice(),
-                            rep_chunk[4].cont.0.as_slice(),
-                            rep_chunk[5].cont.0.as_slice(),
-                            rep_chunk[6].cont.0.as_slice(),
-                            rep_chunk[7].cont.0.as_slice(),
-                            rep_chunk[8].cont.0.as_slice(),
-                            rep_chunk[9].cont.0.as_slice(),
-                            rep_chunk[10].cont.0.as_slice(),
-                            rep_chunk[11].cont.0.as_slice(),
-                            rep_chunk[12].cont.0.as_slice(),
-                            rep_chunk[13].cont.0.as_slice(),
-                            rep_chunk[14].cont.0.as_slice(),
-                            rep_chunk[15].cont.0.as_slice(),
+                            rep_chunk[0].state().0.as_slice(),
+                            rep_chunk[1].state().0.as_slice(),
+                            rep_chunk[2].state().0.as_slice(),
+                            rep_chunk[3].state().0.as_slice(),
+                            rep_chunk[4].state().0.as_slice(),
+                            rep_chunk[5].state().0.as_slice(),
+                            rep_chunk[6].state().0.as_slice(),
+                            rep_chunk[7].state().0.as_slice(),
+                            rep_chunk[8].state().0.as_slice(),
+                            rep_chunk[9].state().0.as_slice(),
+                            rep_chunk[10].state().0.as_slice(),
+                            rep_chunk[11].state().0.as_slice(),
+                            rep_chunk[12].state().0.as_slice(),
+                            rep_chunk[13].state().0.as_slice(),
+                            rep_chunk[14].state().0.as_slice(),
+                            rep_chunk[15].state().0.as_slice(),
                         ];
                         batch.pack_from(&src);
                     });
@@ -875,22 +861,22 @@ fn pack_s1_batches(
                         }
                     }
                     let src: [&[u16]; 16] = [
-                        rep_chunk[0].cont.0.as_slice(),
-                        rep_chunk[1].cont.0.as_slice(),
-                        rep_chunk[2].cont.0.as_slice(),
-                        rep_chunk[3].cont.0.as_slice(),
-                        rep_chunk[4].cont.0.as_slice(),
-                        rep_chunk[5].cont.0.as_slice(),
-                        rep_chunk[6].cont.0.as_slice(),
-                        rep_chunk[7].cont.0.as_slice(),
-                        rep_chunk[8].cont.0.as_slice(),
-                        rep_chunk[9].cont.0.as_slice(),
-                        rep_chunk[10].cont.0.as_slice(),
-                        rep_chunk[11].cont.0.as_slice(),
-                        rep_chunk[12].cont.0.as_slice(),
-                        rep_chunk[13].cont.0.as_slice(),
-                        rep_chunk[14].cont.0.as_slice(),
-                        rep_chunk[15].cont.0.as_slice(),
+                        rep_chunk[0].state().0.as_slice(),
+                        rep_chunk[1].state().0.as_slice(),
+                        rep_chunk[2].state().0.as_slice(),
+                        rep_chunk[3].state().0.as_slice(),
+                        rep_chunk[4].state().0.as_slice(),
+                        rep_chunk[5].state().0.as_slice(),
+                        rep_chunk[6].state().0.as_slice(),
+                        rep_chunk[7].state().0.as_slice(),
+                        rep_chunk[8].state().0.as_slice(),
+                        rep_chunk[9].state().0.as_slice(),
+                        rep_chunk[10].state().0.as_slice(),
+                        rep_chunk[11].state().0.as_slice(),
+                        rep_chunk[12].state().0.as_slice(),
+                        rep_chunk[13].state().0.as_slice(),
+                        rep_chunk[14].state().0.as_slice(),
+                        rep_chunk[15].state().0.as_slice(),
                     ];
                     batch.pack_from(&src);
                 }
@@ -909,14 +895,14 @@ fn pack_s1_batches(
                             }
                         }
                         let src: [&[u16]; 8] = [
-                            rep_chunk[0].cont.0.as_slice(),
-                            rep_chunk[1].cont.0.as_slice(),
-                            rep_chunk[2].cont.0.as_slice(),
-                            rep_chunk[3].cont.0.as_slice(),
-                            rep_chunk[4].cont.0.as_slice(),
-                            rep_chunk[5].cont.0.as_slice(),
-                            rep_chunk[6].cont.0.as_slice(),
-                            rep_chunk[7].cont.0.as_slice(),
+                            rep_chunk[0].state().0.as_slice(),
+                            rep_chunk[1].state().0.as_slice(),
+                            rep_chunk[2].state().0.as_slice(),
+                            rep_chunk[3].state().0.as_slice(),
+                            rep_chunk[4].state().0.as_slice(),
+                            rep_chunk[5].state().0.as_slice(),
+                            rep_chunk[6].state().0.as_slice(),
+                            rep_chunk[7].state().0.as_slice(),
                         ];
                         batch.pack_from(&src);
                     });
@@ -929,14 +915,14 @@ fn pack_s1_batches(
                         }
                     }
                     let src: [&[u16]; 8] = [
-                        rep_chunk[0].cont.0.as_slice(),
-                        rep_chunk[1].cont.0.as_slice(),
-                        rep_chunk[2].cont.0.as_slice(),
-                        rep_chunk[3].cont.0.as_slice(),
-                        rep_chunk[4].cont.0.as_slice(),
-                        rep_chunk[5].cont.0.as_slice(),
-                        rep_chunk[6].cont.0.as_slice(),
-                        rep_chunk[7].cont.0.as_slice(),
+                        rep_chunk[0].state().0.as_slice(),
+                        rep_chunk[1].state().0.as_slice(),
+                        rep_chunk[2].state().0.as_slice(),
+                        rep_chunk[3].state().0.as_slice(),
+                        rep_chunk[4].state().0.as_slice(),
+                        rep_chunk[5].state().0.as_slice(),
+                        rep_chunk[6].state().0.as_slice(),
+                        rep_chunk[7].state().0.as_slice(),
                     ];
                     batch.pack_from(&src);
                 }
@@ -1229,22 +1215,22 @@ fn run_s1_trial(
                                 unreachable!()
                             };
                             let mut b_slices = [
-                                r0.bits.as_mut_slice(),
-                                r1.bits.as_mut_slice(),
-                                r2.bits.as_mut_slice(),
-                                r3.bits.as_mut_slice(),
-                                r4.bits.as_mut_slice(),
-                                r5.bits.as_mut_slice(),
-                                r6.bits.as_mut_slice(),
-                                r7.bits.as_mut_slice(),
-                                r8.bits.as_mut_slice(),
-                                r9.bits.as_mut_slice(),
-                                r10.bits.as_mut_slice(),
-                                r11.bits.as_mut_slice(),
-                                r12.bits.as_mut_slice(),
-                                r13.bits.as_mut_slice(),
-                                r14.bits.as_mut_slice(),
-                                r15.bits.as_mut_slice(),
+                                r0.bits_mut(),
+                                r1.bits_mut(),
+                                r2.bits_mut(),
+                                r3.bits_mut(),
+                                r4.bits_mut(),
+                                r5.bits_mut(),
+                                r6.bits_mut(),
+                                r7.bits_mut(),
+                                r8.bits_mut(),
+                                r9.bits_mut(),
+                                r10.bits_mut(),
+                                r11.bits_mut(),
+                                r12.bits_mut(),
+                                r13.bits_mut(),
+                                r14.bits_mut(),
+                                r15.bits_mut(),
                             ];
                             let cuts = if graph.has_fields() {
                                 batch.binarize_pinned_axis_bits_only(graph, &mut b_slices)
@@ -1252,8 +1238,8 @@ fn run_s1_trial(
                                 batch.align_and_binarize_bisector64_bits_only(graph, &mut b_slices)
                             };
                             for (rep, &cut) in rep_chunk.iter_mut().zip(cuts.iter()) {
-                                rep.cut = cut;
-                                rep.cont_flipped = false;
+                                *rep.bits_cut_mut().1 = cut;
+                                rep.clear_lazy_flip();
                             }
                         };
                     if parallel && vec.len() > 1 {
@@ -1273,14 +1259,14 @@ fn run_s1_trial(
                                 unreachable!()
                             };
                             let mut b_slices = [
-                                r0.bits.as_mut_slice(),
-                                r1.bits.as_mut_slice(),
-                                r2.bits.as_mut_slice(),
-                                r3.bits.as_mut_slice(),
-                                r4.bits.as_mut_slice(),
-                                r5.bits.as_mut_slice(),
-                                r6.bits.as_mut_slice(),
-                                r7.bits.as_mut_slice(),
+                                r0.bits_mut(),
+                                r1.bits_mut(),
+                                r2.bits_mut(),
+                                r3.bits_mut(),
+                                r4.bits_mut(),
+                                r5.bits_mut(),
+                                r6.bits_mut(),
+                                r7.bits_mut(),
                             ];
                             let cuts = if graph.has_fields() {
                                 batch.binarize_pinned_axis_bits_only(graph, &mut b_slices)
@@ -1288,8 +1274,8 @@ fn run_s1_trial(
                                 batch.align_and_binarize_bisector64_bits_only(graph, &mut b_slices)
                             };
                             for (rep, &cut) in rep_chunk.iter_mut().zip(cuts.iter()) {
-                                rep.cut = cut;
-                                rep.cont_flipped = false;
+                                *rep.bits_cut_mut().1 = cut;
+                                rep.clear_lazy_flip();
                             }
                         };
                     if parallel && vec.len() > 1 {
@@ -1308,7 +1294,8 @@ fn run_s1_trial(
             let (post_dyn_best, post_dyn_idx) = best_cut_and_idx(&replicas);
             if post_dyn_best > best_cut_overall {
                 best_cut_overall = post_dyn_best;
-                best_bits_overall.clone_from(&replicas[post_dyn_idx].bits);
+                best_bits_overall.clear();
+            best_bits_overall.extend_from_slice(replicas[post_dyn_idx].bits());
             }
             if first_hit.is_none() {
                 if let Some(target) = target_cut {
@@ -1340,7 +1327,7 @@ fn run_s1_trial(
         }
         timing.total_s = t_run.elapsed().as_secs_f64();
         let best_bits_orig = prepared.into_unpermuted_old_bits(best_bits_overall);
-        let cuts: Vec<i64> = replicas.iter().map(|rep| rep.cut).collect();
+        let cuts: Vec<i64> = replicas.iter().map(|rep| rep.cut()).collect();
         let fingerprint = compute_state_fingerprint(best_cut_overall, &cuts, &best_bits_orig);
 
         return TrialResult {
@@ -1392,22 +1379,22 @@ fn run_s1_trial(
                                 unreachable!()
                             };
                             let mut dst_slices = [
-                                r0.cont.0.as_mut_slice(),
-                                r1.cont.0.as_mut_slice(),
-                                r2.cont.0.as_mut_slice(),
-                                r3.cont.0.as_mut_slice(),
-                                r4.cont.0.as_mut_slice(),
-                                r5.cont.0.as_mut_slice(),
-                                r6.cont.0.as_mut_slice(),
-                                r7.cont.0.as_mut_slice(),
-                                r8.cont.0.as_mut_slice(),
-                                r9.cont.0.as_mut_slice(),
-                                r10.cont.0.as_mut_slice(),
-                                r11.cont.0.as_mut_slice(),
-                                r12.cont.0.as_mut_slice(),
-                                r13.cont.0.as_mut_slice(),
-                                r14.cont.0.as_mut_slice(),
-                                r15.cont.0.as_mut_slice(),
+                                r0.state_mut().0.as_mut_slice(),
+                                r1.state_mut().0.as_mut_slice(),
+                                r2.state_mut().0.as_mut_slice(),
+                                r3.state_mut().0.as_mut_slice(),
+                                r4.state_mut().0.as_mut_slice(),
+                                r5.state_mut().0.as_mut_slice(),
+                                r6.state_mut().0.as_mut_slice(),
+                                r7.state_mut().0.as_mut_slice(),
+                                r8.state_mut().0.as_mut_slice(),
+                                r9.state_mut().0.as_mut_slice(),
+                                r10.state_mut().0.as_mut_slice(),
+                                r11.state_mut().0.as_mut_slice(),
+                                r12.state_mut().0.as_mut_slice(),
+                                r13.state_mut().0.as_mut_slice(),
+                                r14.state_mut().0.as_mut_slice(),
+                                r15.state_mut().0.as_mut_slice(),
                             ];
                             vec[b_partial].unpack_into(&mut dst_slices);
                         }
@@ -1420,14 +1407,14 @@ fn run_s1_trial(
                                 unreachable!()
                             };
                             let mut dst_slices = [
-                                r0.cont.0.as_mut_slice(),
-                                r1.cont.0.as_mut_slice(),
-                                r2.cont.0.as_mut_slice(),
-                                r3.cont.0.as_mut_slice(),
-                                r4.cont.0.as_mut_slice(),
-                                r5.cont.0.as_mut_slice(),
-                                r6.cont.0.as_mut_slice(),
-                                r7.cont.0.as_mut_slice(),
+                                r0.state_mut().0.as_mut_slice(),
+                                r1.state_mut().0.as_mut_slice(),
+                                r2.state_mut().0.as_mut_slice(),
+                                r3.state_mut().0.as_mut_slice(),
+                                r4.state_mut().0.as_mut_slice(),
+                                r5.state_mut().0.as_mut_slice(),
+                                r6.state_mut().0.as_mut_slice(),
+                                r7.state_mut().0.as_mut_slice(),
                             ];
                             vec[b_partial].unpack_into(&mut dst_slices);
                         }
@@ -1438,7 +1425,7 @@ fn run_s1_trial(
                 let init_warm = |idx: usize, rep: &mut RgcxReplica<S1Replica>| {
                     if idx == 0 {
                         if let Some(kw_bits) = kw_seed {
-                            for (u, phase_slot) in rep.cont.0.iter_mut().enumerate() {
+                            for (u, phase_slot) in rep.state_mut().0.iter_mut().enumerate() {
                                 let bit = (kw_bits[u >> 6] >> (u & 63)) & 1;
                                 *phase_slot = if bit != 0 { pos_phase } else { neg_phase };
                             }
@@ -1458,7 +1445,7 @@ fn run_s1_trial(
                         seed.wrapping_mul(0xD1B5_4A32_D192_ED03)
                             .wrapping_add((idx as u64) ^ 0x5741_524D_5354_4152),
                     );
-                    for (u, phase_slot) in rep.cont.0.iter_mut().enumerate() {
+                    for (u, phase_slot) in rep.state_mut().0.iter_mut().enumerate() {
                         let bit = (bits[u >> 6] >> (u & 63)) & 1;
                         let base: u16 = if bit != 0 { pos_phase } else { neg_phase };
                         *phase_slot = if ws_jitter_u16 > 0 {
@@ -1499,45 +1486,45 @@ fn run_s1_trial(
                         unreachable!()
                     };
                     let mut dst_slices = [
-                        r0.cont.0.as_mut_slice(),
-                        r1.cont.0.as_mut_slice(),
-                        r2.cont.0.as_mut_slice(),
-                        r3.cont.0.as_mut_slice(),
-                        r4.cont.0.as_mut_slice(),
-                        r5.cont.0.as_mut_slice(),
-                        r6.cont.0.as_mut_slice(),
-                        r7.cont.0.as_mut_slice(),
-                        r8.cont.0.as_mut_slice(),
-                        r9.cont.0.as_mut_slice(),
-                        r10.cont.0.as_mut_slice(),
-                        r11.cont.0.as_mut_slice(),
-                        r12.cont.0.as_mut_slice(),
-                        r13.cont.0.as_mut_slice(),
-                        r14.cont.0.as_mut_slice(),
-                        r15.cont.0.as_mut_slice(),
+                        r0.state_mut().0.as_mut_slice(),
+                        r1.state_mut().0.as_mut_slice(),
+                        r2.state_mut().0.as_mut_slice(),
+                        r3.state_mut().0.as_mut_slice(),
+                        r4.state_mut().0.as_mut_slice(),
+                        r5.state_mut().0.as_mut_slice(),
+                        r6.state_mut().0.as_mut_slice(),
+                        r7.state_mut().0.as_mut_slice(),
+                        r8.state_mut().0.as_mut_slice(),
+                        r9.state_mut().0.as_mut_slice(),
+                        r10.state_mut().0.as_mut_slice(),
+                        r11.state_mut().0.as_mut_slice(),
+                        r12.state_mut().0.as_mut_slice(),
+                        r13.state_mut().0.as_mut_slice(),
+                        r14.state_mut().0.as_mut_slice(),
+                        r15.state_mut().0.as_mut_slice(),
                     ];
                     vec[0].unpack_into(&mut dst_slices);
-                    for (u, phase_slot) in replicas[0].cont.0.iter_mut().enumerate() {
+                    for (u, phase_slot) in replicas[0].state_mut().0.iter_mut().enumerate() {
                         let bit = (kw_bits[u >> 6] >> (u & 63)) & 1;
                         *phase_slot = if bit != 0 { pos_phase } else { neg_phase };
                     }
                     let src: [&[u16]; 16] = [
-                        replicas[0].cont.0.as_slice(),
-                        replicas[1].cont.0.as_slice(),
-                        replicas[2].cont.0.as_slice(),
-                        replicas[3].cont.0.as_slice(),
-                        replicas[4].cont.0.as_slice(),
-                        replicas[5].cont.0.as_slice(),
-                        replicas[6].cont.0.as_slice(),
-                        replicas[7].cont.0.as_slice(),
-                        replicas[8].cont.0.as_slice(),
-                        replicas[9].cont.0.as_slice(),
-                        replicas[10].cont.0.as_slice(),
-                        replicas[11].cont.0.as_slice(),
-                        replicas[12].cont.0.as_slice(),
-                        replicas[13].cont.0.as_slice(),
-                        replicas[14].cont.0.as_slice(),
-                        replicas[15].cont.0.as_slice(),
+                        replicas[0].state().0.as_slice(),
+                        replicas[1].state().0.as_slice(),
+                        replicas[2].state().0.as_slice(),
+                        replicas[3].state().0.as_slice(),
+                        replicas[4].state().0.as_slice(),
+                        replicas[5].state().0.as_slice(),
+                        replicas[6].state().0.as_slice(),
+                        replicas[7].state().0.as_slice(),
+                        replicas[8].state().0.as_slice(),
+                        replicas[9].state().0.as_slice(),
+                        replicas[10].state().0.as_slice(),
+                        replicas[11].state().0.as_slice(),
+                        replicas[12].state().0.as_slice(),
+                        replicas[13].state().0.as_slice(),
+                        replicas[14].state().0.as_slice(),
+                        replicas[15].state().0.as_slice(),
                     ];
                     vec[0].pack_from(&src);
                 }
@@ -1546,29 +1533,29 @@ fn run_s1_trial(
                         unreachable!()
                     };
                     let mut dst_slices = [
-                        r0.cont.0.as_mut_slice(),
-                        r1.cont.0.as_mut_slice(),
-                        r2.cont.0.as_mut_slice(),
-                        r3.cont.0.as_mut_slice(),
-                        r4.cont.0.as_mut_slice(),
-                        r5.cont.0.as_mut_slice(),
-                        r6.cont.0.as_mut_slice(),
-                        r7.cont.0.as_mut_slice(),
+                        r0.state_mut().0.as_mut_slice(),
+                        r1.state_mut().0.as_mut_slice(),
+                        r2.state_mut().0.as_mut_slice(),
+                        r3.state_mut().0.as_mut_slice(),
+                        r4.state_mut().0.as_mut_slice(),
+                        r5.state_mut().0.as_mut_slice(),
+                        r6.state_mut().0.as_mut_slice(),
+                        r7.state_mut().0.as_mut_slice(),
                     ];
                     vec[0].unpack_into(&mut dst_slices);
-                    for (u, phase_slot) in replicas[0].cont.0.iter_mut().enumerate() {
+                    for (u, phase_slot) in replicas[0].state_mut().0.iter_mut().enumerate() {
                         let bit = (kw_bits[u >> 6] >> (u & 63)) & 1;
                         *phase_slot = if bit != 0 { pos_phase } else { neg_phase };
                     }
                     let src: [&[u16]; 8] = [
-                        replicas[0].cont.0.as_slice(),
-                        replicas[1].cont.0.as_slice(),
-                        replicas[2].cont.0.as_slice(),
-                        replicas[3].cont.0.as_slice(),
-                        replicas[4].cont.0.as_slice(),
-                        replicas[5].cont.0.as_slice(),
-                        replicas[6].cont.0.as_slice(),
-                        replicas[7].cont.0.as_slice(),
+                        replicas[0].state().0.as_slice(),
+                        replicas[1].state().0.as_slice(),
+                        replicas[2].state().0.as_slice(),
+                        replicas[3].state().0.as_slice(),
+                        replicas[4].state().0.as_slice(),
+                        replicas[5].state().0.as_slice(),
+                        replicas[6].state().0.as_slice(),
+                        replicas[7].state().0.as_slice(),
                     ];
                     vec[0].pack_from(&src);
                 }
@@ -1643,41 +1630,42 @@ fn run_s1_trial(
                         else {
                             unreachable!()
                         };
+                        let (b0, p0) = r0.bits_and_state_mut();
+                        let (b1, p1) = r1.bits_and_state_mut();
+                        let (b2, p2) = r2.bits_and_state_mut();
+                        let (b3, p3) = r3.bits_and_state_mut();
+                        let (b4, p4) = r4.bits_and_state_mut();
+                        let (b5, p5) = r5.bits_and_state_mut();
+                        let (b6, p6) = r6.bits_and_state_mut();
+                        let (b7, p7) = r7.bits_and_state_mut();
+                        let (b8, p8) = r8.bits_and_state_mut();
+                        let (b9, p9) = r9.bits_and_state_mut();
+                        let (b10, p10) = r10.bits_and_state_mut();
+                        let (b11, p11) = r11.bits_and_state_mut();
+                        let (b12, p12) = r12.bits_and_state_mut();
+                        let (b13, p13) = r13.bits_and_state_mut();
+                        let (b14, p14) = r14.bits_and_state_mut();
+                        let (b15, p15) = r15.bits_and_state_mut();
                         let mut p_slices = [
-                            r0.cont.0.as_mut_slice(),
-                            r1.cont.0.as_mut_slice(),
-                            r2.cont.0.as_mut_slice(),
-                            r3.cont.0.as_mut_slice(),
-                            r4.cont.0.as_mut_slice(),
-                            r5.cont.0.as_mut_slice(),
-                            r6.cont.0.as_mut_slice(),
-                            r7.cont.0.as_mut_slice(),
-                            r8.cont.0.as_mut_slice(),
-                            r9.cont.0.as_mut_slice(),
-                            r10.cont.0.as_mut_slice(),
-                            r11.cont.0.as_mut_slice(),
-                            r12.cont.0.as_mut_slice(),
-                            r13.cont.0.as_mut_slice(),
-                            r14.cont.0.as_mut_slice(),
-                            r15.cont.0.as_mut_slice(),
+                            p0.0.as_mut_slice(),
+                            p1.0.as_mut_slice(),
+                            p2.0.as_mut_slice(),
+                            p3.0.as_mut_slice(),
+                            p4.0.as_mut_slice(),
+                            p5.0.as_mut_slice(),
+                            p6.0.as_mut_slice(),
+                            p7.0.as_mut_slice(),
+                            p8.0.as_mut_slice(),
+                            p9.0.as_mut_slice(),
+                            p10.0.as_mut_slice(),
+                            p11.0.as_mut_slice(),
+                            p12.0.as_mut_slice(),
+                            p13.0.as_mut_slice(),
+                            p14.0.as_mut_slice(),
+                            p15.0.as_mut_slice(),
                         ];
                         let mut b_slices = [
-                            r0.bits.as_mut_slice(),
-                            r1.bits.as_mut_slice(),
-                            r2.bits.as_mut_slice(),
-                            r3.bits.as_mut_slice(),
-                            r4.bits.as_mut_slice(),
-                            r5.bits.as_mut_slice(),
-                            r6.bits.as_mut_slice(),
-                            r7.bits.as_mut_slice(),
-                            r8.bits.as_mut_slice(),
-                            r9.bits.as_mut_slice(),
-                            r10.bits.as_mut_slice(),
-                            r11.bits.as_mut_slice(),
-                            r12.bits.as_mut_slice(),
-                            r13.bits.as_mut_slice(),
-                            r14.bits.as_mut_slice(),
-                            r15.bits.as_mut_slice(),
+                            b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15,
                         ];
                         let cuts = if graph.has_fields() {
                             batch.unpack_and_binarize_pinned_axis(
@@ -1689,8 +1677,8 @@ fn run_s1_trial(
                             batch.align_and_binarize_bisector64(graph, &mut p_slices, &mut b_slices)
                         };
                         for (rep, &cut) in rep_chunk.iter_mut().zip(cuts.iter()) {
-                            rep.cut = cut;
-                            rep.cont_flipped = false;
+                            *rep.bits_cut_mut().1 = cut;
+                            rep.clear_lazy_flip();
                         }
                     };
                 if parallel && vec.len() > 1 {
@@ -1709,26 +1697,25 @@ fn run_s1_trial(
                         let [r0, r1, r2, r3, r4, r5, r6, r7] = rep_chunk else {
                             unreachable!()
                         };
+                        let (b0, p0) = r0.bits_and_state_mut();
+                        let (b1, p1) = r1.bits_and_state_mut();
+                        let (b2, p2) = r2.bits_and_state_mut();
+                        let (b3, p3) = r3.bits_and_state_mut();
+                        let (b4, p4) = r4.bits_and_state_mut();
+                        let (b5, p5) = r5.bits_and_state_mut();
+                        let (b6, p6) = r6.bits_and_state_mut();
+                        let (b7, p7) = r7.bits_and_state_mut();
                         let mut p_slices = [
-                            r0.cont.0.as_mut_slice(),
-                            r1.cont.0.as_mut_slice(),
-                            r2.cont.0.as_mut_slice(),
-                            r3.cont.0.as_mut_slice(),
-                            r4.cont.0.as_mut_slice(),
-                            r5.cont.0.as_mut_slice(),
-                            r6.cont.0.as_mut_slice(),
-                            r7.cont.0.as_mut_slice(),
+                            p0.0.as_mut_slice(),
+                            p1.0.as_mut_slice(),
+                            p2.0.as_mut_slice(),
+                            p3.0.as_mut_slice(),
+                            p4.0.as_mut_slice(),
+                            p5.0.as_mut_slice(),
+                            p6.0.as_mut_slice(),
+                            p7.0.as_mut_slice(),
                         ];
-                        let mut b_slices = [
-                            r0.bits.as_mut_slice(),
-                            r1.bits.as_mut_slice(),
-                            r2.bits.as_mut_slice(),
-                            r3.bits.as_mut_slice(),
-                            r4.bits.as_mut_slice(),
-                            r5.bits.as_mut_slice(),
-                            r6.bits.as_mut_slice(),
-                            r7.bits.as_mut_slice(),
-                        ];
+                        let mut b_slices = [b0, b1, b2, b3, b4, b5, b6, b7];
                         let cuts = if graph.has_fields() {
                             batch.unpack_and_binarize_pinned_axis(
                                 graph,
@@ -1739,8 +1726,8 @@ fn run_s1_trial(
                             batch.align_and_binarize_bisector64(graph, &mut p_slices, &mut b_slices)
                         };
                         for (rep, &cut) in rep_chunk.iter_mut().zip(cuts.iter()) {
-                            rep.cut = cut;
-                            rep.cont_flipped = false;
+                            *rep.bits_cut_mut().1 = cut;
+                            rep.clear_lazy_flip();
                         }
                     };
                 if parallel && vec.len() > 1 {
@@ -1759,7 +1746,8 @@ fn run_s1_trial(
         let (post_dyn_best, post_dyn_idx) = best_cut_and_idx(&replicas);
         if post_dyn_best > best_cut_overall {
             best_cut_overall = post_dyn_best;
-            best_bits_overall.clone_from(&replicas[post_dyn_idx].bits);
+            best_bits_overall.clear();
+            best_bits_overall.extend_from_slice(replicas[post_dyn_idx].bits());
         }
         if first_hit.is_none() {
             if let Some(target) = target_cut {
@@ -1774,13 +1762,19 @@ fn run_s1_trial(
         }
 
         let mut cur_pass = RgcxPassStats::default();
-        let mut dirty_replicas: Vec<bool> = Vec::new();
+        let mut effects: Vec<ReplicaEffect> = Vec::new();
         if !(cfg.no_rgcx || r < 2 || (stop_on_target && first_hit.is_some())) {
             let eng = engine.get_or_insert_with(|| RgcxEngine::new(graph, r, parallel));
             let t2 = Instant::now();
-            let (ps, dirty) = eng.run_pass(graph, &mut replicas, parallel, cfg.pair_schedule);
+            let (ps, eff) = eng.run_pass_with_continuous(
+                graph,
+                &mut replicas,
+                parallel,
+                cfg.pair_schedule,
+                sweep < total_sweeps,
+            );
             cur_pass = ps;
-            dirty_replicas = dirty;
+            effects = eff;
             rgcx_calls += 1;
             pass_stats.accumulate(cur_pass);
             timing.rgcx_s += t2.elapsed().as_secs_f64();
@@ -1789,7 +1783,8 @@ fn run_s1_trial(
         let (post_rgcx_best, post_rgcx_idx) = best_cut_and_idx(&replicas);
         if post_rgcx_best > best_cut_overall {
             best_cut_overall = post_rgcx_best;
-            best_bits_overall.clone_from(&replicas[post_rgcx_idx].bits);
+            best_bits_overall.clear();
+            best_bits_overall.extend_from_slice(replicas[post_rgcx_idx].bits());
         }
         if first_hit.is_none() {
             if let Some(target) = target_cut {
@@ -1822,7 +1817,8 @@ fn run_s1_trial(
 
         if sweep < total_sweeps && !cfg.no_rgcx && cur_pass.exchanged_clusters > 0 {
             let t3 = Instant::now();
-            pack_s1_batches(&mut batches, &replicas, Some(&dirty_replicas), parallel);
+            let dirty_flags: Vec<bool> = effects.iter().map(|e| e.needs_repack()).collect();
+            pack_s1_batches(&mut batches, &replicas, Some(&dirty_flags), parallel);
             timing.align_s += t3.elapsed().as_secs_f64();
         }
     }
@@ -1832,7 +1828,7 @@ fn run_s1_trial(
     }
     timing.total_s = t_run.elapsed().as_secs_f64();
     let best_bits_orig = prepared.into_unpermuted_old_bits(best_bits_overall);
-    let cuts: Vec<i64> = replicas.iter().map(|rep| rep.cut).collect();
+    let cuts: Vec<i64> = replicas.iter().map(|rep| rep.cut()).collect();
     let fingerprint = compute_state_fingerprint(best_cut_overall, &cuts, &best_bits_orig);
 
     TrialResult {
@@ -2041,7 +2037,8 @@ fn run_s3_f32_w8_trial(
             let (post_dyn_best, post_dyn_idx) = best_cut_and_idx(&replicas);
             if post_dyn_best > best_cut_overall {
                 best_cut_overall = post_dyn_best;
-                best_bits_overall.clone_from(&replicas[post_dyn_idx].bits);
+                best_bits_overall.clear();
+            best_bits_overall.extend_from_slice(replicas[post_dyn_idx].bits());
             }
             if first_hit.is_none() {
                 if let Some(target) = target_cut {
@@ -2074,7 +2071,7 @@ fn run_s3_f32_w8_trial(
         }
         timing.total_s = t_run.elapsed().as_secs_f64();
         let best_bits_orig = prepared.into_unpermuted_old_bits(best_bits_overall);
-        let cuts: Vec<i64> = replicas.iter().map(|rep| rep.cut).collect();
+        let cuts: Vec<i64> = replicas.iter().map(|rep| rep.cut()).collect();
         let fingerprint = compute_state_fingerprint(best_cut_overall, &cuts, &best_bits_orig);
 
         return TrialResult {
@@ -2165,14 +2162,14 @@ fn run_s3_f32_w8_trial(
                     unreachable!()
                 };
                 let mut dst = [
-                    r0.cont.0.as_mut_slice(),
-                    r1.cont.0.as_mut_slice(),
-                    r2.cont.0.as_mut_slice(),
-                    r3.cont.0.as_mut_slice(),
-                    r4.cont.0.as_mut_slice(),
-                    r5.cont.0.as_mut_slice(),
-                    r6.cont.0.as_mut_slice(),
-                    r7.cont.0.as_mut_slice(),
+                    r0.state_mut().0.as_mut_slice(),
+                    r1.state_mut().0.as_mut_slice(),
+                    r2.state_mut().0.as_mut_slice(),
+                    r3.state_mut().0.as_mut_slice(),
+                    r4.state_mut().0.as_mut_slice(),
+                    r5.state_mut().0.as_mut_slice(),
+                    r6.state_mut().0.as_mut_slice(),
+                    r7.state_mut().0.as_mut_slice(),
                 ];
                 batch.unpack_into_f32(&mut dst);
             };
@@ -2210,7 +2207,8 @@ fn run_s3_f32_w8_trial(
         let (post_dyn_best, post_dyn_idx) = best_cut_and_idx(&replicas);
         if post_dyn_best > best_cut_overall {
             best_cut_overall = post_dyn_best;
-            best_bits_overall.clone_from(&replicas[post_dyn_idx].bits);
+            best_bits_overall.clear();
+            best_bits_overall.extend_from_slice(replicas[post_dyn_idx].bits());
         }
         if first_hit.is_none() {
             if let Some(target) = target_cut {
@@ -2225,13 +2223,19 @@ fn run_s3_f32_w8_trial(
         }
 
         let mut cur_pass = RgcxPassStats::default();
-        let mut dirty_replicas: Vec<bool> = Vec::new();
+        let mut effects: Vec<ReplicaEffect> = Vec::new();
         if !(stop_on_target && first_hit.is_some()) {
             let eng = engine.get_or_insert_with(|| RgcxEngine::new(graph, r, parallel));
             let t2 = Instant::now();
-            let (ps, dirty) = eng.run_pass(graph, &mut replicas, parallel, cfg.pair_schedule);
+            let (ps, eff) = eng.run_pass_with_continuous(
+                graph,
+                &mut replicas,
+                parallel,
+                cfg.pair_schedule,
+                sweep < total_sweeps,
+            );
             cur_pass = ps;
-            dirty_replicas = dirty;
+            effects = eff;
             rgcx_calls += 1;
             pass_stats.accumulate(cur_pass);
             timing.rgcx_s += t2.elapsed().as_secs_f64();
@@ -2240,7 +2244,8 @@ fn run_s3_f32_w8_trial(
         let (post_rgcx_best, post_rgcx_idx) = best_cut_and_idx(&replicas);
         if post_rgcx_best > best_cut_overall {
             best_cut_overall = post_rgcx_best;
-            best_bits_overall.clone_from(&replicas[post_rgcx_idx].bits);
+            best_bits_overall.clear();
+            best_bits_overall.extend_from_slice(replicas[post_rgcx_idx].bits());
         }
         if first_hit.is_none() {
             if let Some(target) = target_cut {
@@ -2276,18 +2281,18 @@ fn run_s3_f32_w8_trial(
             let pack_batch =
                 |((b, batch), rep_chunk): ((usize, &mut S3StateF32W8), &[RgcxReplica<S3ReplicaF32>])| {
                     let lo = b * 8;
-                    if !dirty_replicas[lo..lo + 8].iter().any(|&d| d) {
+                    if !effects[lo..lo + 8].iter().any(|e| e.needs_repack()) {
                         return;
                     }
                     let src = [
-                        rep_chunk[0].cont.0.as_slice(),
-                        rep_chunk[1].cont.0.as_slice(),
-                        rep_chunk[2].cont.0.as_slice(),
-                        rep_chunk[3].cont.0.as_slice(),
-                        rep_chunk[4].cont.0.as_slice(),
-                        rep_chunk[5].cont.0.as_slice(),
-                        rep_chunk[6].cont.0.as_slice(),
-                        rep_chunk[7].cont.0.as_slice(),
+                        rep_chunk[0].state().0.as_slice(),
+                        rep_chunk[1].state().0.as_slice(),
+                        rep_chunk[2].state().0.as_slice(),
+                        rep_chunk[3].state().0.as_slice(),
+                        rep_chunk[4].state().0.as_slice(),
+                        rep_chunk[5].state().0.as_slice(),
+                        rep_chunk[6].state().0.as_slice(),
+                        rep_chunk[7].state().0.as_slice(),
                     ];
                     batch.pack_from_f32(&src);
                 };
@@ -2312,7 +2317,7 @@ fn run_s3_f32_w8_trial(
     }
     timing.total_s = t_run.elapsed().as_secs_f64();
     let best_bits_orig = prepared.into_unpermuted_old_bits(best_bits_overall);
-    let cuts: Vec<i64> = replicas.iter().map(|rep| rep.cut).collect();
+    let cuts: Vec<i64> = replicas.iter().map(|rep| rep.cut()).collect();
     let fingerprint = compute_state_fingerprint(best_cut_overall, &cuts, &best_bits_orig);
 
     TrialResult {
@@ -2549,7 +2554,8 @@ fn run_s3_f64_trial(
             let (post_dyn_best, post_dyn_idx) = best_cut_and_idx(&replicas);
             if post_dyn_best > best_cut_overall {
                 best_cut_overall = post_dyn_best;
-                best_bits_overall.clone_from(&replicas[post_dyn_idx].bits);
+                best_bits_overall.clear();
+            best_bits_overall.extend_from_slice(replicas[post_dyn_idx].bits());
             }
             if first_hit.is_none() {
                 if let Some(target) = target_cut {
@@ -2582,7 +2588,7 @@ fn run_s3_f64_trial(
         }
         timing.total_s = t_run.elapsed().as_secs_f64();
         let best_bits_orig = prepared.into_unpermuted_old_bits(best_bits_overall);
-        let cuts: Vec<i64> = replicas.iter().map(|rep| rep.cut).collect();
+        let cuts: Vec<i64> = replicas.iter().map(|rep| rep.cut()).collect();
         let fingerprint = compute_state_fingerprint(best_cut_overall, &cuts, &best_bits_orig);
 
         return TrialResult {
@@ -2630,10 +2636,10 @@ fn run_s3_f64_trial(
                     unreachable!()
                 };
                 let mut dst = [
-                    r0.cont.0.as_mut_slice(),
-                    r1.cont.0.as_mut_slice(),
-                    r2.cont.0.as_mut_slice(),
-                    r3.cont.0.as_mut_slice(),
+                    r0.state_mut().0.as_mut_slice(),
+                    r1.state_mut().0.as_mut_slice(),
+                    r2.state_mut().0.as_mut_slice(),
+                    r3.state_mut().0.as_mut_slice(),
                 ];
                 vec[0].unpack_into(&mut dst);
             }
@@ -2641,11 +2647,11 @@ fn run_s3_f64_trial(
                 let [r0, r1] = &mut replicas[..2] else {
                     unreachable!()
                 };
-                let mut dst = [r0.cont.0.as_mut_slice(), r1.cont.0.as_mut_slice()];
+                let mut dst = [r0.state_mut().0.as_mut_slice(), r1.state_mut().0.as_mut_slice()];
                 vec[0].unpack_into(&mut dst);
             }
         }
-        for (u, slot) in replicas[0].cont.0.iter_mut().enumerate() {
+        for (u, slot) in replicas[0].state_mut().0.iter_mut().enumerate() {
             let bit = (kw_bits[u >> 6] >> (u & 63)) & 1;
             *slot = if bit != 0 {
                 [1.0, 0.0, 0.0, 0.0]
@@ -2660,7 +2666,7 @@ fn run_s3_f64_trial(
             let mut wrng = ChaCha8Rng::seed_from_u64(
                 seed.wrapping_mul(0xD1B5_4A32_D192_ED03) ^ 0x4B57_5333_5345_4544,
             );
-            for (u, slot) in replicas[1].cont.0.iter_mut().enumerate() {
+            for (u, slot) in replicas[1].state_mut().0.iter_mut().enumerate() {
                 let bit = (kw_bits[u >> 6] >> (u & 63)) & 1;
                 let sgn = if bit != 0 { 1.0 } else { -1.0 };
                 let x1 = wrng.random_range(-1.0_f64..1.0_f64);
@@ -2679,17 +2685,17 @@ fn run_s3_f64_trial(
         match &mut batches {
             S3F64Batches::W4(vec) => {
                 let src = [
-                    replicas[0].cont.0.as_slice(),
-                    replicas[1].cont.0.as_slice(),
-                    replicas[2].cont.0.as_slice(),
-                    replicas[3].cont.0.as_slice(),
+                    replicas[0].state().0.as_slice(),
+                    replicas[1].state().0.as_slice(),
+                    replicas[2].state().0.as_slice(),
+                    replicas[3].state().0.as_slice(),
                 ];
                 vec[0].pack_from(&src);
             }
             S3F64Batches::W2(vec) => {
                 let src = [
-                    replicas[0].cont.0.as_slice(),
-                    replicas[1].cont.0.as_slice(),
+                    replicas[0].state().0.as_slice(),
+                    replicas[1].state().0.as_slice(),
                 ];
                 vec[0].pack_from(&src);
             }
@@ -2770,10 +2776,10 @@ fn run_s3_f64_trial(
                             unreachable!()
                         };
                         let mut dst = [
-                            r0.cont.0.as_mut_slice(),
-                            r1.cont.0.as_mut_slice(),
-                            r2.cont.0.as_mut_slice(),
-                            r3.cont.0.as_mut_slice(),
+                            r0.state_mut().0.as_mut_slice(),
+                            r1.state_mut().0.as_mut_slice(),
+                            r2.state_mut().0.as_mut_slice(),
+                            r3.state_mut().0.as_mut_slice(),
                         ];
                         batch.unpack_into(&mut dst);
                     };
@@ -2791,7 +2797,7 @@ fn run_s3_f64_trial(
                 let unpack_batch =
                     |(batch, rep_chunk): (&S3StateF64, &mut [RgcxReplica<S3ReplicaF64>])| {
                         let [r0, r1] = rep_chunk else { unreachable!() };
-                        let mut dst = [r0.cont.0.as_mut_slice(), r1.cont.0.as_mut_slice()];
+                        let mut dst = [r0.state_mut().0.as_mut_slice(), r1.state_mut().0.as_mut_slice()];
                         batch.unpack_into(&mut dst);
                     };
                 if parallel && vec.len() > 1 {
@@ -2830,7 +2836,8 @@ fn run_s3_f64_trial(
         let (post_dyn_best, post_dyn_idx) = best_cut_and_idx(&replicas);
         if post_dyn_best > best_cut_overall {
             best_cut_overall = post_dyn_best;
-            best_bits_overall.clone_from(&replicas[post_dyn_idx].bits);
+            best_bits_overall.clear();
+            best_bits_overall.extend_from_slice(replicas[post_dyn_idx].bits());
         }
         if first_hit.is_none() {
             if let Some(target) = target_cut {
@@ -2845,13 +2852,19 @@ fn run_s3_f64_trial(
         }
 
         let mut cur_pass = RgcxPassStats::default();
-        let mut dirty_replicas: Vec<bool> = Vec::new();
+        let mut effects: Vec<ReplicaEffect> = Vec::new();
         if !(cfg.no_rgcx || r < 2 || (stop_on_target && first_hit.is_some())) {
             let eng = engine.get_or_insert_with(|| RgcxEngine::new(graph, r, parallel));
             let t2 = Instant::now();
-            let (ps, dirty) = eng.run_pass(graph, &mut replicas, parallel, cfg.pair_schedule);
+            let (ps, eff) = eng.run_pass_with_continuous(
+                graph,
+                &mut replicas,
+                parallel,
+                cfg.pair_schedule,
+                sweep < total_sweeps,
+            );
             cur_pass = ps;
-            dirty_replicas = dirty;
+            effects = eff;
             rgcx_calls += 1;
             pass_stats.accumulate(cur_pass);
             timing.rgcx_s += t2.elapsed().as_secs_f64();
@@ -2860,7 +2873,8 @@ fn run_s3_f64_trial(
         let (post_rgcx_best, post_rgcx_idx) = best_cut_and_idx(&replicas);
         if post_rgcx_best > best_cut_overall {
             best_cut_overall = post_rgcx_best;
-            best_bits_overall.clone_from(&replicas[post_rgcx_idx].bits);
+            best_bits_overall.clear();
+            best_bits_overall.extend_from_slice(replicas[post_rgcx_idx].bits());
         }
         if first_hit.is_none() {
             if let Some(target) = target_cut {
@@ -2898,14 +2912,14 @@ fn run_s3_f64_trial(
                     let pack_batch =
                         |((b, batch), rep_chunk): ((usize, &mut S3StateF64W4), &[RgcxReplica<S3ReplicaF64>])| {
                             let lo = b * 4;
-                            if !dirty_replicas[lo..lo + 4].iter().any(|&d| d) {
+                            if !effects[lo..lo + 4].iter().any(|e| e.needs_repack()) {
                                 return;
                             }
                             let src = [
-                                rep_chunk[0].cont.0.as_slice(),
-                                rep_chunk[1].cont.0.as_slice(),
-                                rep_chunk[2].cont.0.as_slice(),
-                                rep_chunk[3].cont.0.as_slice(),
+                                rep_chunk[0].state().0.as_slice(),
+                                rep_chunk[1].state().0.as_slice(),
+                                rep_chunk[2].state().0.as_slice(),
+                                rep_chunk[3].state().0.as_slice(),
                             ];
                             batch.pack_from(&src);
                         };
@@ -2924,12 +2938,12 @@ fn run_s3_f64_trial(
                     let pack_batch =
                         |((b, batch), rep_chunk): ((usize, &mut S3StateF64), &[RgcxReplica<S3ReplicaF64>])| {
                             let lo = b * 2;
-                            if !dirty_replicas[lo..lo + 2].iter().any(|&d| d) {
+                            if !effects[lo..lo + 2].iter().any(|e| e.needs_repack()) {
                                 return;
                             }
                             let src = [
-                                rep_chunk[0].cont.0.as_slice(),
-                                rep_chunk[1].cont.0.as_slice(),
+                                rep_chunk[0].state().0.as_slice(),
+                                rep_chunk[1].state().0.as_slice(),
                             ];
                             batch.pack_from(&src);
                         };
@@ -2955,7 +2969,7 @@ fn run_s3_f64_trial(
     }
     timing.total_s = t_run.elapsed().as_secs_f64();
     let best_bits_orig = prepared.into_unpermuted_old_bits(best_bits_overall);
-    let cuts: Vec<i64> = replicas.iter().map(|rep| rep.cut).collect();
+    let cuts: Vec<i64> = replicas.iter().map(|rep| rep.cut()).collect();
     let fingerprint = compute_state_fingerprint(best_cut_overall, &cuts, &best_bits_orig);
 
     TrialResult {
@@ -3318,7 +3332,7 @@ fn run_msc_trial(
                 );
                 let raw_bits = project_mwpm_seam_spins(repair, sx, sy);
                 let bits = prepared.permute_old_bits_to_internal(&raw_bits);
-                rep.bits = bits;
+                rep.set_bits_and_cut(bits, i64::MIN);
             };
             if parallel && n_warm > 1 {
                 replicas[..n_warm]
@@ -3338,7 +3352,7 @@ fn run_msc_trial(
         if let Some(last) = bits.last_mut() {
             *last &= last_mask;
         }
-        replicas[0].bits = bits;
+        replicas[0].set_bits_and_cut(bits, i64::MIN);
     }
 
     let make_batch = |b: usize| {
@@ -3439,8 +3453,8 @@ fn run_msc_trial(
             let cuts = batch.evaluate_cuts(msc_graph, par_sub);
             batch.unpack_to_replicas_par(msc_graph, num_words, rep_chunk, par_sub);
             for (offset, rep) in rep_chunk.iter_mut().enumerate() {
-                rep.cut = cuts[offset];
-                rep.cont_flipped = false;
+                *rep.bits_cut_mut().1 = cuts[offset];
+                rep.clear_lazy_flip();
             }
         };
         if parallel && num_batches > 1 {
@@ -3458,7 +3472,8 @@ fn run_msc_trial(
         let (post_dyn_best, post_dyn_idx) = best_cut_and_idx(&replicas);
         if post_dyn_best > best_cut_overall {
             best_cut_overall = post_dyn_best;
-            best_bits_overall.clone_from(&replicas[post_dyn_idx].bits);
+            best_bits_overall.clear();
+            best_bits_overall.extend_from_slice(replicas[post_dyn_idx].bits());
         }
         if first_hit.is_none() {
             if let Some(target) = target_cut {
@@ -3473,13 +3488,13 @@ fn run_msc_trial(
         }
 
         let mut cur_pass = RgcxPassStats::default();
-        let mut dirty_replicas: Vec<bool> = Vec::new();
+        let mut effects: Vec<ReplicaEffect> = Vec::new();
         if !(stop_on_target && first_hit.is_some()) {
             let eng = engine.get_or_insert_with(|| RgcxEngine::new(graph, r, parallel));
             let t2 = Instant::now();
-            let (ps, dirty) = eng.run_pass(graph, &mut replicas, parallel, cfg.pair_schedule);
+            let (ps, eff) = eng.run_pass(graph, &mut replicas, parallel, cfg.pair_schedule);
             cur_pass = ps;
-            dirty_replicas = dirty;
+            effects = eff;
             rgcx_calls += 1;
             pass_stats.accumulate(cur_pass);
             timing.rgcx_s += t2.elapsed().as_secs_f64();
@@ -3488,7 +3503,8 @@ fn run_msc_trial(
         let (post_rgcx_best, post_rgcx_idx) = best_cut_and_idx(&replicas);
         if post_rgcx_best > best_cut_overall {
             best_cut_overall = post_rgcx_best;
-            best_bits_overall.clone_from(&replicas[post_rgcx_idx].bits);
+            best_bits_overall.clear();
+            best_bits_overall.extend_from_slice(replicas[post_rgcx_idx].bits());
         }
         if first_hit.is_none() {
             if let Some(target) = target_cut {
@@ -3525,7 +3541,7 @@ fn run_msc_trial(
                 |((b, batch), rep_chunk): ((usize, &mut MscBatchState), &[RgcxReplica<()>])| {
                     let lo = b * 64;
                     let hi = (lo + 64).min(r);
-                    if !dirty_replicas[lo..hi].iter().any(|&d| d) {
+                    if !effects[lo..hi].iter().any(|e| e.needs_repack()) {
                         return;
                     }
                     batch.pack_from_replicas_par(msc_graph, num_words, rep_chunk, par_sub);
@@ -3568,7 +3584,7 @@ fn run_msc_trial(
     }
     timing.total_s = t_run.elapsed().as_secs_f64();
     let best_bits_orig = prepared.into_unpermuted_old_bits(best_bits_overall);
-    let cuts: Vec<i64> = replicas.iter().map(|rep| rep.cut).collect();
+    let cuts: Vec<i64> = replicas.iter().map(|rep| rep.cut()).collect();
     let fingerprint = compute_state_fingerprint(best_cut_overall, &cuts, &best_bits_orig);
 
     TrialResult {
@@ -3640,8 +3656,8 @@ fn run_general_metropolis_trial(
                 );
                 let raw_bits = project_mwpm_seam_spins(repair, sx, sy);
                 let bits = prepared.permute_old_bits_to_internal(&raw_bits);
-                rep.cut = graph.calculate_cut_bits(&bits);
-                rep.bits = bits;
+                let cut = graph.calculate_cut_bits(&bits);
+                rep.set_bits_and_cut(bits, cut);
             };
             if parallel && n_warm > 1 {
                 replicas[..n_warm]
@@ -3660,8 +3676,8 @@ fn run_general_metropolis_trial(
         if let Some(last) = bits.last_mut() {
             *last &= last_mask;
         }
-        replicas[0].cut = graph.calculate_cut_bits(&bits);
-        replicas[0].bits = bits;
+        let cut = graph.calculate_cut_bits(&bits);
+        replicas[0].set_bits_and_cut(bits, cut);
     }
 
     let mut rngs: Vec<FastXoshiro256Pp> = (0..r)
@@ -3732,14 +3748,14 @@ fn run_general_metropolis_trial(
                             h_eff: &mut Vec<i64>,
                             dirty: &mut bool| {
                 if *dirty {
-                    metro_graph.init_local_fields_with_graph(graph, &rep.bits, h_eff);
+                    metro_graph.init_local_fields_with_graph(graph, rep.bits(), h_eff);
                     *dirty = false;
                 }
                 let delta = if sa_cooling {
                     metro_graph.run_sweeps_schedule_with_fields_and_graph(
                         graph,
                         coloring,
-                        &mut rep.bits,
+                        rep.bits_mut(),
                         h_eff,
                         rng,
                         temp,
@@ -3752,24 +3768,25 @@ fn run_general_metropolis_trial(
                     metro_graph.run_sweeps_with_fields_and_graph(
                         graph,
                         coloring,
-                        &mut rep.bits,
+                        rep.bits_mut(),
                         h_eff,
                         rng,
                         temp,
                         step_len,
                     )
                 };
-                rep.cut += delta;
+                rep.add_cut_delta(delta);
                 if do_quench {
-                    rep.cut += metro_graph.quench_with_fields_and_graph(
+                    let qdelta = metro_graph.quench_with_fields_and_graph(
                         graph,
                         coloring,
-                        &mut rep.bits,
+                        rep.bits_mut(),
                         h_eff,
                     );
+                    rep.add_cut_delta(qdelta);
                 }
-                rep.cont_flipped = false;
-                debug_assert_eq!(rep.cut, graph.calculate_cut_bits(&rep.bits));
+                rep.clear_lazy_flip();
+                debug_assert_eq!(rep.cut(), graph.calculate_cut_bits(rep.bits()));
             };
             if parallel && r > 1 {
                 replicas
@@ -3795,12 +3812,12 @@ fn run_general_metropolis_trial(
                 .for_each_init(
                     || h_eff_pool.checkout(|| vec![0i64; n]),
                     |h_eff, (rep, rng)| {
-                        metro_graph.init_local_fields_with_graph(graph, &rep.bits, h_eff);
+                        metro_graph.init_local_fields_with_graph(graph, rep.bits(), h_eff);
                         let delta = if sa_cooling {
                             metro_graph.run_sweeps_schedule_with_fields_and_graph(
                                 graph,
                                 coloring,
-                                &mut rep.bits,
+                                rep.bits_mut(),
                                 h_eff,
                                 rng,
                                 temp,
@@ -3813,35 +3830,36 @@ fn run_general_metropolis_trial(
                             metro_graph.run_sweeps_with_fields_and_graph(
                                 graph,
                                 coloring,
-                                &mut rep.bits,
+                                rep.bits_mut(),
                                 h_eff,
                                 rng,
                                 temp,
                                 step_len,
                             )
                         };
-                        rep.cut += delta;
+                        rep.add_cut_delta(delta);
                         if do_quench {
-                            rep.cut += metro_graph.quench_with_fields_and_graph(
+                            let qdelta = metro_graph.quench_with_fields_and_graph(
                                 graph,
                                 coloring,
-                                &mut rep.bits,
+                                rep.bits_mut(),
                                 h_eff,
                             );
+                            rep.add_cut_delta(qdelta);
                         }
-                        rep.cont_flipped = false;
-                        debug_assert_eq!(rep.cut, graph.calculate_cut_bits(&rep.bits));
+                        rep.clear_lazy_flip();
+                        debug_assert_eq!(rep.cut(), graph.calculate_cut_bits(rep.bits()));
                     },
                 );
         } else {
             let mut h_eff = h_eff_pool.checkout(|| vec![0i64; n]);
             for (rep, rng) in replicas.iter_mut().zip(rngs.iter_mut()) {
-                metro_graph.init_local_fields_with_graph(graph, &rep.bits, &mut h_eff);
+                metro_graph.init_local_fields_with_graph(graph, rep.bits(), &mut h_eff);
                 let delta = if sa_cooling {
                     metro_graph.run_sweeps_schedule_with_fields_and_graph(
                         graph,
                         coloring,
-                        &mut rep.bits,
+                        rep.bits_mut(),
                         &mut h_eff,
                         rng,
                         temp,
@@ -3854,24 +3872,25 @@ fn run_general_metropolis_trial(
                     metro_graph.run_sweeps_with_fields_and_graph(
                         graph,
                         coloring,
-                        &mut rep.bits,
+                        rep.bits_mut(),
                         &mut h_eff,
                         rng,
                         temp,
                         step_len,
                     )
                 };
-                rep.cut += delta;
+                rep.add_cut_delta(delta);
                 if do_quench {
-                    rep.cut += metro_graph.quench_with_fields_and_graph(
+                    let qdelta = metro_graph.quench_with_fields_and_graph(
                         graph,
                         coloring,
-                        &mut rep.bits,
+                        rep.bits_mut(),
                         &mut h_eff,
                     );
+                    rep.add_cut_delta(qdelta);
                 }
-                rep.cont_flipped = false;
-                debug_assert_eq!(rep.cut, graph.calculate_cut_bits(&rep.bits));
+                rep.clear_lazy_flip();
+                debug_assert_eq!(rep.cut(), graph.calculate_cut_bits(rep.bits()));
             }
         }
         timing.dynamics_s += t0.elapsed().as_secs_f64();
@@ -3879,7 +3898,8 @@ fn run_general_metropolis_trial(
         let (post_dyn_best, post_dyn_idx) = best_cut_and_idx(&replicas);
         if post_dyn_best > best_cut_overall {
             best_cut_overall = post_dyn_best;
-            best_bits_overall.clone_from(&replicas[post_dyn_idx].bits);
+            best_bits_overall.clear();
+            best_bits_overall.extend_from_slice(replicas[post_dyn_idx].bits());
         }
         if first_hit.is_none() {
             if let Some(target) = target_cut {
@@ -3895,27 +3915,30 @@ fn run_general_metropolis_trial(
 
         let mut cur_pass = RgcxPassStats::default();
         if !(cfg.no_rgcx || r < 2 || (stop_on_target && first_hit.is_some())) {
-            let track_flip = keep_per_replica && !graph.has_fields() && n > 0;
-            let word0_before: Vec<u64> = if track_flip {
-                replicas.iter().map(|rep| rep.bits[0]).collect()
-            } else {
-                Vec::new()
-            };
             let eng = engine.get_or_insert_with(|| RgcxEngine::new(graph, r, parallel));
             let t2 = Instant::now();
-            let (ps, dirty) = eng.run_pass(graph, &mut replicas, parallel, cfg.pair_schedule);
+            let (ps, effects) = eng.run_pass(graph, &mut replicas, parallel, cfg.pair_schedule);
             cur_pass = ps;
             rgcx_calls += 1;
             pass_stats.accumulate(cur_pass);
             timing.rgcx_s += t2.elapsed().as_secs_f64();
             if keep_per_replica {
-                for (idx, (slot, &changed)) in fields_dirty.iter_mut().zip(dirty.iter()).enumerate()
+                for (idx, (slot, &effect)) in
+                    fields_dirty.iter_mut().zip(effects.iter()).enumerate()
                 {
-                    if changed {
-                        *slot = true;
-                    } else if track_flip && replicas[idx].bits[0] != word0_before[idx] {
-                        for h in &mut persistent_h_effs[idx] {
-                            *h = -*h;
+                    match effect {
+                        ReplicaEffect::Unchanged => {}
+                        ReplicaEffect::GlobalFlip => {
+                            if !graph.has_fields() {
+                                for h in &mut persistent_h_effs[idx] {
+                                    *h = -*h;
+                                }
+                            } else {
+                                *slot = true;
+                            }
+                        }
+                        ReplicaEffect::ClusterExchange => {
+                            *slot = true;
                         }
                     }
                 }
@@ -3925,7 +3948,8 @@ fn run_general_metropolis_trial(
         let (post_rgcx_best, post_rgcx_idx) = best_cut_and_idx(&replicas);
         if post_rgcx_best > best_cut_overall {
             best_cut_overall = post_rgcx_best;
-            best_bits_overall.clone_from(&replicas[post_rgcx_idx].bits);
+            best_bits_overall.clear();
+            best_bits_overall.extend_from_slice(replicas[post_rgcx_idx].bits());
         }
         if first_hit.is_none() {
             if let Some(target) = target_cut {
@@ -3992,7 +4016,7 @@ fn run_general_metropolis_trial(
     }
     timing.total_s = t_run.elapsed().as_secs_f64();
     let best_bits_orig = prepared.into_unpermuted_old_bits(best_bits_overall);
-    let cuts: Vec<i64> = replicas.iter().map(|rep| rep.cut).collect();
+    let cuts: Vec<i64> = replicas.iter().map(|rep| rep.cut()).collect();
     let fingerprint = compute_state_fingerprint(best_cut_overall, &cuts, &best_bits_orig);
 
     TrialResult {
