@@ -1,7 +1,10 @@
 use super::*;
 use super::batch::finalize_certification_from_best_cut;
+#[cfg(feature = "torus-cert")]
 use super::trial::compute_state_fingerprint;
+#[cfg(feature = "torus-cert")]
 use crate::exchange::{best_cut_and_idx, RgcxEngine, RgcxReplica};
+#[cfg(feature = "torus-cert")]
 use crate::kernels::metropolis::FastXoshiro256Pp;
 use crate::kernels::s3::S3RetractionMode;
 use crate::exchange::PairSchedule;
@@ -263,6 +266,7 @@ use crate::torus::torus_cert::{certify_torus_graph, project_mwpm_seam_spins, war
         }
     }
 
+    #[cfg(feature = "torus-cert")]
     #[test]
     fn kw_hybrid_run_solve_batch_certifies_and_falls_back_cleanly() {
         let mut saw_nontrivial = false;
@@ -871,6 +875,7 @@ use crate::torus::torus_cert::{certify_torus_graph, project_mwpm_seam_spins, war
         }
     }
 
+    #[cfg(feature = "torus-cert")]
     #[test]
     fn kw_seed_never_regresses_below_kw_best_cut_across_all_four_kernels() {
         let find_non_certified_torus = |length: usize| -> (Graph, u64, i64, Vec<u64>) {
@@ -1238,6 +1243,7 @@ use crate::torus::torus_cert::{certify_torus_graph, project_mwpm_seam_spins, war
         assert_eq!(cs_under.outcome, CertificationOutcome::NotCertified);
     }
 
+    #[cfg(feature = "torus-cert")]
     #[test]
     fn small_3x3_nondirect_torus_evaluates_seam_without_kw_dim_error() {
         for seed in 1u64..=64 {
@@ -1287,6 +1293,7 @@ use crate::torus::torus_cert::{certify_torus_graph, project_mwpm_seam_spins, war
         panic!("failed to find non-direct 3x3 torus");
     }
 
+    #[cfg(feature = "torus-cert")]
     #[test]
     fn general_metropolis_warm_start_and_kw_seed_cut_cache_parity() {
         let (n, edges) = generate_torus_edges(TorusDim::D2, 7, 17).unwrap();
@@ -1544,4 +1551,41 @@ use crate::torus::torus_cert::{certify_torus_graph, project_mwpm_seam_spins, war
             assert_eq!(res.state_fingerprint, ref_c_fp);
             assert_eq!(res.best_cut, g.calculate_cut_bits(&res.best_bits));
         }
+    }
+
+    #[cfg(not(feature = "torus-cert"))]
+    #[test]
+    fn run_solve_batch_skips_certification_when_torus_cert_feature_disabled() {
+        let (n, edges) = generate_torus_edges(TorusDim::D2, 8, 17).unwrap();
+        let g = Graph::from_edges(n, edges).unwrap();
+        let vc = VertexColoring::compute(&g);
+        let prof = GraphProfile::analyze(&g, &vc);
+        let mut cfg = SolveConfig::auto_for(&prof, true);
+        cfg.replicas = 8;
+        cfg.sweeps = 16;
+        cfg.warmup_sweeps = 8;
+        cfg.interval = 8;
+        cfg.certify_torus = true;
+        cfg.warm_start_mwpm = true;
+        cfg.kw_windows = 4;
+        let rep = run_solve_batch(
+            g,
+            vc,
+            prof,
+            cfg,
+            BatchRunOptions {
+                trials: 1,
+                seed: 17,
+                cores: 1,
+                parallel_mode: ParallelMode::Inside,
+                target_cut: None,
+                stop_on_target: false,
+                emit_spins: false,
+            },
+        )
+        .unwrap();
+        assert!(rep.certification.is_none());
+        assert!(!rep.config.certify_torus);
+        assert!(!rep.config.warm_start_mwpm);
+        assert_eq!(rep.config.kw_windows, 0);
     }

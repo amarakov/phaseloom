@@ -1,3 +1,4 @@
+#![cfg(all(feature = "cli", feature = "torus-cert"))]
 use phaseloom::factorized::{
     solve_factorized, FactorizedIsing, FactorizedKernel, FactorizedSolveConfig,
 };

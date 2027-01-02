@@ -1,3 +1,4 @@
+#![cfg(feature = "cli")]
 use phaseloom::factorized::{
     BinaryCandidate, ExplicitIsingQubo, FactorizedEnergy, FactorizedIsing,
 };

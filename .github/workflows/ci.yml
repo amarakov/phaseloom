@@ -22,9 +22,11 @@ jobs:
         with:
           toolchain: "1.101.0"
           components: clippy
-      - run: cargo check --lib --no-default-features
-      - run: cargo check --no-default-features --features cli
-      - run: cargo check --lib --no-default-features --features torus-cert
+      - run: cargo clippy --all-targets --no-default-features -- -D warnings
+      - run: cargo clippy --all-targets --no-default-features --features cli -- -D warnings
+      - run: cargo clippy --all-targets --no-default-features --features torus-cert -- -D warnings
+      - run: cargo test --lib --no-default-features
+      - run: cargo test --lib --bins --no-default-features --features cli
       - run: cargo test --test repo_contract
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test --lib

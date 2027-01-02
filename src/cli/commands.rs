@@ -63,7 +63,7 @@ pub fn run() -> Result<(), String> {
             let graph = load_gset_file(&path)?;
             let coloring = VertexColoring::compute(&graph);
             let profile = GraphProfile::analyze(&graph, &coloring);
-            let auto_cfg = SolveConfig::auto_for(&profile, !no_certify);
+            let auto_cfg = SolveConfig::auto_for(&profile, cfg!(feature = "torus-cert") && !no_certify);
             let cert_eligible = auto_cfg.certify_torus;
             let mut cfg = auto_cfg;
 
@@ -389,7 +389,7 @@ pub fn run() -> Result<(), String> {
             let graph = load_gset_file(&path)?;
             let coloring = VertexColoring::compute(&graph);
             let profile = GraphProfile::analyze(&graph, &coloring);
-            let auto_config = SolveConfig::auto_for(&profile, !no_certify);
+            let auto_config = SolveConfig::auto_for(&profile, cfg!(feature = "torus-cert") && !no_certify);
             let out = ProfileOutput {
                 profile,
                 auto_config,

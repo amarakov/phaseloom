@@ -1,3 +1,4 @@
+#![cfg(feature = "torus-cert")]
 use phaseloom::bit_torus::{write_cert_bundle, BitPackedTorus};
 use serde_json::Value;
 use sha2::{Digest, Sha256};

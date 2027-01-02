@@ -1,3 +1,4 @@
+#![cfg(all(feature = "cli", feature = "torus-cert"))]
 use phaseloom::bit_torus::{cut_bits_packed, BitPackedTorus};
 use phaseloom::graph::{generate_torus_edges, write_torus_gset, Graph, TorusDim, VertexColoring};
 use phaseloom::kw_window::{

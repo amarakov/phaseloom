@@ -1,3 +1,4 @@
+#![cfg(all(feature = "cli", feature = "torus-cert"))]
 use phaseloom::graph::{generate_torus_edges, write_torus_gset, Graph, TorusDim, VertexColoring};
 use phaseloom::kw_window::solve_kw_from_repair;
 use phaseloom::profile::{GraphProfile, KernelKind, ParallelMode, S3Dynamics, SolveConfig};

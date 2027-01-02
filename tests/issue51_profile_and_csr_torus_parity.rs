@@ -1,3 +1,4 @@
+#![cfg(feature = "torus-cert")]
 use phaseloom::graph::{generate_torus_edges, Graph, TorusDim, VertexColoring};
 use phaseloom::kw_window::{solve_planar_window, TorusWindowGrid};
 use phaseloom::msc::{FastXoshiro256Pp, MscAcceptParams, MscBatchState, MscBipartiteGraph};

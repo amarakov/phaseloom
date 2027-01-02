@@ -63,9 +63,8 @@ pub(super) struct ProfileOutput {
     pub(super) auto_config: SolveConfig,
 }
 
-#[derive(Serialize)]
-
 #[cfg(feature = "torus-cert")]
+#[derive(Serialize)]
 pub(super) struct CertifyOutput {
     pub(super) supported_torus: bool,
     pub(super) certify_time_s: f64,
@@ -89,9 +88,8 @@ pub(super) struct CertifyOutput {
     pub(super) kw_window_records: Vec<KwWindowRecord>,
 }
 
-#[derive(Serialize)]
-
 #[cfg(feature = "torus-cert")]
+#[derive(Serialize)]
 pub(super) struct TorusCertOutput {
     pub(super) width: u32,
     pub(super) height: u32,
@@ -119,7 +117,6 @@ pub(super) struct TorusCertOutput {
 }
 
 #[derive(Serialize)]
-
 pub(super) struct FactorizedCliOutput {
     pub(super) kernel: FactorizedKernel,
     pub(super) replicas: usize,

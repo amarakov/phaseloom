@@ -1,3 +1,4 @@
+#![cfg(feature = "cli")]
 use phaseloom::graph::{generate_torus_edges, write_torus_gset, Graph, TorusDim, VertexColoring, RCM_MIN_NODES};
 use phaseloom::profile::{GraphProfile, KernelKind, ParallelMode, S3Dynamics, SolveConfig};
 use phaseloom::rgcx::PairSchedule;
